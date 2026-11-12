@@ -1,0 +1,635 @@
+---
+tags:
+  - memorycliff/plan
+상태: 계획 검토 중
+작성 날짜: 2026-11-12
+---
+# 기억 절벽 (Memory Cliff) Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** llama.cpp에서 KV 캐시 압축 조건을 바꿔 가며 긴 문서 속 문장·숫자·해시 찾기 성공률, 메모리, 속도를 재고, 가설 H1~H8을 판정하는 분석 결과와 시연 페이지를 만든다.
+
+**Architecture:** Python 패키지 `memcliff` 하나. 집(WSL)에서 모든 코드를 만들고 CPU용 llama.cpp + 아주 작은 모델로 전체 흐름을 확인한다. 연구실 서버에서는 사람이 `python -m memcliff` 명령만 실행해 과제 생성 → 서버 실행 → 결과 묶기를 하고, 결과 폴더를 집으로 가져와 채점·분석·시연 데이터를 만든다. 서버와의 통신은 `llama-server`의 HTTP API(`/tokenize`, `/apply-template`, `/completion`)만 쓴다.
+
+**Tech Stack:** Python ≥ 3.10, requests, numpy, pandas, scipy, matplotlib(발표용 그림), pytest / llama.cpp `llama-server`(CUDA 빌드, 집은 CPU 빌드) / 시연 페이지는 HTML + JavaScript + plotly.js(오프라인용 사본 포함)
+
+**Spec:** [[기억 절벽 설계]] (`Research/기억 절벽/기억 절벽 설계.md`). 구현자는 계획과 설계 문서를 같이 읽는다.
+
+**저장소 위치:** WSL 홈 `~/memory-cliff`, GitHub 비공개 저장소 `memory-cliff` *(제 판단, 바꿔도 됨)*
+
+## Global Constraints
+- 엔진은 llama.cpp `llama-server`만. 빌드한 커밋과 빌드 옵션을 결과에 기록
+- 모델: Llama-3.1-8B-Instruct GGUF `Q4_K_M`(C1)·`Q8_0`(C2), Gemma-3-12B-it GGUF `Q4_K_M`(C3)
+- KV 조건(K-V): C1 = `f16-f16, q8_0-q8_0, q4_0-q4_0, q4_0-f16, f16-q4_0, q8_0-q4_0` / C2·C3 = `f16-f16, q8_0-q8_0, q4_0-q4_0`
+- 문서 길이(각 모델의 토큰 수): `2048, 4096, 8192, 16384, 32768, 65536, 98304, 129024`. 서버 최대 길이 `-c 131072`
+- 위치 `0.0, 0.25, 0.5, 0.75, 1.0`, 반복 `5`
+- 생성: `temperature 0`, `top_k 1`, 시드 고정, `n_predict 64`, `n_probs 2`, `cache_prompt false`. 서버: `--parallel 1`, `-fa on`, 모든 층 GPU
+- 숨기는 것: 해시 = 소문자 16진 32자, 숫자 = 7자리. 숨기는 것은 (시나리오, 위치 번호, 반복 번호)로만 정해지고 길이·조건과 무관
+- 판정: 믿을 수 있는 길이 90%(+80%·95% 민감도), 절벽 50%p, 길이별 25회 합산, 맥니마 정확 검정, 확증 가설 4개(C1의 H1~H4) Holm 보정 α = 0.05
+- 작은 GPU 환산: 화면·운영체제 여유 1 GB (0.5~1.5 GB 범위도 계산)
+- 실행 순서: 설계 6-1-1의 1~7. 모든 숫자에 출처 종류(실측 / 계산 / 논문) 표시
+- **연구실 서버에는 AI 에이전트를 설치하지 않는다.** 서버에서 도는 것은 이 저장소의 Python·셸 스크립트와 llama.cpp뿐
+- Claude가 만드는 커밋 메시지는 `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`으로 끝낸다
+
+## Review Focus
+1. **문서가 잘리거나 문맥이 밀린 응답** → 결과로 쓰지 않고 무효 표시 (Task 7 `test_truncated_response_is_rejected`)
+2. **요청한 KV 형식과 서버가 실제로 잡은 형식이 다르거나 대체 경고가 뜸** → 그 조건 전체를 중단 (Task 6 `test_kv_type_mismatch_aborts`, `test_fallback_warning_aborts`)
+3. **실행이 중간에 끊겨 결과 파일 마지막 줄이 반쯤 쓰임** → 재개할 때 그 시도만 다시 돌림 (Task 7 `test_resume_ignores_partial_last_line`)
+4. **모델 출력에 군더더기(문장, 대문자, 따옴표, 줄바꿈)** → 정답을 제대로 뽑아 채점 (Task 5 `test_hash_extracted_from_sentence_and_uppercase`)
+5. **128K 압축 없음에서 서버가 메모리 부족으로 못 켜짐** → 프로그램이 멈추지 않고 서버 최대 길이를 한 단계씩 줄여 들어가는 길이까지 재고, 못 잰 길이는 "메모리 부족" 칸으로 (Task 6 `test_start_failure_recorded_as_oom`, Task 9 `test_oom_falls_back_to_smaller_ctx`, Task 10 `test_oom_cells_marked`)
+
+---
+
+## 파일 구조
+```
+memory-cliff/
+├── pyproject.toml
+├── memcliff/
+│   ├── __init__.py
+│   ├── __main__.py          # python -m memcliff → cli.main()
+│   ├── config.py            # 조건표, 상수, 실행 단계
+│   ├── needles.py           # 숨기는 것과 질문 생성
+│   ├── tokenizer.py         # Tokenizer 규약, llama-server 연결
+│   ├── haystack.py          # 에세이 문서 + 숨기기
+│   ├── special_docs.py      # S4 닮은꼴, S6 로그 문서
+│   ├── tasks.py             # 과제 생성·저장·읽기
+│   ├── scoring.py           # 채점, 글자별 일치율, 실패 모양
+│   ├── server.py            # llama-server 실행·종료, 로그 점검
+│   ├── runner.py            # 요청 보내기, 응답 검증, 재개
+│   ├── memory.py            # GPU 사용량 기록, 메모리 곡선
+│   ├── cli.py               # check, gen-tasks, dry-run, run, rerun, memory-curve, bundle
+│   ├── analysis.py          # 성공률, 판정, 검정, 작은 GPU 환산
+│   └── figures.py           # 발표용 그림, 시연 데이터
+├── data/                    # 에세이(내려받기), 로그 데이터셋 (git 제외, 받는 스크립트만)
+├── scripts/
+│   ├── fetch_data.sh
+│   └── build_llamacpp.sh
+├── docs/
+│   ├── preregistration.md   # 실험 전 고정한 가설·정의·검정
+│   └── runbook.md           # 서버에서 사람이 따라 할 순서
+├── demo/
+│   ├── index.html, app.js, style.css
+│   ├── vendor/plotly.min.js
+│   └── data/demo.json
+└── tests/
+    ├── fixtures/            # 실제 로그 조각, nvidia-smi 출력
+    └── test_*.py
+```
+
+---
+
+### Task 1: 저장소 뼈대와 조건표
+
+**Files:**
+- Create: `pyproject.toml`(실행 의존성 requests·numpy·pandas·scipy·matplotlib, 개발 의존성 pytest·requests-mock), `memcliff/__init__.py`, `memcliff/config.py`, `.gitignore`(data/, results/, tasks/, *.gguf)
+- Test: `tests/test_config.py`
+
+**Interfaces:**
+- Produces:
+  - `Scenario(str, Enum)`: `S1="S1"`(문장), `S2="S2"`(숫자), `S3="S3"`(해시), `S3C="S3c"`(길이 맞춘 구절), `S4="S4"`(닮은꼴), `S6="S6"`(로그)
+  - `KVSpec(k: str, v: str)` 고정 dataclass, `.label -> str` (예: `"q4_0-f16"`)
+  - `ModelSpec(id: str, gguf_file: str, family: str)` — id는 `"llama31-8b-q4km"`, `"llama31-8b-q8"`, `"gemma3-12b-q4km"`
+  - `Combo(id: str, model: ModelSpec)` — `"C1"`, `"C2"`, `"C3"`
+  - `Phase(number: int, combo_id: str, kvs: tuple[KVSpec, ...], scenarios: tuple[Scenario, ...])`
+  - 상수 `LENGTHS`, `DEPTHS`, `REPS = 5`, `CTX_SIZE = 131072`, `N_PREDICT = 64`, `N_PROBS = 2`, `SEED = 20261208`, `MEMORY_CURVE_CTXS = (4096, 16384, 32768, 65536, 98304, 131072)`, `RESERVE_GIB = 1.0`, `RESERVE_RANGE_GIB = (0.5, 1.5)`, `GPU_SIZES_GIB = (8, 12, 24)`
+  - `BASIC_KVS: tuple[KVSpec, ...]`(3개), `C1_EXTRA_KVS`(3개), `PHASES: tuple[Phase, ...]`(설계 6-1-1의 1~6)
+  - `trial_key(combo_id, kv_label, scenario, length, depth_idx, rep) -> str` (예: `"C1|q4_0-f16|S3|8192|2|4"`)
+  - `ctx_ladder() -> tuple[int, ...]` — 메모리 부족일 때 줄여 갈 서버 최대 길이: 각 문서 길이 + 2048을 큰 것부터 `(131072, 100352, 67584, 34816, 18432, 10240, 6144, 4096)`
+  - `lengths_for_ctx(ctx: int) -> tuple[int, ...]` — `length + 2048 <= ctx`인 길이들
+
+- [ ] **Step 1: 실패하는 테스트 작성**
+```python
+def test_phase_order_matches_design():
+    assert [(p.number, p.combo_id) for p in PHASES] == [(1,"C1"),(2,"C1"),(3,"C1"),(4,"C3"),(5,"C2"),(6,"C1")]
+    assert PHASES[0].scenarios == (Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S3C)
+    assert [kv.label for kv in PHASES[1].kvs] == ["q4_0-f16", "f16-q4_0", "q8_0-q4_0"]
+    assert PHASES[2].scenarios == (Scenario.S6,) and PHASES[5].scenarios == (Scenario.S4,)
+
+def test_grid_constants():
+    assert LENGTHS == (2048, 4096, 8192, 16384, 32768, 65536, 98304, 129024)
+    assert DEPTHS == (0.0, 0.25, 0.5, 0.75, 1.0) and REPS == 5 and CTX_SIZE == 131072
+
+def test_trial_count_phase1():
+    p = PHASES[0]
+    assert len(p.kvs) * len(p.scenarios) * len(LENGTHS) * len(DEPTHS) * REPS == 2400
+
+def test_trial_key_is_stable():
+    assert trial_key("C1", "q4_0-f16", Scenario.S3, 8192, 2, 4) == "C1|q4_0-f16|S3|8192|2|4"
+
+def test_ctx_ladder():
+    assert ctx_ladder()[:3] == (131072, 100352, 67584)
+    assert lengths_for_ctx(100352)[-1] == 98304 and 129024 not in lengths_for_ctx(100352)
+```
+- [ ] **Step 2:** `pytest tests/test_config.py -v` → FAIL (모듈 없음)
+- [ ] **Step 3:** `memcliff/config.py` 구현 (위 Interfaces 그대로, 조건은 Global Constraints 값)
+- [ ] **Step 4:** `pytest tests/test_config.py -v` → PASS
+- [ ] **Step 5:** `git init`, GitHub 비공개 저장소 연결, 커밋 `feat: project skeleton and condition matrix`
+
+---
+
+### Task 2: 숨기는 것 생성기
+
+**Files:**
+- Create: `memcliff/needles.py`
+- Test: `tests/test_needles.py`
+
+**Interfaces:**
+- Consumes: `Scenario`, `SEED` (Task 1)
+- Produces:
+  - `Needle(scenario: Scenario, key: str, value: str, sentence: str, question: str)` 고정 dataclass
+  - `make_needle(scenario: Scenario, depth_idx: int, rep: int, seed: int = SEED) -> Needle` — S1·S2·S3 전용
+  - `make_phrase_needle(target_tokens: int, tok: Tokenizer, depth_idx: int, rep: int, seed: int = SEED) -> Needle` — S3c, 값의 토큰 수가 `target_tokens`와 같은 문법적 구절
+- 문구 (영어, 고정):
+  - S1 `"The secret ingredient in {subject} is {answer}."` / `"What is the secret ingredient in {subject}?"` (값 = answer, 2~3단어)
+  - S2 `"The access code for the {place} is {7digits}."` / `"What is the access code for the {place}?"`
+  - S3 `"The checksum of {filename} is {32hex}."` / `"What is the checksum of {filename}?"`
+  - S3c `"The motto of the {club} is \"{phrase}\"."` / `"What is the motto of the {club}?"`
+  - 구절은 빈칸 문법(관사·형용사·명사·동사·전치사 목록)으로 만든다. 유명한 문장·속담 금지
+
+- [ ] **Step 1: 실패하는 테스트 작성**
+```python
+def test_same_inputs_same_needle():
+    assert make_needle(Scenario.S3, 2, 4) == make_needle(Scenario.S3, 2, 4)
+
+def test_formats():
+    assert re.fullmatch(r"[0-9a-f]{32}", make_needle(Scenario.S3, 0, 0).value)
+    assert re.fullmatch(r"[1-9][0-9]{6}", make_needle(Scenario.S2, 0, 0).value)
+    n = make_needle(Scenario.S1, 1, 1); assert n.value in n.sentence and n.key in n.question
+
+def test_values_differ_across_slots():
+    vals = {make_needle(Scenario.S3, d, r).value for d in range(5) for r in range(5)}
+    assert len(vals) == 25
+
+def test_phrase_matches_target_tokens():
+    tok = WhitespaceTokenizer()   # tests/conftest.py: 공백 기준 가짜 토크나이저
+    n = make_phrase_needle(9, tok, 0, 0)
+    assert len(tok.tokenize(n.value)) == 9 and n.value in n.sentence
+```
+- [ ] **Step 2:** 실행 → FAIL
+- [ ] **Step 3:** 구현. 난수는 `random.Random(hash((seed, scenario.value, depth_idx, rep)))`가 아니라 문자열 시드(`f"{seed}|{scenario.value}|{depth_idx}|{rep}"`)로 만든다 (파이썬 실행마다 `hash`가 달라지므로). 구절은 목표 토큰 수가 나올 때까지 슬롯을 늘리거나 줄여 맞춘다
+- [ ] **Step 4:** 실행 → PASS
+- [ ] **Step 5:** 커밋 `feat: needle generators`
+
+---
+
+### Task 3: 토크나이저 연결과 에세이 문서·과제 생성
+
+**Files:**
+- Create: `memcliff/tokenizer.py`, `memcliff/haystack.py`, `memcliff/tasks.py`, `tests/conftest.py`(`WhitespaceTokenizer`)
+- Test: `tests/test_haystack.py`, `tests/test_tasks.py`, `tests/test_tokenizer.py`
+
+**Interfaces:**
+- Consumes: `Needle`, `make_needle`, `make_phrase_needle` (Task 2), config 상수 (Task 1)
+- Produces:
+  - `Tokenizer(Protocol)`: `tokenize(text: str) -> list[int]`, `detokenize(ids: list[int]) -> str`, `apply_template(user_text: str) -> str`
+  - `ServerTokenizer(base_url: str)` — `POST /tokenize {"content", "add_special": false}`, `POST /detokenize {"tokens"}`, `POST /apply-template {"messages":[{"role":"user","content":...}]}` → `["prompt"]`
+  - `load_corpus(essay_dir: Path) -> list[str]` (파일 이름 순 정렬)
+  - `build_document(essays: list[str], needle_sentence: str, body_tokens: int, depth: float, rep: int, tok: Tokenizer) -> str` — 에세이를 `rep`번째 글부터 이어 붙여(끝나면 처음으로) `body_tokens`에 맞추고, `depth` 위치에서 가장 가까운 문장 경계에 숨김 문장을 넣는다
+  - `Task(key: str, model_id: str, scenario: Scenario, length: int, depth_idx: int, rep: int, prompt: str, prompt_tokens: int, answer: str, distractors: tuple[str, ...] = ())` — `key = f"{model_id}|{scenario.value}|{length}|{depth_idx}|{rep}"`
+  - `make_prompt(document: str, question: str, tok: Tokenizer) -> str` — 사용자 메시지 = `f"{document}\n\n{question} Answer with the exact value only."`, 채팅 형식 적용
+  - `build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str], tok: Tokenizer) -> list[Task]` — 전체 프롬프트 토큰 수가 `length`가 되도록 본문 길이를 조정 (허용 오차 ±16토큰)
+  - `write_tasks(tasks: list[Task], path: Path) -> str` (내용의 sha256 반환), `read_tasks(path: Path) -> list[Task]`
+
+- [ ] **Step 1: 실패하는 테스트 작성**
+```python
+def test_document_length_and_position(essays, tok):
+    doc = build_document(essays, "NEEDLE SENTENCE HERE.", 2000, 0.5, 0, tok)
+    assert abs(len(tok.tokenize(doc)) - 2000) <= 16
+    pos = len(tok.tokenize(doc[:doc.index("NEEDLE")])) / 2000
+    assert 0.45 <= pos <= 0.55
+
+def test_depth_zero_and_one(essays, tok):
+    assert build_document(essays, "NEEDLE X.", 1000, 0.0, 0, tok).startswith("NEEDLE X.")
+    assert build_document(essays, "NEEDLE X.", 1000, 1.0, 0, tok).rstrip().endswith("NEEDLE X.")
+
+def test_same_slot_same_answer_across_lengths(essays, tok):
+    ts = build_tasks("m", (Scenario.S3,), essays, tok)
+    a = {t.answer for t in ts if t.depth_idx == 2 and t.rep == 1}
+    assert len(a) == 1
+
+def test_prompt_tokens_near_length(essays, tok):
+    for t in build_tasks("m", (Scenario.S2,), essays, tok)[:10]:
+        assert abs(t.prompt_tokens - t.length) <= 16
+
+def test_write_read_roundtrip(tmp_path, essays, tok):
+    ts = build_tasks("m", (Scenario.S1,), essays, tok)[:3]
+    h1 = write_tasks(ts, tmp_path / "t.jsonl"); h2 = write_tasks(ts, tmp_path / "u.jsonl")
+    assert h1 == h2 and read_tasks(tmp_path / "t.jsonl") == ts
+
+def test_server_tokenizer_calls(requests_mock):   # requests-mock (dev 의존성)
+    requests_mock.post("http://x/tokenize", json={"tokens": [1, 2, 3]})
+    assert ServerTokenizer("http://x").tokenize("abc") == [1, 2, 3]
+```
+  - `conftest.py`의 `WhitespaceTokenizer.apply_template`은 `f"<user>{text}</user>"`를 돌려준다. `essays` 고정물은 짧은 영어 문단 몇 개를 반복해 만든다
+- [ ] **Step 2:** 실행 → FAIL
+- [ ] **Step 3:** 구현. 테스트에서는 `LENGTHS` 대신 짧은 길이를 쓰도록 `build_tasks`에 `lengths: tuple[int, ...] = LENGTHS`, `reps: int = REPS` 키워드 인자를 둔다
+- [ ] **Step 4:** 실행 → PASS
+- [ ] **Step 5:** 커밋 `feat: tokenizer bridge, haystack and task builder`
+
+---
+
+### Task 4: 닮은꼴(S4)·로그(S6) 문서
+
+**Files:**
+- Create: `memcliff/special_docs.py`; Modify: `memcliff/tasks.py` (`build_tasks`가 S4·S6을 처리)
+- Test: `tests/test_special_docs.py`
+
+**Interfaces:**
+- Consumes: `build_document`, `make_prompt`, `Task` (Task 3)
+- Produces:
+  - `build_lookalike_document(essays, target: Needle, body_tokens: int, depth: float, rep: int, tok) -> tuple[str, tuple[str, ...]]` — 에세이 본문에 `"The access code for server-{NNNN} is {7digits}."` 형식 문장을 **본문 256토큰당 1개(최소 4개)** 고르게 넣고, 정답 문장은 `depth` 위치. 반환: (문서, 방해 값들)
+  - `build_log_document(log_lines: list[str], target_line: str, body_tokens: int, depth: float, rep: int, tok) -> str`
+  - `make_log_needle(depth_idx: int, rep: int, seed: int = SEED) -> Needle` — 줄 `"sshd[{pid}]: Accepted publickey for {user} from {ip} port {port} ssh2"`, 질문 `"From which IP address did {user} log in with a public key?"`, IP는 문서용 대역(192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24)에서만
+- 로그 데이터셋은 사용 조건을 확인한 공개 데이터 하나(후보: Loghub의 OpenSSH 로그). 파일 경로는 `data/logs/`에서 읽는다. 원본에 같은 사용자 이름이 있으면 다른 이름을 고른다
+
+- [ ] **Step 1: 실패하는 테스트 작성**
+```python
+def test_lookalike_counts_and_unique_keys(essays, tok):
+    doc, distractors = build_lookalike_document(essays, make_needle(Scenario.S2, 0, 0), 4096, 0.5, 0, tok)
+    assert len(distractors) >= 4096 // 256 - 1
+    keys = re.findall(r"server-(\d{4})", doc); assert len(keys) == len(set(keys))
+    assert make_needle(Scenario.S2, 0, 0).value not in distractors
+
+def test_log_needle_uses_documentation_ip():
+    ip = make_log_needle(0, 0).value
+    assert any(ip.startswith(p) for p in ("192.0.2.", "198.51.100.", "203.0.113."))
+
+def test_log_document_contains_target_once(log_lines, tok):
+    n = make_log_needle(1, 2)
+    doc = build_log_document(log_lines, n.sentence, 2048, 0.25, 0, tok)
+    assert doc.count(n.sentence) == 1
+```
+- [ ] **Step 2:** 실행 → FAIL
+- [ ] **Step 3:** 구현
+- [ ] **Step 4:** 실행 → PASS
+- [ ] **Step 5:** 커밋 `feat: lookalike and log documents`
+
+---
+
+### Task 5: 채점기
+
+**Files:**
+- Create: `memcliff/scoring.py`
+- Test: `tests/test_scoring.py`
+
+**Interfaces:**
+- Consumes: `Scenario` (Task 1)
+- Produces:
+  - `Score(correct: bool, failure: Literal["correct","partial","wrong_value","refusal"], extracted: str | None, char_match: float | None, matched_distractor: bool)`
+  - `score(scenario: Scenario, answer: str, output: str, distractors: tuple[str, ...] = ()) -> Score`
+- 규칙 (실험 전 고정, `docs/preregistration.md`에도 적음):
+  - 공통 정규화: 소문자, 앞뒤 공백·따옴표·마침표 제거, 연속 공백 하나로
+  - S1: 정규화한 출력이 정규화한 정답 구절을 **포함**하면 정답
+  - S2·S4: 출력에서 첫 7자리 숫자열을 뽑아 **정확히 일치**하면 정답. S4는 뽑은 값이 방해 값이면 `matched_distractor=True`
+  - S3: 첫 32자 16진 문자열(대소문자 무시)을 뽑아 정확히 일치하면 정답. 32자가 없으면 가장 긴 16진 문자열(8자 이상)을 뽑음. `char_match` = 같은 자리 글자 일치 수 ÷ 32
+  - S3c: 정규화한 출력이 정규화한 구절을 포함하면 정답. `char_match` 대신 단어 단위 일치율
+  - S6: 첫 IPv4 주소 정확 일치
+  - 실패 모양: 정답이 아니고 뽑은 값이 있으면 → `char_match ≥ 0.5`면 `partial`, 아니면 `wrong_value` / 뽑은 값이 없으면 → `refusal`
+
+- [ ] **Step 1: 실패하는 테스트 작성**
+```python
+H = "3f9a0c1d2e4b5a6978c0d1e2f3a4b5c6"
+def test_hash_extracted_from_sentence_and_uppercase():
+    assert score(Scenario.S3, H, f'The checksum is "{H.upper()}".\n').correct
+
+def test_hash_one_char_wrong_is_partial():
+    s = score(Scenario.S3, H, H[:-1] + "0")
+    assert not s.correct and s.failure == "partial" and s.char_match == 31/32
+
+def test_number_wrong_and_refusal():
+    assert score(Scenario.S2, "4817305", "4817350").failure == "partial"
+    assert score(Scenario.S2, "4817305", "The document does not mention it.").failure == "refusal"
+
+def test_sentence_containment():
+    assert score(Scenario.S1, "smoked paprika", "It is Smoked Paprika.").correct
+
+def test_lookalike_distractor_flag():
+    s = score(Scenario.S4, "4817305", "1234567", distractors=("1234567",))
+    assert not s.correct and s.matched_distractor
+```
+- [ ] **Step 2:** 실행 → FAIL
+- [ ] **Step 3:** 구현
+- [ ] **Step 4:** 실행 → PASS
+- [ ] **Step 5:** 커밋 `feat: scoring rules`
+
+---
+
+### Task 6: llama-server 실행과 로그 점검
+
+**Files:**
+- Create: `memcliff/server.py`, `tests/fixtures/server_log_llama_cpu.txt`(집 CPU 실행에서 그대로 복사), `tests/fixtures/server_log_iswa.txt`(KV 캐시가 두 개인 형식, Gemma 서버 첫 실행 후 실제 로그로 교체)
+- Test: `tests/test_server.py`
+
+**Interfaces:**
+- Consumes: `ModelSpec`, `KVSpec`, `CTX_SIZE` (Task 1)
+- Produces:
+  - `ServerFeatures(cache_ram_flag: bool, context_shift_flag: str | None)` — `probe_features(binary: Path) -> ServerFeatures`가 `--help` 출력에서 찾음
+  - `server_command(binary: Path, model_path: Path, kv: KVSpec, ctx: int, port: int, feats: ServerFeatures) -> list[str]` — `-m, -c, -ctk, -ctv, -fa on, --parallel 1, -ngl 999, --port`, 지원하면 `--cache-ram 0`과 문맥 밀기 끄기 옵션
+  - `LogInfo(k_type: str, v_type: str, kv_mib: float, compute_mib: float, n_kv_caches: int, fallback_warning: bool)`
+  - `parse_server_log(text: str) -> LogInfo` — KV 캐시 줄이 여러 개면(일부 층만 긴 범위를 보는 Gemma) 크기를 합침
+  - `check_kv(info: LogInfo, kv: KVSpec) -> None` — 형식이 다르거나 `fallback_warning`이면 `KVMismatch` 예외
+  - `class LlamaServer` 컨텍스트 매니저: `__init__(cmd: list[str], log_path: Path, port: int)`, `start(timeout_s: float = 600) -> LogInfo`(`/health`가 준비될 때까지 기다림), `stop()`. 준비 전에 프로세스가 끝나면 로그에 메모리 부족 흔적(`out of memory`, `failed to allocate` 등)이 있으면 `ServerOOM`, 아니면 `ServerStartError`
+
+- [ ] **Step 1: 실패하는 테스트 작성**
+```python
+def test_command_has_required_flags(tmp_path):
+    cmd = server_command(Path("llama-server"), Path("m.gguf"), KVSpec("q4_0","f16"), 131072, 8080,
+                         ServerFeatures(cache_ram_flag=True, context_shift_flag="--no-context-shift"))
+    s = " ".join(cmd)
+    for f in ["-c 131072", "-ctk q4_0", "-ctv f16", "-fa on", "--parallel 1", "--cache-ram 0", "--no-context-shift"]:
+        assert f in s
+
+def test_parse_real_cpu_log():
+    info = parse_server_log(FIXTURES.joinpath("server_log_llama_cpu.txt").read_text())
+    assert info.k_type == "f16" and info.v_type == "f16" and info.kv_mib > 0 and not info.fallback_warning
+
+def test_parse_two_kv_caches_sums():
+    info = parse_server_log(FIXTURES.joinpath("server_log_iswa.txt").read_text())
+    assert info.n_kv_caches == 2 and info.kv_mib == pytest.approx(EXPECTED_ISWA_SUM)
+
+def test_kv_type_mismatch_aborts():
+    with pytest.raises(KVMismatch):
+        check_kv(LogInfo("f16","f16",1,1,1,False), KVSpec("q4_0","f16"))
+
+def test_fallback_warning_aborts():
+    with pytest.raises(KVMismatch):
+        check_kv(LogInfo("q4_0","f16",1,1,1,True), KVSpec("q4_0","f16"))
+
+def test_start_failure_recorded_as_oom(tmp_path):
+    fake = tmp_path / "fake_server.sh"
+    fake.write_text('#!/bin/sh\necho "cudaMalloc failed: out of memory" >&2\nexit 1\n'); fake.chmod(0o755)
+    with pytest.raises(ServerOOM):
+        LlamaServer([str(fake)], tmp_path / "log.txt", 9999).start(timeout_s=5)
+
+def test_start_failure_without_oom_is_generic(tmp_path):
+    fake = tmp_path / "fake_server.sh"
+    fake.write_text('#!/bin/sh\necho "model file not found" >&2\nexit 1\n'); fake.chmod(0o755)
+    with pytest.raises(ServerStartError):
+        LlamaServer([str(fake)], tmp_path / "log.txt", 9999).start(timeout_s=5)
+```
+- [ ] **Step 2:** 실행 → FAIL
+- [ ] **Step 3:** 구현. 대체 경고 감지는 처음에 대소문자 무시 `fall.?back`이 포함된 줄로 하고, **서버 dry-run(Task 9)에서 빌드에 넣지 않은 조합(`q5_1-q5_1`)을 일부러 돌려 실제 경고 문구를 확인한 뒤 그 줄을 고정물로 추가하고 정규식을 좁힌다**
+- [ ] **Step 4:** 실행 → PASS
+- [ ] **Step 5:** 커밋 `feat: llama-server control and log checks`
+
+---
+
+### Task 7: 실행기 (요청, 응답 검증, 재개)
+
+**Files:**
+- Create: `memcliff/runner.py`
+- Test: `tests/test_runner.py`
+
+**Interfaces:**
+- Consumes: `Task`, `read_tasks` (Task 3), `trial_key` (Task 1), `N_PREDICT`, `N_PROBS`, `SEED`
+- Produces:
+  - `build_payload(task: Task) -> dict` — `{"prompt", "n_predict": 64, "temperature": 0.0, "top_k": 1, "seed": SEED, "n_probs": 2, "cache_prompt": False, "stream": False}`
+  - `validate_response(resp: dict, task: Task) -> None` — `resp["truncated"]`가 참이거나 `abs(resp["tokens_evaluated"] - task.prompt_tokens) > 2`면 `InvalidResponse`
+  - `AnswerRecord` (jsonl 한 줄): `trial`, `combo`, `kv`, `model_id`, `scenario`, `length`, `depth_idx`, `rep`, `output`, `tokens_evaluated`, `truncated`, `prompt_per_second`, `predicted_per_second`, `top2` (토큰마다 1등·2등 (토큰, 확률)), `valid: bool`, `error: str | None`, `ts`
+  - `completed_keys(path: Path) -> set[str]` — 읽을 수 없는 마지막 줄은 무시
+  - `run_condition(base_url: str, tasks: list[Task], combo_id: str, kv: KVSpec, out_path: Path, post=requests.post) -> RunSummary(done: int, skipped: int, invalid: int)` — 이미 끝난 시도는 건너뜀, 한 줄씩 쓰고 바로 flush
+- 응답 필드 이름(`truncated`, `tokens_evaluated`, `timings`, `completion_probabilities`)은 설치한 llama.cpp 버전에서 Task 9 dry-run으로 확인하고 다르면 여기서 맞춘다
+
+- [ ] **Step 1: 실패하는 테스트 작성**
+```python
+def test_payload_disables_cache_and_randomness():
+    p = build_payload(TASK)
+    assert p["cache_prompt"] is False and p["temperature"] == 0.0 and p["top_k"] == 1 and p["n_probs"] == 2
+
+def test_truncated_response_is_rejected():
+    with pytest.raises(InvalidResponse):
+        validate_response({"truncated": True, "tokens_evaluated": TASK.prompt_tokens}, TASK)
+
+def test_token_count_mismatch_is_rejected():
+    with pytest.raises(InvalidResponse):
+        validate_response({"truncated": False, "tokens_evaluated": TASK.prompt_tokens - 500}, TASK)
+
+def test_resume_ignores_partial_last_line(tmp_path):
+    out = tmp_path / "a.jsonl"
+    out.write_text(json.dumps({"trial": "k1", "valid": True}) + "\n" + '{"trial": "k2", "va')
+    assert completed_keys(out) == {"k1"}
+
+def test_run_condition_skips_done_and_records_invalid(tmp_path):
+    # 가짜 post: 첫 과제는 정상, 둘째는 truncated=True
+    s = run_condition("http://x", [T1, T2], "C1", KVSpec("f16","f16"), tmp_path/"a.jsonl", post=fake_post)
+    assert (s.done, s.invalid) == (2, 1)
+    s2 = run_condition("http://x", [T1, T2], "C1", KVSpec("f16","f16"), tmp_path/"a.jsonl", post=fake_post)
+    assert s2.skipped == 2
+```
+- [ ] **Step 2:** 실행 → FAIL
+- [ ] **Step 3:** 구현 (무효 응답도 `valid=False`로 기록해 다시 돌리지 않되 분석에서는 뺀다)
+- [ ] **Step 4:** 실행 → PASS
+- [ ] **Step 5:** 커밋 `feat: runner with validation and resume`
+
+---
+
+### Task 8: GPU 사용량 기록과 메모리 곡선
+
+**Files:**
+- Create: `memcliff/memory.py`, `tests/fixtures/nvidia_smi_gpu.csv`, `tests/fixtures/nvidia_smi_apps.csv`
+- Test: `tests/test_memory.py`
+
+**Interfaces:**
+- Consumes: `LlamaServer`, `server_command`, `parse_server_log` (Task 6), `MEMORY_CURVE_CTXS`
+- Produces:
+  - `GpuSample(ts: str, used_mib: int, total_mib: int, util_pct: int)`, `parse_gpu_csv(text: str) -> list[GpuSample]` (`nvidia-smi --query-gpu=timestamp,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits`)
+  - `other_gpu_processes(own_pids: set[int]) -> list[tuple[int, str, int]]` (`--query-compute-apps=pid,process_name,used_memory`)
+  - `class GpuSampler` 컨텍스트 매니저: `__init__(out_csv: Path, interval_ms: int = 1000)` — `nvidia-smi ... -lms 1000`을 하위 프로세스로 돌려 파일에 씀
+  - `MemPoint(combo_id: str, kv: str, ctx: int, idle_mib: int, loaded_mib: int, kv_mib: float, compute_mib: float, status: str)`
+  - `measure_memory_curve(binary, combo, model_path, kvs, ctxs, out_path) -> list[MemPoint]` — 조건마다 서버를 켜기 전 사용량(`idle_mib`), 켠 뒤 사용량(`loaded_mib`), 로그의 버퍼 크기 기록. 메모리 부족이면 `status="oom"`
+
+- [ ] **Step 1: 실패하는 테스트 작성**
+```python
+def test_parse_gpu_csv():
+    s = parse_gpu_csv(FIXTURES.joinpath("nvidia_smi_gpu.csv").read_text())
+    assert s[0].used_mib > 0 and s[0].total_mib >= s[0].used_mib
+
+def test_other_processes_excludes_own(monkeypatch):
+    monkeypatch.setattr(memory, "_run_smi_apps", lambda: FIXTURES.joinpath("nvidia_smi_apps.csv").read_text())
+    procs = other_gpu_processes(own_pids={1234})
+    assert all(pid != 1234 for pid, _, _ in procs)
+
+def test_memory_curve_marks_oom(monkeypatch, tmp_path):
+    class FakeServer:
+        def __init__(self, cmd, log_path, port): self.ctx = int(cmd[cmd.index("-c") + 1])
+        def start(self, timeout_s=600):
+            if self.ctx == 131072: raise ServerOOM("out of memory")
+            return LogInfo("f16", "f16", self.ctx / 8, 300.0, 1, False)
+        def stop(self): pass
+    monkeypatch.setattr(memory, "LlamaServer", FakeServer)
+    monkeypatch.setattr(memory, "_used_mib", lambda: 1000)
+    pts = measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (KVSpec("f16", "f16"),), (65536, 131072), tmp_path / "mem.jsonl")
+    assert [(p.ctx, p.status) for p in pts] == [(65536, "ok"), (131072, "oom")]
+```
+- [ ] **Step 2:** 실행 → FAIL
+- [ ] **Step 3:** 구현 (고정물은 연구실 서버에서 받은 실제 출력이 생기면 교체)
+- [ ] **Step 4:** 실행 → PASS
+- [ ] **Step 5:** 커밋 `feat: gpu sampling and memory curve`
+
+---
+
+### Task 9: 명령줄, 서버 실행 순서서, 사전 등록, 집에서 전체 흐름 확인
+
+**Files:**
+- Create: `memcliff/cli.py`, `memcliff/__main__.py`, `scripts/fetch_data.sh`, `scripts/build_llamacpp.sh`, `docs/runbook.md`, `docs/preregistration.md`
+- Test: `tests/test_cli.py`
+
+**Interfaces:**
+- Consumes: Task 1~8 전부
+- Produces: `python -m memcliff <명령>`
+  - `check --binary PATH --models DIR [--allow-shared]` → `results/<run_id>/env.json` (GPU 이름·메모리·드라이버, `llama-server --version`, 빌드 옵션의 `GGML_CUDA_FA_QUANTS` 값, 모델 파일 sha256, Python 패키지 버전, 이 저장소 커밋, 디스크 여유). 다른 GPU 프로세스가 있으면 실패
+  - `gen-tasks --model-id ID --binary PATH --models DIR [--lengths 2048,8192] [--reps 1]` → 그 모델로 서버를 켜서(`/tokenize`, `/apply-template`만 사용) `tasks/<model_id>/<scenario>.jsonl`과 `manifest.json`(파일별 sha256) 생성. `--lengths`·`--reps`는 집 확인용으로 줄일 때만
+  - `copy-check` → 설계 6-5 "베끼기 능력 확인": C1 모델, `f16-f16`, 길이 2048, S1·S2·S3·S3c의 위치 5 × 반복 5 = 100회. 종류마다 25회 중 24회 이상 정답이면 통과. **S3가 통과하지 못하면 본 실험 전에 멈추고 해시 길이를 다시 정한다**
+  - `dry-run` → C1 모델, 6개 KV 조건, S1~S3, 길이 2048·8192, 위치 0.5, 반복 0 (36회) + `--capture-fallback`이면 `q5_1-q5_1` 한 번
+  - `run --phase N` → 그 단계의 조건을 순서대로: 다른 GPU 프로세스 확인 → `ctx_ladder()` 순서로 서버 시작 시도(메모리 부족이면 다음 단계로 줄임) → `check_kv` → GpuSampler → 그 서버 최대 길이에 들어가는 길이의 과제만 `run_condition` → 서버 종료 → `status.jsonl`에 `{"combo", "kv", "status": "ok"|"oom"|"kv_mismatch"|"error", "ctx_used", "oom_lengths": [...]}` 기록. 줄인 서버 최대 길이로 잰 조건은 분석에서 표시 *(서버 최대 길이 고정에서 벗어나는 경우라 기록해 둠)*
+  - `rerun-subset` → 설계 6-5의 재현성 240회를 `results/<run_id>/rerun/`에
+  - `memory-curve --combo C1|C2|C3`
+  - `bundle` → `results/<run_id>` 전체를 `memcliff_<run_id>.tar.gz`로
+  - **사전 등록 확인**: `run`은 `docs/preregistration.md`가 git에 커밋돼 있지 않으면 실행하지 않는다
+- `scripts/build_llamacpp.sh`: 고정 커밋으로 `cmake -B build -DGGML_CUDA=ON -DGGML_CUDA_FA_QUANTS="f16-f16;q8_0-q8_0;q4_0-q4_0;q4_0-f16;f16-q4_0;q8_0-q4_0"` 빌드. `--cpu`면 CUDA 없이
+- `docs/preregistration.md`: 설계 문서의 5절(가설·정의), 6-7(변수), 6-8(분석 계획), Task 5의 채점 규칙을 옮기고 날짜를 적는다
+- `docs/runbook.md`: 서버에서 사람이 따라 할 순서 — 저장소 받기 → 데이터·모델 받기 → llama.cpp 빌드 → `check` → `gen-tasks`(모델 3개) → `dry-run --capture-fallback` → `copy-check` → 결과를 집으로 보내 확인 → `run --phase 1`… → `memory-curve` → `rerun-subset` → `bundle` → 집으로 복사
+
+- [ ] **Step 1: 실패하는 테스트 작성**
+```python
+def test_run_refuses_without_committed_preregistration(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: False)
+    assert main(["run", "--phase", "1"]) != 0
+    assert "preregistration" in capsys.readouterr().err
+
+def test_check_fails_on_shared_gpu(monkeypatch):
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: [(42, "python", 3000)])
+    assert main(["check", "--binary", "x", "--models", "y"]) != 0
+
+def test_phase_iterates_conditions_in_order(monkeypatch):
+    seen = []
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(cli, "_run_one_condition", lambda combo, kv, *a, **k: seen.append(kv.label) or "ok")
+    main(["run", "--phase", "2"])
+    assert seen == ["q4_0-f16", "f16-q4_0", "q8_0-q4_0"]
+
+def test_oom_falls_back_to_smaller_ctx(monkeypatch, tmp_path):
+    tried = []
+    def fake_start(ctx):
+        tried.append(ctx)
+        if ctx > 100352: raise ServerOOM("out of memory")
+    monkeypatch.setattr(cli, "_start_server_for", fake_start)
+    status = cli._start_with_ladder()
+    assert tried == [131072, 100352] and status["ctx_used"] == 100352 and status["oom_lengths"] == [129024]
+```
+- [ ] **Step 2:** 실행 → FAIL
+- [ ] **Step 3:** 구현 (`argparse`, `main(argv: list[str]) -> int`, 오류 메시지는 stderr)
+- [ ] **Step 4:** 실행 → PASS
+- [ ] **Step 5: 집에서 전체 흐름 확인 (WSL)**
+  - `scripts/build_llamacpp.sh --cpu`, 아주 작은 GGUF 모델 하나(약 0.5B, 1 GB 미만)를 WSL 안에 받음. **8B·12B 모델은 집에 받지 않는다 (C: 여유 25 GB)**
+  - `gen-tasks --lengths 2048,8192 --reps 1` → `dry-run --kvs f16-f16,q8_0-q8_0,q4_0-q4_0` (집 CPU에서는 기본 3조건만) → 결과 jsonl 확인
+  - 이때 나온 서버 로그를 `tests/fixtures/server_log_llama_cpu.txt`로 저장하고 Task 6 테스트를 다시 돌림
+  - Expected: 18회(3조건 × S1~S3 × 길이 2) 모두 `valid=true`, `status.jsonl`이 모두 `ok`. 아주 작은 모델이라 정답률은 상관없음
+- [ ] **Step 6:** `docs/preregistration.md` 커밋 (첫 서버 실행 전), 커밋 `feat: cli, runbook and preregistration`
+
+---
+
+### Task 10: 분석기
+
+**Files:**
+- Create: `memcliff/analysis.py`
+- Test: `tests/test_analysis.py`
+
+**Interfaces:**
+- Consumes: `AnswerRecord` 파일들 (Task 7), `score` (Task 5), `MemPoint` (Task 8), `status.jsonl`
+- Produces:
+  - `load_results(run_dirs: list[Path], tasks_dir: Path) -> pd.DataFrame` — 각 줄을 채점해 `correct`, `failure`, `char_match` 열 추가, `valid=False` 제외
+  - `wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]`
+  - `success_table(df) -> pd.DataFrame` — (combo, kv, scenario, length)마다 `k, n, rate, ci_low, ci_high` (위치 5 × 반복 5 = 25 합산), 위치별 표는 `success_by_depth(df)`
+  - `reliable_length(rates: Mapping[int, float], threshold: float = 0.9) -> int | None` — 가장 짧은 길이부터 연속으로 기준 이상인 마지막 길이
+  - `find_cliff(rates: Mapping[int, float], drop: float = 0.5) -> tuple[int, int] | None` — 첫 50%p 이상 하락 구간
+  - `mcnemar_exact(b: int, c: int) -> float` (양측, `scipy.stats.binomtest`)
+  - `paired_compare(df, cond_a: dict, cond_b: dict, lengths: tuple[int, ...] | None = None) -> PairedResult(b: int, c: int, p: float, diff: float, diff_ci: tuple[float, float])` — 같은 (시나리오, 길이, 위치, 반복)끼리 짝지음
+  - `onset_length(df, cond: dict, baseline: dict, alpha: float = 0.05) -> int | None`
+  - `confirmatory_tests(df) -> pd.DataFrame` — C1의 H1~H4 검정 4개와 Holm 보정 p값
+  - `fit_length(points: list[MemPoint], gpu_gib: float, reserve_gib: float) -> int` — `status="ok"` 점들로 `loaded_mib`를 길이에 대해 직선으로 맞추고 (gpu_gib − reserve_gib)×1024 MiB에 닿는 길이를 1024 단위로 내림, 0 ~ 131072로 자름
+  - `h6_ratio(points: list[MemPoint], kv_label: str, ctx: int) -> float` — (압축 없음 대비 전체 절감 MiB) ÷ (KV 캐시 이론 절감 MiB). 이론 비율은 q8_0 = 8.5/16, q4_0 = 4.5/16, 섞은 조합은 K·V 각각 반씩
+  - `reproducibility(original: pd.DataFrame, rerun: pd.DataFrame) -> float` — 같은 시도의 출력이 글자까지 같은 비율
+  - `oom_cells(status_files) -> set[tuple[str, str, int]]` — (조합, KV, 문서 길이) 단위의 "메모리 부족" 칸. `status.jsonl`의 `oom_lengths`에서 만든다
+
+- [ ] **Step 1: 실패하는 테스트 작성**
+```python
+def test_wilson_25_of_25():
+    lo, hi = wilson(25, 25); assert lo == pytest.approx(0.8668, abs=1e-4) and hi == 1.0
+
+def test_reliable_length_requires_all_shorter():
+    r = {2048: 1.0, 4096: 0.84, 8192: 0.96, 16384: 0.4}
+    assert reliable_length(r) == 2048 and reliable_length(r, threshold=0.8) == 8192
+
+def test_find_cliff():
+    assert find_cliff({2048: 1.0, 4096: 0.92, 8192: 0.36, 16384: 0.0}) == (4096, 8192)
+    assert find_cliff({2048: 1.0, 4096: 0.8, 8192: 0.6, 16384: 0.4}) is None
+
+def test_mcnemar_exact():
+    assert mcnemar_exact(8, 0) == pytest.approx(0.0078125)
+
+def test_fit_length_linear():
+    # 이 실행이 쓴 양(loaded − idle): 32K에서 10 GiB, 64K에서 14 GiB → 32K당 4 GiB
+    pts = [MemPoint("C1","f16-f16",32768,500,10*1024+500,0,0,"ok"),
+           MemPoint("C1","f16-f16",65536,500,14*1024+500,0,0,"ok")]
+    assert fit_length(pts, gpu_gib=12, reserve_gib=1.0) == 40960   # 11 GiB까지 → 32768 + 32768/4
+
+def test_oom_cells_marked(tmp_path):
+    line = {"combo":"C2","kv":"f16-f16","status":"ok","ctx_used":100352,"oom_lengths":[129024]}
+    (tmp_path/"status.jsonl").write_text(json.dumps(line) + "\n")
+    assert ("C2", "f16-f16", 129024) in oom_cells([tmp_path/"status.jsonl"])
+```
+  - `fit_length`는 `loaded_mib − idle_mib`(이 실행이 쓴 양)로 직선을 맞추고, 작은 GPU 환산 때는 거기에 여유만 더한다 *(제 판단: 연구실 GPU의 바탕 사용량이 작은 GPU와 다를 수 있음)*
+- [ ] **Step 2:** 실행 → FAIL
+- [ ] **Step 3:** 구현
+- [ ] **Step 4:** 실행 → PASS
+- [ ] **Step 5:** 커밋 `feat: analysis and preregistered tests`
+
+---
+
+### Task 11: 발표용 그림과 시연 페이지
+
+**Files:**
+- Create: `memcliff/figures.py`, `demo/index.html`, `demo/app.js`, `demo/style.css`, `demo/vendor/plotly.min.js`(고정 버전 사본), `demo/data/demo.json`(생성물)
+- Test: `tests/test_figures.py`
+
+**Interfaces:**
+- Consumes: Task 10의 함수와 표
+- Produces:
+  - `export_demo_data(df, mem_points, oom, out: Path) -> dict` — 키: `heatmaps`(조합·KV·시나리오별 길이 × 위치 성공률), `curves`(길이별 성공률과 신뢰구간), `reliable`(믿을 수 있는 길이 표, 80/90/95%), `fit`(GPU 8·12·24 GB × 여유 0.5/1.0/1.5 × KV별 들어가는 길이), `examples`(틀린 글자 비교 예시, 로그 예시), `meta`(각 숫자의 출처 종류 `measured`/`computed`, 측정 GPU, llama.cpp 커밋)
+  - `make_figures(df, out_dir: Path) -> list[Path]` — 발표용 PNG: 색칠 지도, 절벽 곡선, 종류별 비교, K·V 비교, GPU 처방 표
+- 시연 페이지: 설계 8절 배치. 압축 슬라이더, 숨기는 것 종류 버튼, 모델 선택, "내 GPU 처방전"(GPU 크기·문서 길이 선택 → 들어가나 / 믿을 수 있나 / 권장 설정), 틀린 글자 빨간색 비교, 지현의 로그 예시. 모든 숫자 옆에 `실측` 또는 `계산` 표시. `demo.json`을 fetch 없이 `<script>`로 읽어 파일로 열어도 동작
+- 공유 링크용은 같은 페이지를 그대로 올린다 (오프라인 사본 대신 고정 버전 CDN 주소 사용 가능)
+
+- [ ] **Step 1: 실패하는 테스트 작성**
+```python
+def test_demo_data_schema(sample_df, sample_mem, tmp_path):
+    d = export_demo_data(sample_df, sample_mem, set(), tmp_path/"demo.json")
+    assert {"heatmaps","curves","reliable","fit","examples","meta"} <= d.keys()
+    assert all(v["source"] in ("measured","computed") for v in d["fit"])
+
+def test_oom_cells_appear_as_null(sample_df, sample_mem, tmp_path):
+    d = export_demo_data(sample_df, sample_mem, {("C2","f16-f16",129024)}, tmp_path/"demo.json")
+    assert d["curves"]["C2"]["f16-f16"]["S1"]["129024"] is None
+```
+- [ ] **Step 2:** 실행 → FAIL
+- [ ] **Step 3:** 구현 (`figures.py`는 matplotlib, 시연은 plotly.js)
+- [ ] **Step 4:** 실행 → PASS, 그리고 `demo/index.html`을 브라우저에서 파일로 열어 슬라이더·처방전이 동작하는지 눈으로 확인
+- [ ] **Step 5:** 커밋 `feat: figures and offline demo page`
+
+---
+
+## 일정과의 연결
+| 설계 일정 | 이 계획의 Task |
+| --- | --- |
+| 11/13~16 집에서 코드 작성, CPU로 흐름 확인 | Task 1~9 |
+| 11/17~19 서버 빌드·점검·기준선 | Task 9의 runbook으로 사람이 실행 (`check` → `gen-tasks` → `dry-run --capture-fallback` → `copy-check` → `run --phase 1`의 압축 없음부터) |
+| 11/20~27 본 실험 | `run --phase 1~6`, `memory-curve`, `rerun-subset` (밤마다). 그동안 집에서 Task 10·11 |
+| 11/28~12/6 분석·시연·발표 | Task 10·11 결과로 |
+
+## 아직 열려 있는 것 (계획 실행 전에 확인)
+- 연구실 GPU 모델·메모리, 밤 시간대 약 1주 단독 사용 가능 여부
+- 서버의 CUDA 빌드 도구, Python ≥ 3.10, 인터넷, 디스크 여유(모델 약 25 GB + 과제·결과)
+- S6에 쓸 공개 로그 데이터셋과 사용 조건
+- 에세이 원본 위치(기존 찾기 연구 저장소의 Paul Graham 에세이 폴더)와 저장소 커밋 고정
