@@ -1,0 +1,7 @@
+data/
+results/
+tasks/
+*.gguf
+.venv/
+__pycache__/
+.pytest_cache/

@@ -1,0 +1,110 @@
+"""Condition matrix, experiment constants and run phases."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+
+
+class Scenario(str, Enum):
+    S1 = "S1"    # sentence
+    S2 = "S2"    # 7-digit number
+    S3 = "S3"    # 32-char lowercase hex hash
+    S3C = "S3c"  # length-matched phrase (control for S3)
+    S4 = "S4"    # look-alike distractors
+    S6 = "S6"    # log document
+
+
+@dataclass(frozen=True)
+class KVSpec:
+    k: str
+    v: str
+
+    @property
+    def label(self) -> str:
+        return f"{self.k}-{self.v}"
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    id: str
+    gguf_file: str
+    family: str
+
+
+@dataclass(frozen=True)
+class Combo:
+    id: str
+    model: ModelSpec
+
+
+@dataclass(frozen=True)
+class Phase:
+    number: int
+    combo_id: str
+    kvs: tuple[KVSpec, ...]
+    scenarios: tuple[Scenario, ...]
+
+
+# Grid
+LENGTHS = (2048, 4096, 8192, 16384, 32768, 65536, 98304, 129024)
+DEPTHS = (0.0, 0.25, 0.5, 0.75, 1.0)
+REPS = 5
+CTX_SIZE = 131072
+CTX_HEADROOM = 2048  # server ctx must exceed document length by this much
+
+# Generation
+N_PREDICT = 64
+N_PROBS = 2
+SEED = 20261208
+
+# Memory
+MEMORY_CURVE_CTXS = (4096, 16384, 32768, 65536, 98304, 131072)
+RESERVE_GIB = 1.0
+RESERVE_RANGE_GIB = (0.5, 1.5)
+GPU_SIZES_GIB = (8, 12, 24)
+
+# KV conditions (K type first, then V type)
+BASIC_KVS: tuple[KVSpec, ...] = (
+    KVSpec("f16", "f16"),
+    KVSpec("q8_0", "q8_0"),
+    KVSpec("q4_0", "q4_0"),
+)
+C1_EXTRA_KVS: tuple[KVSpec, ...] = (
+    KVSpec("q4_0", "f16"),
+    KVSpec("f16", "q4_0"),
+    KVSpec("q8_0", "q4_0"),
+)
+
+# Model/combo table (GGUF file names may be adjusted once models are downloaded)
+COMBOS: dict[str, Combo] = {
+    "C1": Combo("C1", ModelSpec("llama31-8b-q4km", "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf", "llama")),
+    "C2": Combo("C2", ModelSpec("llama31-8b-q8", "Meta-Llama-3.1-8B-Instruct-Q8_0.gguf", "llama")),
+    "C3": Combo("C3", ModelSpec("gemma3-12b-q4km", "gemma-3-12b-it-Q4_K_M.gguf", "gemma")),
+}
+
+_BASIC_SCENARIOS = (Scenario.S1, Scenario.S2, Scenario.S3)
+
+# Run order: design 6-1-1 items 1-6 (item 7, the memory curve, is not a phase)
+PHASES: tuple[Phase, ...] = (
+    Phase(1, "C1", BASIC_KVS, _BASIC_SCENARIOS + (Scenario.S3C,)),
+    Phase(2, "C1", C1_EXTRA_KVS, _BASIC_SCENARIOS),
+    Phase(3, "C1", BASIC_KVS, (Scenario.S6,)),
+    Phase(4, "C3", BASIC_KVS, _BASIC_SCENARIOS),
+    Phase(5, "C2", BASIC_KVS, _BASIC_SCENARIOS),
+    Phase(6, "C1", BASIC_KVS, (Scenario.S4,)),
+)
+
+
+def trial_key(combo_id: str, kv_label: str, scenario: Scenario, length: int,
+              depth_idx: int, rep: int) -> str:
+    return f"{combo_id}|{kv_label}|{Scenario(scenario).value}|{length}|{depth_idx}|{rep}"
+
+
+def ctx_ladder() -> tuple[int, ...]:
+    """Server ctx sizes to step down through on OOM, largest first."""
+    return tuple(sorted({n + CTX_HEADROOM for n in LENGTHS}, reverse=True))
+
+
+def lengths_for_ctx(ctx: int) -> tuple[int, ...]:
+    """Document lengths that fit in a server started with `ctx`."""
+    return tuple(n for n in LENGTHS if n + CTX_HEADROOM <= ctx)
