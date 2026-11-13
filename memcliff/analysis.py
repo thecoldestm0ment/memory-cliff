@@ -23,7 +23,9 @@ Data rules (preregistration section 6):
 - trials answered by a server with ctx < CTX_SIZE are flagged reduced_ctx;
 - each experiment job's job_meta.json task sha256s must equal tasks/<model>/manifest.json,
   and each task file read must match its manifest entry; otherwise AnalysisError;
-- memory curves: only status == "ok" points enter fits and H6 ratios.
+- memory curves follow the same source rule: a condition with a kv_mismatch memory point
+  or kv_mismatch status line in a run loses its whole curve of that run (replaced only by a
+  re-measure run's curve); then only status == "ok" points enter fits and H6 ratios.
 
 Every number in summary.json sits in an object whose "source" is "measured" (counted or
 read in this experiment) or "computed" (small-GPU conversion: fit lengths, H5 usable
@@ -63,6 +65,8 @@ MAIN_THRESHOLD = 0.9
 THRESHOLDS = (0.8, 0.9, 0.95)
 CLIFF_DROP = 0.5
 SILENT_FAILURE_LEVEL = 0.5       # H7: "many silent failures" above this share
+# Characters of one trial are correlated, so this interval is far narrower than a real 95 % CI.
+CHAR_CI_METHOD = "wilson over pooled characters (S3c: answer words); not independent; descriptive"
 RESERVES_GIB = (RESERVE_RANGE_GIB[0], RESERVE_GIB, RESERVE_RANGE_GIB[1])
 BASELINE_KV = "f16-f16"
 KV_TYPE_RATIO = {"f16": 1.0, "q8_0": 8.5 / 16, "q4_0": 4.5 / 16}
@@ -165,6 +169,13 @@ def _exploratory(combo: str, scenario: str) -> bool:
     return not (combo == "C1" and scenario in H1_SCENARIOS)
 
 
+def _ratio_exploratory(combo: str, kv: str, scenario: str) -> bool:
+    """Reliable-length ratios vs f16-f16: only C1 q4_0-q4_0 on S1-S3 is the effect size of a
+    confirmatory test (H2, preregistration 4-2). The 8-bit comparison is exploratory (4-1),
+    and so are the other KV conditions, S3c, S4, S6, C2 and C3."""
+    return not (combo == "C1" and kv == "q4_0-q4_0" and scenario in BASIC_SCENARIOS)
+
+
 def _jsonable(x):
     if isinstance(x, dict):
         return {str(k): _jsonable(v) for k, v in x.items()}
@@ -265,16 +276,10 @@ class _RunSet:
     def _scan(self, path: Path) -> _Run:
         if not path.is_dir():
             raise AnalysisError(f"run folder {path} not found")
-        jobs = {d.name: d for d in sorted(path.iterdir(), key=lambda d: _job_order(d.name))
-                if d.is_dir() and _job_kind(d.name)}
+        jobs = _experiment_jobs(path)
         metas = {name: self._check_meta(d) for name, d in jobs.items()}
-        status = []
-        for name, d in jobs.items():
-            if (d / STATUS_FILE).exists():
-                status += [{**line, "run_id": path.name, "job": name}
-                           for line in _read_jsonl(d / STATUS_FILE)
-                           if "combo" in line and "kv" in line]
-        mismatch = {(s["combo"], s["kv"]) for s in status if s.get("status") == "kv_mismatch"}
+        status = _status_lines(path, jobs)
+        mismatch = _mismatched(status)
         memory_metas = {}
         for f in sorted((path / MEMORY_DIR).glob("job_meta_*.json")):
             try:
@@ -344,7 +349,7 @@ class _RunSet:
     def load(self, kind: str = "phase") -> Loaded:
         if kind not in JOB_KINDS:
             raise ValueError(f"kind must be one of {sorted(JOB_KINDS)}")
-        primary, others = self.runs[0], self.runs[1:]
+        primary = self.runs[0]
         per_run = {run.run_id: self._job_records(run, kind) for run in self.runs}
         present = {rid: {(r["combo"], r["kv"]) for r in recs.values()}
                    | {(s["combo"], s["kv"]) for s in lines}
@@ -353,35 +358,21 @@ class _RunSet:
         def n_records(rid: str, cond: Cond) -> int:
             return sum(1 for r in per_run[rid][0].values() if (r["combo"], r["kv"]) == cond)
 
-        sources = {c: primary.run_id for c in present[primary.run_id] if c not in primary.mismatch}
+        sources, replacements, unused = _choose_sources(
+            [r.run_id for r in self.runs], present, {r.run_id: r.mismatch for r in self.runs})
         kv_rows = []
-        for cond in sorted(primary.mismatch & present[primary.run_id]):
-            repl = next((r for r in reversed(others)
-                         if cond in present[r.run_id] and cond not in r.mismatch), None)
+        for cond, repl in replacements:
             lines = [s for s in primary.status
                      if (s["combo"], s["kv"]) == cond and s.get("status") == "kv_mismatch"]
             kv_rows.append({"combo": cond[0], "kv": cond[1], "run_id": primary.run_id,
                             "jobs": sorted({s["job"] for s in lines}, key=_job_order),
                             "detail": next((s.get("detail") for s in lines if s.get("detail")), None),
-                            "replaced_by": repl.run_id if repl else None,
+                            "replaced_by": repl,
                             "n_records_excluded": n_records(primary.run_id, cond),
                             "source": MEASURED})
-            if repl is not None:
-                sources[cond] = repl.run_id
-        ignored = []
-        for run in others:
-            for cond in sorted(present[run.run_id]):
-                if sources.get(cond) == run.run_id:
-                    continue
-                if cond not in primary.mismatch:
-                    reason = "not a kv_mismatch condition of the primary run"
-                elif cond in run.mismatch:
-                    reason = "kv_mismatch in this run too"
-                else:
-                    reason = f"replaced by the later run {sources.get(cond)}"
-                ignored.append({"combo": cond[0], "kv": cond[1], "run_id": run.run_id,
-                                "n_records": n_records(run.run_id, cond), "reason": reason,
-                                "source": MEASURED})
+        ignored = [{"combo": cond[0], "kv": cond[1], "run_id": rid,
+                    "n_records": n_records(rid, cond), "reason": reason, "source": MEASURED}
+                   for rid, cond, reason in unused]
 
         rows = []
         for rid, (recs, _, _) in per_run.items():
@@ -484,30 +475,94 @@ class _RunSet:
                 f"{v!r}: {', '.join(js)}" for v, js in servers.items()))
         return {"registered_commit": registered, "jobs": jobs, "flags": flags}
 
-    def memory(self) -> tuple[list[MemPoint], list[dict]]:
-        return _select_memory([(run.run_id, _read_memory(run.path)) for run in self.runs])
+    def memory(self) -> tuple[list[MemPoint], dict]:
+        return _select_memory([(run.run_id, _read_memory(run.path), run.mismatch)
+                               for run in self.runs])
 
 
-def _select_memory(per_run: list[tuple[str, list[MemPoint]]]) -> tuple[list[MemPoint], list[dict]]:
-    """Memory points per condition from the primary run; a condition with a kv_mismatch
-    point there comes from the latest re-measure run that has "ok" points for it and no
-    kv_mismatch point. Returns (points, replacement rows)."""
-    primary_id, primary = per_run[0]
-    chosen: list[MemPoint] = []
-    replaced = []
-    for cond in sorted({(p.combo_id, p.kv) for p in primary}):
-        mine = [p for p in primary if (p.combo_id, p.kv) == cond]
-        if any(p.status == "kv_mismatch" for p in mine):
-            for rid, pts in reversed(per_run[1:]):
-                theirs = [p for p in pts if (p.combo_id, p.kv) == cond]
-                if (any(p.status == "ok" for p in theirs)
-                        and not any(p.status == "kv_mismatch" for p in theirs)):
-                    replaced.append({"combo": cond[0], "kv": cond[1], "run_id": primary_id,
-                                     "replaced_by": rid})
-                    mine = theirs
-                    break
-        chosen += mine
-    return chosen, replaced
+def _experiment_jobs(run_dir: Path) -> dict[str, Path]:
+    """Experiment job folders (phase<N>, rerun) of a run, phases in number order."""
+    return {d.name: d for d in sorted(run_dir.iterdir(), key=lambda d: _job_order(d.name))
+            if d.is_dir() and _job_kind(d.name)}
+
+
+def _status_lines(run_dir: Path, jobs: Mapping[str, Path]) -> list[dict]:
+    lines = []
+    for name, d in jobs.items():
+        if (d / STATUS_FILE).exists():
+            lines += [{**line, "run_id": run_dir.name, "job": name}
+                      for line in _read_jsonl(d / STATUS_FILE) if "combo" in line and "kv" in line]
+    return lines
+
+
+def _mismatched(status: Iterable[dict]) -> set:
+    return {(s["combo"], s["kv"]) for s in status if s.get("status") == "kv_mismatch"}
+
+
+def _choose_sources(run_ids: Sequence[str], present: Mapping[str, set],
+                    mismatch: Mapping[str, set]) -> tuple[dict, list[tuple], list[tuple]]:
+    """The data-source rule of preregistration section 6, shared by trials and memory points.
+
+    A (combo, kv) condition comes from the primary run (run_ids[0]) unless it has a
+    kv_mismatch there; then from the latest re-measure run that holds it without
+    kv_mismatch, or from no run at all. Returns (condition -> run_id,
+    [(condition, replacing run_id or None)] for the primary run's kv_mismatch conditions,
+    [(run_id, condition, reason)] for re-measure data left unused)."""
+    primary, others = run_ids[0], run_ids[1:]
+    sources = {c: primary for c in present[primary] if c not in mismatch[primary]}
+    replacements = []
+    for cond in sorted(mismatch[primary] & present[primary]):
+        repl = next((r for r in reversed(others)
+                     if cond in present[r] and cond not in mismatch[r]), None)
+        replacements.append((cond, repl))
+        if repl is not None:
+            sources[cond] = repl
+    unused = []
+    for rid in others:
+        for cond in sorted(present[rid]):
+            if sources.get(cond) == rid:
+                continue
+            if cond not in mismatch[primary]:
+                reason = "not a kv_mismatch condition of the primary run"
+            elif cond not in present[primary]:
+                reason = "kv_mismatch condition without data in the primary run"
+            elif cond in mismatch[rid]:
+                reason = "kv_mismatch in this run too"
+            else:
+                reason = f"replaced by the later run {sources[cond]}"
+            unused.append((rid, cond, reason))
+    return sources, replacements, unused
+
+
+def _select_memory(per_run: Sequence[tuple[str, list[MemPoint], set]]) -> tuple[list[MemPoint], dict]:
+    """Memory points under the trial rule (_choose_sources). A condition counts as
+    kv_mismatch in a run if its memory curve there has a kv_mismatch point or an experiment
+    status line of that run says kv_mismatch ("excluded from that run" covers its memory
+    curve too). per_run: (run_id, points, status-line kv_mismatch conditions), primary first.
+    Returns (points used, {"kv_mismatch": rows, "ignored_remeasure": rows})."""
+    ids = [rid for rid, _, _ in per_run]
+    points = {rid: pts for rid, pts, _ in per_run}
+    present = {rid: {(p.combo_id, p.kv) for p in pts} for rid, pts in points.items()}
+    by_point = {rid: {(p.combo_id, p.kv) for p in pts if p.status == "kv_mismatch"}
+                for rid, pts in points.items()}
+    by_status = {rid: set(mm) for rid, _, mm in per_run}
+    sources, replacements, unused = _choose_sources(
+        ids, present, {rid: by_point[rid] | by_status[rid] for rid in ids})
+
+    def count(rid: str, cond: Cond) -> int:
+        return sum(1 for p in points[rid] if (p.combo_id, p.kv) == cond)
+
+    kv_rows = [{"combo": cond[0], "kv": cond[1], "run_id": ids[0],
+                "evidence": [name for name, conds in (("memory point", by_point[ids[0]]),
+                                                      ("status line", by_status[ids[0]]))
+                             if cond in conds],
+                "replaced_by": repl, "n_points_excluded": count(ids[0], cond), "source": MEASURED}
+               for cond, repl in replacements]
+    ignored = [{"combo": cond[0], "kv": cond[1], "run_id": rid, "n_points": count(rid, cond),
+                "reason": reason, "source": MEASURED} for rid, cond, reason in unused]
+    chosen = [p for rid, pts, _ in per_run for p in pts
+              if sources.get((p.combo_id, p.kv)) == rid]
+    return chosen, {"kv_mismatch": kv_rows, "ignored_remeasure": ignored}
 
 
 def _read_memory(run_dir: Path) -> list[MemPoint]:
@@ -565,12 +620,16 @@ def oom_cells(status_files: Iterable[Path], df: pd.DataFrame | None = None) -> s
 
 
 def load_memory_points(run_dirs: Sequence[Path]) -> list[MemPoint]:
-    """Memory points of the primary run (kv_mismatch conditions from a re-measure run)."""
+    """Memory points under the trial rule: from the primary run, except kv_mismatch
+    conditions (a kv_mismatch memory point or experiment status line in that run), which
+    come from the latest re-measure run that holds them without kv_mismatch, or are left
+    out. Fits and H6 still use only status "ok" points."""
     runs = [Path(p) for p in run_dirs]
     for p in runs:
         if not p.is_dir():
             raise AnalysisError(f"run folder {p} not found")
-    return _select_memory([(p.name, _read_memory(p)) for p in runs])[0]
+    return _select_memory([(p.name, _read_memory(p), _mismatched(_status_lines(p, _experiment_jobs(p))))
+                           for p in runs])[0]
 
 
 # ---------------------------------------------------------------- rates and curves
@@ -965,7 +1024,8 @@ def failure_shapes(df: pd.DataFrame) -> pd.DataFrame:
     refusal, partial and silent (partial + wrong_value, H7) shares with Wilson intervals,
     matched distractors, mean char_match, and the character-level match rate (matched
     characters / answer characters over failures with an extracted value; answer words for
-    S3c) with a Wilson interval that treats characters as independent (descriptive)."""
+    S3c) with a Wilson interval that treats characters as independent: descriptive only,
+    labelled in every row by char_ci_method (CHAR_CI_METHOD)."""
     rows = []
     for (combo, kv, sc), part in df.groupby(["combo", "kv", "scenario"], sort=True):
         fail = part[~part["correct"].astype(bool)]
@@ -989,7 +1049,8 @@ def failure_shapes(df: pd.DataFrame) -> pd.DataFrame:
         row["char_match_mean"] = float(cm.mean()) if cm.notna().any() else math.nan
         row["char_units_matched"], row["char_units_total"] = matched, total
         rate, lo, hi = _rate_cols(matched, total)
-        row.update({"char_rate": rate, "char_ci_low": lo, "char_ci_high": hi})
+        row.update({"char_rate": rate, "char_ci_low": lo, "char_ci_high": hi,
+                    "char_ci_method": CHAR_CI_METHOD})
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -1202,7 +1263,7 @@ def _curve_sections(df: pd.DataFrame, table: pd.DataFrame, oom: set) -> dict:
                        "reliable_f16": base["length"], "reliable_kv": mine["length"],
                        "ratio_f16_over_kv": ratio,
                        "censored": bool(base["censored"] or mine["censored"]),
-                       "source": MEASURED, "exploratory": _exploratory(combo, sc)})
+                       "source": MEASURED, "exploratory": _ratio_exploratory(combo, kv, sc)})
     cliffs = _cliff_rows(curve_map)
     h1_rows = [c for c in cliffs if c["combo"] == "C1" and c["scenario"] in H1_SCENARIOS]
     onsets = []
@@ -1231,11 +1292,15 @@ def _curve_sections(df: pd.DataFrame, table: pd.DataFrame, oom: set) -> dict:
 
 
 def _failure_sections(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict], list[dict]]:
-    """Failure shapes per condition (H4 rows marked) and H7 silent failures per combo."""
+    """Failure shapes per condition and H7 silent failures per combo. The C1 K-only / V-only
+    rows are the H4 failure-shape description (preregistration 2 and 4-1: description under
+    a confirmatory hypothesis, like H1), so they are not exploratory; the rest is (H7)."""
     shapes = failure_shapes(df)
     h4_kvs = {"q4_0-f16", "f16-q4_0"}
-    shape_rows = [{**r, "h4_description": r["combo"] == "C1" and r["kv"] in h4_kvs,
-                   "source": MEASURED, "exploratory": True} for r in _records(shapes)]
+    shape_rows = []
+    for r in _records(shapes):
+        h4 = r["combo"] == "C1" and r["kv"] in h4_kvs
+        shape_rows.append({**r, "h4_description": h4, "source": MEASURED, "exploratory": not h4})
     h7 = []
     for combo, part in (df.groupby("combo", sort=True) if len(df) else []):
         fail = part[~part["correct"]]
@@ -1304,16 +1369,17 @@ def _memory_sections(mem: list[MemPoint], curve_map: dict, details: dict) -> dic
             ctxs = sorted({p.ctx for p in pts if p.kv == kv} & base_ctx)
             per_ctx = {}
             for ctx in ctxs:
+                # per-field sources: the actual saving is a difference of GPU readings
+                # (measured); the theoretical saving and the ratio are computed
                 actual, theory = _h6_parts(pts, kv, ctx)
-                per_ctx[ctx] = actual / theory
-                h6_rows.append({"combo": combo, "kv": kv, "ctx": ctx, "actual_saving_mib": actual,
-                                "theoretical_saving_mib": theory, "ratio": actual / theory,
-                                "source": COMPUTED, "exploratory": True})
+                per_ctx[ctx] = {"combo": combo, "kv": kv, "ctx": ctx,
+                                "actual_saving_mib": {"value": actual, "source": MEASURED},
+                                "theoretical_saving_mib": {"value": theory, "source": COMPUTED},
+                                "ratio": actual / theory, "source": COMPUTED, "exploratory": True}
+                h6_rows.append(per_ctx[ctx])
             if ctxs:      # judged at the largest ctx where both are "ok"
-                top = max(ctxs)
-                h6_judge.append({"combo": combo, "kv": kv, "ctx": top, "ratio": per_ctx[top],
-                                 "below_one": per_ctx[top] < 1, "source": COMPUTED,
-                                 "exploratory": True})
+                top = per_ctx[max(ctxs)]
+                h6_judge.append({**top, "below_one": top["ratio"] < 1})
     return {"fit_lengths": fits, "fit_unavailable": unavailable, "h5": h5,
             "h6": {"ratios": h6_rows, "judgement": h6_judge}}
 
@@ -1343,7 +1409,7 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
     expl_rows = [{**r, "source": MEASURED, "exploratory": True}
                  for r in _records(exploratory_tests(df, oom))]
     shapes, shape_rows, h7 = _failure_sections(df)
-    mem, mem_replaced = runs.memory()
+    mem, mem_report = runs.memory()
     ms = _memory_sections(mem, cs["curve_map"], cs["details"])
     flag_shared = lambda rows: [{**r, "shared_gpu": shared.get((r["combo"], r["kv"]), False),
                                  "source": MEASURED, "exploratory": True} for r in rows]
@@ -1397,7 +1463,9 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
         "fit_lengths": ms["fit_lengths"],
         "h5": ms["h5"],
         "h6": ms["h6"],
-        "memory": {"replaced": mem_replaced, "fit_unavailable": ms["fit_unavailable"],
+        "memory": {"kv_mismatch": mem_report["kv_mismatch"],
+                   "ignored_remeasure": mem_report["ignored_remeasure"],
+                   "fit_unavailable": ms["fit_unavailable"],
                    "excluded_points": [{"combo": p.combo_id, "kv": p.kv, "ctx": p.ctx,
                                         "status": p.status, "source": MEASURED}
                                        for p in mem if p.status != "ok"]},

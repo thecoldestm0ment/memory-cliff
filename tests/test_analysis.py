@@ -11,7 +11,8 @@ import pytest
 
 from memcliff.analysis import (
     AnalysisError, agresti_min_ci, analyze_run, confirmatory_tests, failure_shapes,
-    find_cliff, fit_doc_length, fit_length, h6_ratio, holm, load_all, load_results,
+    find_cliff, fit_doc_length, fit_length, h6_ratio, holm, load_all, load_memory_points,
+    load_results,
     mcnemar_exact, onset_length, oom_cells, paired_compare, reliable_detail, reliable_length,
     reproducibility, success_by_depth, success_table, wilson,
 )
@@ -297,6 +298,9 @@ def test_failure_shapes_and_char_rate():
     assert f.char_match_mean == pytest.approx((31 / 32 + 0.25) / 2)
     assert (f.char_units_matched, f.char_units_total) == (39, 64)
     assert (f.char_ci_low, f.char_ci_high) == pytest.approx(wilson(39, 64))
+    # characters of one trial are correlated: the interval must say it is not a real 95 % CI
+    assert f.char_ci_method == ("wilson over pooled characters (S3c: answer words); "
+                                "not independent; descriptive")
 
 
 # ---------------------------------------------------------------- memory
@@ -586,12 +590,15 @@ def test_missing_job_meta_is_an_error(world):
 
 
 # ---------------------------------------------------------------- whole run
-def mem_lines():
-    """C1 memory curve: f16 = 5000 + 0.125 MiB/token (OOM at 131072); q4 = 5200 + 0.03515625."""
-    pts = [mp(F16, 32768, 9096, 4096.0), mp(F16, 65536, 13192, 8192.0),
-           mp(F16, 131072, 0, status="oom"),
-           mp(Q4, 32768, 6352, 1152.0), mp(Q4, 65536, 7504, 2304.0), mp(Q4, 131072, 9808, 4608.0),
-           mp(VONLY, 32768, 6000, 2600.0, status="kv_mismatch")]
+def mem_lines(points=None):
+    """C1 memory curve: f16 = 5000 + 0.125 MiB/token (OOM at 131072); q4 = 5200 + 0.03515625;
+    V only has ok points at 65536 and 131072 but a kv_mismatch point at 32768."""
+    pts = points if points is not None else [
+        mp(F16, 32768, 9096, 4096.0), mp(F16, 65536, 13192, 8192.0),
+        mp(F16, 131072, 0, status="oom"),
+        mp(Q4, 32768, 6352, 1152.0), mp(Q4, 65536, 7504, 2304.0), mp(Q4, 131072, 9808, 4608.0),
+        mp(VONLY, 32768, 6000, 2600.0, status="kv_mismatch"),
+        mp(VONLY, 65536, 9000, 5200.0), mp(VONLY, 131072, 12000, 10400.0)]
     return [json.dumps(p.__dict__) for p in pts]
 
 
@@ -681,7 +688,7 @@ def test_analyze_run_memory_numbers(full_run, tmp_path):
     results, tasks_dir = full_run
     s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
     fit = {(f["kv"], f["gpu_gib"], f["reserve_gib"]): f for f in s["fit_lengths"]}
-    assert len(fit) == 2 * 3 * 3                              # f16 and q4; V only has no ok point
+    assert len(fit) == 2 * 3 * 3                    # f16 and q4; V only has a kv_mismatch point
     assert (fit[(F16, 8, 1.0)]["ctx"], fit[(F16, 8, 1.0)]["doc_length"]) == (16384, 14336)
     assert (fit[(Q4, 8, 1.0)]["ctx"], fit[(Q4, 8, 1.0)]["doc_length"]) == (55296, 53248)
     assert all(f["source"] == "computed" and f["exploratory"] for f in fit.values())
@@ -700,6 +707,79 @@ def test_analyze_run_memory_numbers(full_run, tmp_path):
     ratios = {(r["kv"], r["ctx"]): r for r in s["h6"]["ratios"]}
     assert ratios[(Q4, 32768)]["ratio"] == pytest.approx(2744 / 2944)
     assert all(r["source"] == "computed" for r in ratios.values())
+
+
+def test_analyze_run_tags_follow_the_preregistration(full_run, tmp_path):
+    results, tasks_dir = full_run
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    # section 2: the H4 failure-shape description belongs to a confirmatory hypothesis (like H1)
+    shapes = {(f["kv"], f["scenario"]): f for f in s["failure_shapes"]}
+    assert shapes[(KONLY, "S3")]["exploratory"] is False and shapes[(KONLY, "S3")]["h4_description"]
+    assert shapes[(VONLY, "S1")]["exploratory"] is False
+    assert shapes[(Q4, "S1")]["exploratory"] is True and not shapes[(Q4, "S1")]["h4_description"]
+    assert "descriptive" in shapes[(KONLY, "S3")]["char_ci_method"]
+    # 4-1: the 8-bit comparison is exploratory; the q4 ratio is the H2 effect size (4-2)
+    ratios = {(r["kv"], r["scenario"]): r for r in s["reliable_ratios"]}
+    assert ratios[(Q8, "S1")]["exploratory"] is True
+    assert ratios[(Q4, "S1")]["exploratory"] is False
+    assert ratios[(Q4, "S3c")]["exploratory"] is True and ratios[(KONLY, "S3")]["exploratory"] is True
+    # H6: the actual saving is a measured MiB difference, the theoretical saving is computed
+    h6 = {(r["kv"], r["ctx"]): r for r in s["h6"]["ratios"]}[(Q4, 32768)]
+    assert h6["actual_saving_mib"] == {"value": 2744.0, "source": "measured"}
+    assert h6["theoretical_saving_mib"] == {"value": 2944.0, "source": "computed"}
+    judge = {j["kv"]: j for j in s["h6"]["judgement"]}[Q4]
+    assert judge["actual_saving_mib"] == {"value": 5688.0, "source": "measured"}
+    assert judge["source"] == "computed"
+
+
+def test_memory_kv_mismatch_condition_excluded_without_remeasure(full_run, tmp_path):
+    results, tasks_dir = full_run
+    # V only has ok points at two ctx sizes, but a kv_mismatch point in the same run
+    assert {p.kv for p in load_memory_points([results / "run1"])} == {F16, Q4}
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    assert VONLY not in {f["kv"] for f in s["fit_lengths"]}
+    assert VONLY not in {r["kv"] for r in s["h6"]["ratios"]}
+    assert s["memory"]["kv_mismatch"] == [{"combo": "C1", "kv": VONLY, "run_id": "run1",
+                                           "evidence": ["memory point"], "replaced_by": None,
+                                           "n_points_excluded": 3, "source": "measured"}]
+    assert s["memory"]["ignored_remeasure"] == []
+
+
+def test_memory_kv_mismatch_condition_replaced_by_remeasure_run(full_run, tmp_path):
+    results, tasks_dir = full_run
+    mem2 = results / "run2" / "memory"
+    mem2.mkdir(parents=True)
+    # the re-measure run measured V only again (and f16, which must be ignored)
+    mem2.joinpath("C1.jsonl").write_text("\n".join(mem_lines([
+        mp(VONLY, 32768, 6400, 2600.0), mp(VONLY, 65536, 8448, 5200.0),
+        mp(F16, 32768, 1, 4096.0), mp(F16, 65536, 2, 8192.0)])) + "\n")
+    pts = load_memory_points([results / "run1", results / "run2"])
+    assert sorted((p.kv, p.ctx, p.loaded_mib - p.idle_mib) for p in pts if p.kv == VONLY) == [
+        (VONLY, 32768, 6400), (VONLY, 65536, 8448)]
+    assert {(p.ctx, p.loaded_mib - p.idle_mib) for p in pts if p.kv == F16} >= {(32768, 9096)}
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out", remeasure_run_ids=("run2",))
+    fit = {(f["kv"], f["gpu_gib"], f["reserve_gib"]): f for f in s["fit_lengths"]}
+    assert fit[(VONLY, 8, 1.0)]["slope_mib_per_token"] == pytest.approx(2048 / 32768)
+    assert fit[(F16, 8, 1.0)]["ctx"] == 16384                  # f16 still from the primary run
+    assert s["memory"]["kv_mismatch"][0]["replaced_by"] == "run2"
+    assert s["memory"]["ignored_remeasure"] == [
+        {"combo": "C1", "kv": F16, "run_id": "run2", "n_points": 2,
+         "reason": "not a kv_mismatch condition of the primary run", "source": "measured"}]
+
+
+def test_status_line_kv_mismatch_also_excludes_memory_points(full_run, tmp_path):
+    results, tasks_dir = full_run
+    run = results / "run1"
+    with open(run / "memory" / "C1.jsonl", "a") as f:
+        f.write("\n".join(mem_lines([mp(KONLY, 32768, 8000, 2624.0),
+                                     mp(KONLY, 65536, 11000, 5248.0)])) + "\n")
+    with open(run / "phase2" / "status.jsonl", "a") as f:
+        f.write(json.dumps(status(KONLY, "kv_mismatch", phase=2)) + "\n")
+    assert KONLY not in {p.kv for p in load_memory_points([run])}
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    assert KONLY not in {f["kv"] for f in s["fit_lengths"]}
+    row = next(r for r in s["memory"]["kv_mismatch"] if r["kv"] == KONLY)
+    assert row["evidence"] == ["status line"] and row["n_points_excluded"] == 2
 
 
 def test_analyze_run_reproducibility_failure_shapes_and_data(full_run, tmp_path):
