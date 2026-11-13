@@ -4,9 +4,10 @@ Commands, in the order docs/runbook.md uses them:
 
   check         record the environment in results/<run_id>/env-<UTC time>.json (env.json is
                 a copy of the latest). Fails on a missing binary/model/essays, a CUDA build
-                without the needed FlashAttention K/V combinations, a llama.cpp checkout
-                other than LLAMA_CPP_VERSION, or other processes on the GPU (unless
-                --allow-shared)
+                without the needed FlashAttention K/V combinations, with GGML_CUDA_FA off or
+                without nvidia-smi, several visible GPUs without CUDA_VISIBLE_DEVICES, a
+                llama.cpp checkout other than LLAMA_CPP_VERSION, or other processes on the
+                GPU (unless --allow-shared)
   gen-tasks     tasks/<model_id>/<scenario>.jsonl + manifest.json (file -> sha256), built
                 with the model's own tokenizer through a short-lived llama-server
   dry-run       C1, every KV condition, S1-S3, lengths 2048/8192, depth 0.5, rep 0
@@ -47,8 +48,13 @@ with nothing left to run is reported complete without a new line. A condition wi
 kv_mismatch line is not run again under the same --run-id (re-measure in a new one).
 
 Every job folder gets job_meta.json at its first start (task file sha256s, repo commit
-and dirty flag, `llama-server --version`, build options, model file); resuming with any
-of these changed is refused, so one folder never mixes versions.
+and dirty flag, `llama-server --version`, build options, model file, and the names and
+values of all LLAMA_*, GGML_* and CUDA_* environment variables); resuming with any of
+these changed is refused, so one folder never mixes versions. llama-server itself runs
+without any LLAMA_ARG_* variable. check, run, dry-run, copy-check, rerun-subset and
+memory-curve refuse to start while GGML_CUDA_ENABLE_UNIFIED_MEMORY is set to anything
+but "" or "0". "shared_gpu" is true, false, or null when the GPU state is unknown (no
+nvidia-smi, or it failed).
 
 Results layout, results/<run_id>/: env-*.json, env.json; <job>/job_meta.json,
 <job>/answers_<combo>_<kv>.jsonl, <job>/status.jsonl, <job>/server_logs/,
@@ -102,7 +108,12 @@ DEFAULT_PORT = 8090
 MANIFEST = "manifest.json"
 JOB_META = "job_meta.json"
 # job_meta.json entries that must not change while a job folder is resumed
-JOB_META_KEYS = ("repo", "llama_server_version", "build_options", "model", "tasks")
+JOB_META_KEYS = ("repo", "llama_server_version", "build_options", "model", "tasks", "env_vars")
+# environment variables recorded in env-*.json and every job_meta.json (names and values)
+ENV_VAR_PREFIXES = ("LLAMA_", "GGML_", "CUDA_")
+UNIFIED_MEMORY_VAR = "GGML_CUDA_ENABLE_UNIFIED_MEMORY"
+# commands that refuse to start while UNIFIED_MEMORY_VAR is on
+GPU_COMMANDS = frozenset({"check", "run", "dry-run", "copy-check", "rerun-subset", "memory-curve"})
 
 # FlashAttention K/V combinations the CUDA build must contain (design 6-5)
 REQUIRED_FA_QUANTS = ("f16-f16", "q8_0-q8_0", "q4_0-q4_0", "q4_0-f16", "f16-q4_0", "q8_0-q4_0")
@@ -122,8 +133,9 @@ GEN_TASKS_CTX = 4096                   # gen-tasks only tokenizes; ctx does not 
 DEFAULT_LOG_LINES = 20_000             # S6 documents use consecutive lines from line `rep`
 PROGRESS_EVERY = 10
 PACKAGES = ("requests", "numpy", "pandas", "scipy", "matplotlib", "pytest", "requests-mock")
-BUILD_OPTIONS = ("GGML_CUDA", "GGML_CUDA_FA_QUANTS", "CMAKE_BUILD_TYPE",
-                 "CMAKE_CUDA_ARCHITECTURES", "CMAKE_CUDA_COMPILER", "LLAMA_CURL")
+BUILD_OPTIONS = ("GGML_CUDA", "GGML_CUDA_FA", "GGML_CUDA_FA_ALL_QUANTS", "GGML_CUDA_FA_QUANTS",
+                 "CMAKE_BUILD_TYPE", "CMAKE_CUDA_ARCHITECTURES", "CMAKE_CUDA_COMPILER",
+                 "LLAMA_CURL")
 
 Cell = tuple  # (Scenario, length, depth_idx, rep)
 
@@ -217,6 +229,38 @@ def _cell(t: Task) -> Cell:
 
 def _describe_procs(procs: Sequence[tuple[int, str, int]]) -> str:
     return ", ".join(f"{name} (pid {pid}, {mib} MiB)" for pid, name, mib in procs)
+
+
+def _procs_json(procs: Sequence[tuple[int, str, int]] | None) -> list[dict] | None:
+    """GPU process list for a JSON record; None stays None (unknown)."""
+    if procs is None:
+        return None
+    return [{"pid": pid, "name": name, "used_mib": mib} for pid, name, mib in procs]
+
+
+def _shared_flag(*checks: Sequence | None) -> bool | None:
+    """shared_gpu from several GPU process checks: True if any found another process, None
+    (unknown: no nvidia-smi, or it failed) if none did but one could not look, else False."""
+    if any(c for c in checks if c is not None):
+        return True
+    if any(c is None for c in checks):
+        return None
+    return False
+
+
+def _env_vars() -> dict[str, str]:
+    """LLAMA_*, GGML_* and CUDA_* variables of this process, sorted (env-*.json, job_meta.json)."""
+    return {k: os.environ[k] for k in sorted(os.environ) if k.startswith(ENV_VAR_PREFIXES)}
+
+
+def _unified_memory_problem() -> str | None:
+    value = os.environ.get(UNIFIED_MEMORY_VAR)
+    if value is None or value in ("", "0"):
+        return None
+    return (f"{UNIFIED_MEMORY_VAR}={value} is set. With it llama.cpp lets CUDA memory spill into "
+            "host RAM instead of running out of GPU memory, which changes exactly the memory and "
+            "out-of-memory results this experiment measures. Unset it "
+            f"(`unset {UNIFIED_MEMORY_VAR}`) and run the same command again")
 
 
 def _combo_kvs(combo_id: str) -> tuple[KVSpec, ...]:
@@ -333,7 +377,8 @@ def _version_meta(binary: Path, model_path: Path) -> dict:
     return {"repo": _repo_state(),
             "llama_server_version": _cmd_output([str(binary), "--version"]),
             "build_options": _build_options(binary.resolve().parent.parent),
-            "model": {"file": model_path.name, "bytes": model_path.stat().st_size}}
+            "model": {"file": model_path.name, "bytes": model_path.stat().st_size},
+            "env_vars": _env_vars()}
 
 
 def _short(value) -> str:
@@ -476,15 +521,15 @@ def _start_with_ladder(start: Callable[[int], object],
     return {"status": "oom", "ctx_used": None, "oom_lengths": list(LENGTHS), "server": None}
 
 
-def _other_gpu_processes() -> list[tuple[int, str, int]]:
-    """Other compute processes on the GPU; [] without nvidia-smi."""
+def _other_gpu_processes() -> list[tuple[int, str, int]] | None:
+    """Other compute processes on the GPU; None when unknown (no nvidia-smi, or it failed)."""
     if not memory.nvidia_smi_available():
-        return []
+        return None
     try:
         return memory.other_gpu_processes(own_pids={os.getpid()})
     except (OSError, subprocess.SubprocessError, ValueError) as e:
         _warn(f"could not list GPU processes: {e}")
-        return []
+        return None
 
 
 def _start_server(job: Job, kv: KVSpec, ctx: int, feats: ServerFeatures,
@@ -627,7 +672,7 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
             sampler.stop()
     after = _other_gpu_processes()
     rec = {"phase": job.phase, "combo": combo.id, "kv": kv.label, "status": status,
-           "ctx_used": ctx_used, "oom_lengths": sorted(oom), "shared_gpu": bool(before or after),
+           "ctx_used": ctx_used, "oom_lengths": sorted(oom), "shared_gpu": _shared_flag(before, after),
            "log": str(logs[-1]) if logs else None, "ts": _now()}
     if capture:
         rec["fallback_warning"] = fallback
@@ -1092,6 +1137,8 @@ def _collect_env(args: argparse.Namespace) -> dict:
         "platform": platform.platform(),
         "repo": _repo_state(),
         "disk_free_gib": _disk_free_gib(Path(args.results_dir)),
+        "env_vars": _env_vars(),
+        "nvidia_smi_available": memory.nvidia_smi_available(),
     }
 
 
@@ -1110,13 +1157,31 @@ def _env_problems(env: dict) -> list[str]:
         problems.append(f"no CMakeCache.txt in {env.get('build_dir')}: cannot verify the "
                         "llama.cpp build options (pass --llama-build-dir)")
     elif _cmake_on(opts.get("GGML_CUDA")):
+        fa = opts.get("GGML_CUDA_FA")
+        if fa is not None and not _cmake_on(fa):
+            problems.append(f"the CUDA build has GGML_CUDA_FA={fa}: no FlashAttention CUDA "
+                            "kernels, so `-fa on` cannot run on the GPU as the experiment "
+                            "requires. Rebuild with scripts/build_llamacpp.sh --clean")
         have = {q.strip().lower() for q in (opts.get("GGML_CUDA_FA_QUANTS") or "").split(";")}
+        if _cmake_on(opts.get("GGML_CUDA_FA_ALL_QUANTS")):   # deprecated alias of "all"
+            have.add("all")
         missing = [] if "all" in have else [q for q in REQUIRED_FA_QUANTS if q not in have]
         if missing:
             problems.append(f"the CUDA build lacks the FlashAttention K/V combinations "
                             f"{', '.join(missing)} (GGML_CUDA_FA_QUANTS="
                             f"{opts.get('GGML_CUDA_FA_QUANTS')}); llama.cpp would silently "
                             "convert them to f16. Rebuild with scripts/build_llamacpp.sh")
+        if env.get("nvidia_smi_available") is False:
+            problems.append("the llama.cpp build is a CUDA build (GGML_CUDA=ON) but nvidia-smi "
+                            "was not found: GPU memory and other GPU processes could not be "
+                            "recorded. Put nvidia-smi on PATH (ask the administrator) and run "
+                            "check again")
+    gpus = env.get("gpu") or []
+    if len(gpus) > 1 and not (env.get("env_vars") or {}).get("CUDA_VISIBLE_DEVICES"):
+        problems.append(f"{len(gpus)} GPUs are visible and CUDA_VISIBLE_DEVICES is not set: the "
+                        "experiment is designed for a single GPU. Choose one in this shell, e.g. "
+                        "`export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0` (memory "
+                        "readings come from GPU 0), and run check and every later command there")
     src, pinned = env.get("llama_cpp_source"), env.get("llama_cpp_version")
     if src and src.get("describe") and pinned and src["describe"] != pinned:
         problems.append(f"llama.cpp source {src.get('dir')} is at {src['describe']}, expected "
@@ -1129,21 +1194,18 @@ def cmd_check(args: argparse.Namespace) -> int:
     problems = list(_missing_inputs(args))
     env = _collect_env(args)
     problems += _env_problems(env)
-    procs: list[tuple[int, str, int]] = []
+    procs: list[tuple[int, str, int]] | None = None     # None: unknown
     if memory.nvidia_smi_available():
         try:
             procs = memory.other_gpu_processes(own_pids={os.getpid()})
         except (OSError, subprocess.SubprocessError, ValueError) as e:
             problems.append(f"could not list GPU processes with nvidia-smi: {e}")
-    env["gpu_processes"] = [{"pid": pid, "name": name, "used_mib": mib} for pid, name, mib in procs]
-    env["shared_gpu"] = bool(procs)
+    env["gpu_processes"] = _procs_json(procs)
+    env["shared_gpu"] = _shared_flag(procs)
     if procs and not args.allow_shared:
         problems.append(f"other processes are using the GPU: {_describe_procs(procs)}. The GPU "
                         "must be used alone during measurements (stop them, or pass "
                         "--allow-shared to go on anyway; conditions record shared_gpu)")
-    if len(env.get("gpu") or []) > 1:
-        _warn("more than one GPU: run every command with CUDA_DEVICE_ORDER=PCI_BUS_ID "
-              "CUDA_VISIBLE_DEVICES=0 so llama-server and the memory readings (GPU 0) agree")
     env["problems"] = problems
     run_dir = Path(args.results_dir) / args.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1287,6 +1349,11 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     except SystemExit as e:  # --help, or a usage error already printed by argparse
         return e.code if isinstance(e.code, int) else 2
+    if args.command in GPU_COMMANDS:
+        problem = _unified_memory_problem()
+        if problem:
+            _err(problem)
+            return 2
     try:
         return args.func(args)
     except (SetupError, ServerStartError, LogParseError) as e:

@@ -245,7 +245,7 @@ def test_condition_ok_writes_status_line(world, tmp_path):
                         "shared_gpu", "log", "ts"}
     assert rec["phase"] == 1 and rec["combo"] == "C1" and rec["kv"] == "f16-f16"
     assert rec["status"] == "ok" and rec["ctx_used"] == 131072 and rec["oom_lengths"] == []
-    assert rec["shared_gpu"] is False
+    assert rec["shared_gpu"] is None          # this world has no nvidia-smi: unknown
     assert Path(rec["log"]) == job.out_dir / "server_logs" / "C1_f16-f16_ctx131072.log"
     assert w.calls == [[2048, 8192]] and all(s.stopped for s in w.servers)
     cmd = w.servers[0].cmd
@@ -371,7 +371,7 @@ def test_condition_already_complete_is_skipped(world, tmp_path):
     assert len(w.servers) == 1 and len(_status_lines(job)) == 1
 
 
-def test_no_nvidia_smi_means_no_sampler_and_not_shared(world, tmp_path, monkeypatch):
+def test_no_nvidia_smi_means_no_sampler_and_unknown_sharing(world, tmp_path, monkeypatch):
     world()
 
     def no_sampler(*a, **k):
@@ -381,7 +381,39 @@ def test_no_nvidia_smi_means_no_sampler_and_not_shared(world, tmp_path, monkeypa
     monkeypatch.setattr(memory, "other_gpu_processes", no_sampler)
     job = _job(tmp_path, [_task(S1, 2048)])
     assert cli._run_one_condition(C1, F16, job) == "ok"
-    assert _status_lines(job)[0]["shared_gpu"] is False
+    assert _status_lines(job)[0]["shared_gpu"] is None       # unknown, not "alone"
+
+
+class _FakeSampler:
+    def __init__(self, out_csv):
+        self.out_csv = Path(out_csv)
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+def test_failed_gpu_process_listing_is_unknown_sharing(world, tmp_path, monkeypatch, capsys):
+    world()
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
+    monkeypatch.setattr(cli, "GpuSampler", _FakeSampler)
+
+    def broken(own_pids):
+        raise OSError("nvidia-smi: driver not loaded")
+
+    monkeypatch.setattr(memory, "other_gpu_processes", broken)
+    job = _job(tmp_path, [_task(S1, 2048)])
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    assert _status_lines(job)[0]["shared_gpu"] is None
+    assert "could not list GPU processes" in capsys.readouterr().err
+
+
+def test_shared_flag_three_states():
+    assert cli._shared_flag([], []) is False
+    assert cli._shared_flag(None, []) is None and cli._shared_flag([], None) is None
+    assert cli._shared_flag(None, [(1, "x", 5)]) is True and cli._shared_flag([(1, "x", 5)], []) is True
 
 
 def test_with_nvidia_smi_samples_gpu_and_records_sharing(world, tmp_path, monkeypatch):
@@ -553,6 +585,49 @@ def test_job_meta_written_once_and_checked_on_resume(world, tmp_path):
     meta_path.write_text(json.dumps(meta))
     with pytest.raises(cli.SetupError, match="--run-id"):
         cli._run_one_condition(C1, KVSpec("q4_0", "q4_0"), _fresh_job(job))
+
+
+def test_job_meta_records_and_compares_environment_variables(world, tmp_path, monkeypatch):
+    world()
+    monkeypatch.setenv("LLAMA_CACHE", "/data/llama-cache")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("GGML_CUDA_NO_VMM", "1")
+    monkeypatch.setenv("MEMCLIFF_UNRELATED", "x")
+    job = _job(tmp_path, [_task(S1, 2048)])
+    cli._run_one_condition(C1, F16, job)
+    env_vars = json.loads((job.out_dir / "job_meta.json").read_text())["env_vars"]
+    assert {"LLAMA_CACHE": "/data/llama-cache", "CUDA_VISIBLE_DEVICES": "0",
+            "GGML_CUDA_NO_VMM": "1"}.items() <= env_vars.items()
+    assert all(k.startswith(("LLAMA_", "GGML_", "CUDA_")) for k in env_vars)
+    cli._run_one_condition(C1, KVSpec("q8_0", "q8_0"), _fresh_job(job))     # unchanged: fine
+    monkeypatch.setenv("GGML_CUDA_FORCE_MMQ", "1")                           # changed on resume
+    with pytest.raises(cli.SetupError, match="env_vars"):
+        cli._run_one_condition(C1, KVSpec("q4_0", "q4_0"), _fresh_job(job))
+
+
+GPU_COMMANDS = [["check"], ["run", "--phase", "1"], ["dry-run"], ["copy-check"],
+                ["rerun-subset"], ["memory-curve", "--combo", "C1"]]
+
+
+@pytest.mark.parametrize("command", GPU_COMMANDS, ids=lambda c: c[0])
+def test_unified_memory_refused(monkeypatch, tmp_path, capsys, command):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY", "1")
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    monkeypatch.setattr(cli, "_collect_env", lambda args: pytest.fail("check must not start"))
+    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: pytest.fail("must not start"))
+    assert main(command) == 2
+    assert "GGML_CUDA_ENABLE_UNIFIED_MEMORY=1" in capsys.readouterr().err and seen == []
+    assert not (tmp_path / "results").exists()
+
+
+@pytest.mark.parametrize("value", ["0", ""])
+def test_unified_memory_off_values_are_accepted(monkeypatch, tmp_path, value):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY", value)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["dry-run", "--kvs", "f16-f16"]) == 0 and len(seen) == 1
 
 
 def test_job_meta_refuses_rebuilt_tasks(world, tmp_path):
@@ -887,6 +962,7 @@ def lab(tmp_path):
     binary.chmod(0o755)
     (build / "CMakeCache.txt").write_text(
         "# comment\nCMAKE_BUILD_TYPE:STRING=Release\nGGML_CUDA:BOOL=OFF\n"
+        "GGML_CUDA_FA:BOOL=ON\nGGML_CUDA_FA_ALL_QUANTS:BOOL=OFF\n"
         "GGML_CUDA_FA_QUANTS:STRING=q4_0-q4_0;q8_0-q8_0;f16-f16\n")
     models = tmp_path / "models"
     models.mkdir()
@@ -905,17 +981,26 @@ def _check_args(lab, *extra):
 
 def test_check_writes_env_json_without_gpu(monkeypatch, lab):
     monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    monkeypatch.setenv("LLAMA_ARG_CTX_SIZE", "512")
+    monkeypatch.setenv("GGML_CUDA_FORCE_MMQ", "1")
     assert main(_check_args(lab)) == 0
     env = json.loads((lab["results"] / "run1" / "env.json").read_text())
     assert {"gpu", "gpu_processes", "shared_gpu", "llama_server_version", "llama_cpp_version",
             "build_options", "server_features", "models", "essays", "python", "packages",
-            "repo", "disk_free_gib", "problems"} <= set(env)
-    assert env["gpu"] is None and env["shared_gpu"] is False and env["problems"] == []
+            "repo", "disk_free_gib", "env_vars", "nvidia_smi_available", "problems"} <= set(env)
+    assert env["gpu"] is None and env["problems"] == []
+    # without nvidia-smi the GPU state is unknown: null, not "alone"
+    assert env["shared_gpu"] is None and env["gpu_processes"] is None
+    assert env["nvidia_smi_available"] is False
+    assert {"LLAMA_ARG_CTX_SIZE": "512", "GGML_CUDA_FORCE_MMQ": "1"}.items() <= env["env_vars"].items()
+    assert "PATH" not in env["env_vars"]
     assert "version: 9" in env["llama_server_version"]
     assert env["llama_cpp_version"] == (Path(cli.__file__).parent / "LLAMA_CPP_VERSION").read_text().strip()
     assert env["build_options"]["GGML_CUDA_FA_QUANTS"] == "q4_0-q4_0;q8_0-q8_0;f16-f16"
     assert env["build_options"]["GGML_CUDA"] == "OFF"
     assert env["build_options"]["CMAKE_BUILD_TYPE"] == "Release"
+    assert (env["build_options"]["GGML_CUDA_FA"], env["build_options"]["GGML_CUDA_FA_ALL_QUANTS"]) == (
+        "ON", "OFF")
     for combo in COMBOS.values():
         m = env["models"][combo.model.gguf_file]
         assert m["sha256"] == hashlib.sha256(combo.id.encode()).hexdigest()
@@ -977,6 +1062,60 @@ def test_env_problems_cuda_build_without_mixed_fa_quants():
     assert cli._env_problems(env) == []
     env["build_options"]["GGML_CUDA_FA_QUANTS"] = "all"
     assert cli._env_problems(env) == []
+
+
+CUDA_OK = {"GGML_CUDA": "ON", "GGML_CUDA_FA": "ON", "GGML_CUDA_FA_ALL_QUANTS": "OFF",
+           "GGML_CUDA_FA_QUANTS": "f16-f16;q8_0-q8_0;q4_0-q4_0;q4_0-f16;f16-q4_0;q8_0-q4_0"}
+
+
+def _env(**kw) -> dict:
+    return {"llama_server_version": "v", "server_features": {}, "llama_cpp_version": "b1",
+            "build_options": dict(CUDA_OK), "nvidia_smi_available": True, **kw}
+
+
+def test_env_problems_cuda_build_without_flash_attention():
+    assert cli._env_problems(_env()) == []
+    env = _env()
+    env["build_options"]["GGML_CUDA_FA"] = "OFF"
+    [problem] = cli._env_problems(env)
+    assert "GGML_CUDA_FA=OFF" in problem and "build_llamacpp.sh" in problem
+    env["build_options"]["GGML_CUDA_FA"] = None          # not in CMakeCache.txt: nothing to judge
+    assert cli._env_problems(env) == []
+
+
+def test_env_problems_fa_all_quants_covers_the_combinations():
+    env = _env()
+    env["build_options"].update(GGML_CUDA_FA_QUANTS="f16-f16", GGML_CUDA_FA_ALL_QUANTS="ON")
+    assert cli._env_problems(env) == []
+
+
+def test_env_problems_cuda_build_without_nvidia_smi():
+    [problem] = cli._env_problems(_env(nvidia_smi_available=False))
+    assert "nvidia-smi" in problem and "GGML_CUDA=ON" in problem
+    cpu = _env(nvidia_smi_available=False)
+    cpu["build_options"] = {"GGML_CUDA": "OFF"}
+    assert cli._env_problems(cpu) == []                 # CPU build (home check): fine
+
+
+def test_env_problems_several_gpus_need_cuda_visible_devices():
+    two = [{"index": "0", "name": "RTX 3090"}, {"index": "1", "name": "RTX 3090"}]
+    [problem] = cli._env_problems(_env(gpu=two, env_vars={}))
+    assert "CUDA_VISIBLE_DEVICES" in problem and "2 GPUs" in problem
+    assert cli._env_problems(_env(gpu=two, env_vars={"CUDA_VISIBLE_DEVICES": "0"})) == []
+    assert cli._env_problems(_env(gpu=two[:1], env_vars={})) == []
+
+
+def test_check_fails_with_two_gpus_and_no_cuda_visible_devices(monkeypatch, lab, capsys):
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: [])
+    monkeypatch.setattr(cli, "_gpu_info", lambda: [{"index": "0"}, {"index": "1"}])
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert main(_check_args(lab)) == 1
+    assert "CUDA_VISIBLE_DEVICES" in capsys.readouterr().err
+    env = json.loads((lab["results"] / "run1" / "env.json").read_text())
+    assert env["shared_gpu"] is False and env["gpu_processes"] == []
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    assert main(_check_args(lab)) == 0
 
 
 def test_env_problems_wrong_llama_cpp_tag():
