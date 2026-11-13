@@ -9,7 +9,6 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from memcliff import analysis
 from memcliff.analysis import (
     AnalysisError, agresti_min_ci, analyze_run, confirmatory_tests, failure_shapes,
     find_cliff, fit_doc_length, fit_length, h6_ratio, holm, load_all, load_results,
@@ -415,10 +414,6 @@ def world(tmp_path):
     return tmp_path / "results", tasks_dir, files
 
 
-def phase1_files(files):
-    return files
-
-
 def phase2_files(files):
     return {k: v for k, v in files.items() if k != "S3c.jsonl"}
 
@@ -484,6 +479,7 @@ def test_error_and_oom_lines_do_not_drop_a_condition(world):
     problems = loaded.report["status_problems"]
     assert [p["status"] for p in problems] == ["error", "oom"]
     assert problems[0]["detail"] == "server did not start"
+    assert numbers_without_source(loaded.report) == []
 
 
 def test_kv_mismatch_condition_excluded_from_its_run(world):
@@ -768,6 +764,7 @@ def test_analyze_run_with_remeasure_run(full_run, tmp_path):
     assert (h4["b"], h4["c"]) == (0, 0) and not h4["supported"]
     assert s["data"]["kv_mismatch"][0]["replaced_by"] == "run2"
     assert s["remeasure_run_ids"] == ["run2"]
+    assert numbers_without_source(s) == []           # also covers the kv_mismatch rows
 
 
 def test_cli_analyze_writes_to_default_folder(full_run, monkeypatch, capsys):
