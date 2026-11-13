@@ -329,6 +329,44 @@ def test_stamp_added_to_every_record(tmp_path):
     assert completed_keys(out) == {recs[0]["trial"], recs[1]["trial"]}
 
 
+def test_complete_last_line_without_newline_is_redone(tmp_path):
+    # a record written whole but cut off before its newline: dropped first, then run again
+    # (reading the keys first would count it as done and then cut it away: lost)
+    out = tmp_path / "a.jsonl"
+    run_condition("http://x", [T1], "C1", KV, out, post=fake_post)
+    out.write_text(out.read_text().rstrip("\n"))
+    sent = []
+
+    def post(url, json=None, timeout=None):
+        sent.append(json["prompt"])
+        return fake_post(url, json=json, timeout=timeout)
+
+    s = run_condition("http://x", [T1, T2], "C1", KV, out, post=post)
+    assert sent == [T1.prompt, T2.prompt] and (s.done, s.skipped) == (2, 0)
+    assert [r["rep"] for r in _lines(out)] == [1, 2]
+
+
+def test_every_record_is_fsynced(tmp_path, monkeypatch):
+    from memcliff import runner
+    synced = []
+    monkeypatch.setattr(runner.os, "fsync", lambda fd: synced.append(fd))
+    run_condition("http://x", [T1, T2, _task(3)], "C1", KV, tmp_path / "a.jsonl", post=fake_post)
+    assert len(synced) == 3
+
+
+@pytest.mark.parametrize("body", [[1, 2], "ok", 7, None])
+def test_non_object_json_body_is_a_request_failure(tmp_path, body):
+    out = tmp_path / "a.jsonl"
+    hook = []
+    s = run_condition("http://x", [T1], "C1", KV, out, post=lambda *a, **k: FakeResponse(body),
+                      after_first=lambda: hook.append(1))
+    (rec,) = _lines(out)
+    assert rec["valid"] is False and rec["failure"] == "request"
+    assert "not a JSON object" in rec["error"] and rec["output"] is None
+    assert hook == [] and s.invalid == 1
+    assert completed_keys(out) == set()      # retried on resume
+
+
 def test_stamp_cannot_replace_record_fields(tmp_path):
     with pytest.raises(ValueError, match="trial"):
         run_condition("http://x", [T1], "C1", KV, tmp_path / "a.jsonl", post=fake_post,

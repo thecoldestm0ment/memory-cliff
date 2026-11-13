@@ -170,9 +170,12 @@ def _fresh_path(path: Path) -> Path:
 
 
 def _append_jsonl(path: Path, record: dict) -> None:
+    """Append one JSON line and fsync it (a status line must survive a power loss)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def _read_jsonl(path: Path) -> list[dict]:

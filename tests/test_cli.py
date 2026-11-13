@@ -247,6 +247,14 @@ def test_condition_ok_writes_status_line(world, tmp_path):
     assert cmd[cmd.index("-ctk") + 1] == "f16" and cmd[cmd.index("--port") + 1] == "8090"
 
 
+def test_status_line_is_fsynced(tmp_path, monkeypatch):
+    synced = []
+    monkeypatch.setattr(cli.os, "fsync", lambda fd: synced.append(fd))
+    cli._append_jsonl(tmp_path / "s" / "status.jsonl", {"status": "ok"})
+    assert len(synced) == 1
+    assert json.loads((tmp_path / "s" / "status.jsonl").read_text()) == {"status": "ok"}
+
+
 def test_condition_start_oom_steps_down_and_records_oom_lengths(world, tmp_path):
     w = world(max_ctx=100352)
     job = _job(tmp_path, [_task(S1, 2048), _task(S1, 129024)])

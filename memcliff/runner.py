@@ -1,8 +1,8 @@
 """Send tasks to a running llama-server, validate responses, record results, resume.
 
 One request at a time, greedy decoding, prompt cache off (design 6-3); each trial is
-one JSON line in the output file, flushed right away, so an interrupted run resumes
-by skipping the trials already recorded.
+one JSON line in the output file, flushed and fsynced right away, so an interrupted
+run resumes by skipping the trials already recorded.
 
 Response shape at the pinned tag (b12342, see tests/fixtures/completion_response.json):
 `content`, `truncated`, `tokens_evaluated`, `timings.{prompt,predicted}_per_second`,
@@ -10,9 +10,10 @@ and `completion_probabilities[i].top_logprobs[j].{token, logprob}`. That version
 reports natural-log probabilities, so `top2` stores exp(logprob). A `top_probs`/`prob`
 shape (post-sampling probabilities) is accepted as is.
 
-Every record has : None (valid), "invalid" (the server answered but the
+Every record has `failure`: None (valid), "invalid" (the server answered but the
 trial is unusable: truncated or token-count mismatch) or "request" (exception,
-non-2xx status or unparseable body). Analysis drops both kinds via .
+non-2xx status, or a body that is not a JSON object). A record with a failure has
+`valid=False`, and analysis drops both kinds via `valid=False`.
 On resume, "invalid" trials count as done and are not retried; "request" failures
 are temporary (e.g. a server crash) and are retried, so the file can hold several
 records for one trial key: the last one is the result.
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
@@ -184,8 +186,10 @@ def run_condition(base_url: str, tasks: list[Task], combo_id: str, kv: KVSpec,
                   stamp: dict | None = None) -> RunSummary:
     """Run every task not yet recorded in `out_path`, one request at a time.
 
-    Request failures (exception, non-2xx, unparseable body) and invalid responses are
-    recorded with valid=False; on resume only request failures are retried.
+    Request failures (exception, non-2xx, a body that is not a JSON object) and invalid
+    responses are recorded with valid=False; on resume only request failures are retried.
+    A last line without its newline (a write cut off by an interruption) is removed
+    before the recorded keys are read, so that trial runs again.
     MAX_REQUEST_FAILURES request failures in a row raise RunAborted. `after_first`
     runs once, right after the first successful (2xx, JSON) response of this
     invocation and before its record is written; its exceptions propagate.
@@ -197,8 +201,8 @@ def run_condition(base_url: str, tasks: list[Task], combo_id: str, kv: KVSpec,
         raise ValueError(f"stamp keys {sorted(clash)} would replace record fields")
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    _drop_partial_tail(out_path)    # first: a cut-off record must not count as done
     done_keys = completed_keys(out_path)
-    _drop_partial_tail(out_path)
     url = base_url.rstrip("/") + "/completion"
     done = skipped = invalid = failures = 0
     hook_pending = after_first is not None
@@ -216,6 +220,9 @@ def run_condition(base_url: str, tasks: list[Task], combo_id: str, kv: KVSpec,
                 r = post(url, json=build_payload(task), timeout=timeout_s)
                 r.raise_for_status()
                 resp = r.json()
+                if not isinstance(resp, dict):
+                    raise ValueError(f"response body is not a JSON object "
+                                     f"({type(resp).__name__})")
             except (requests.RequestException, ValueError) as e:
                 resp, failure, error = None, FAILURE_REQUEST, f"request failed: {e}"
             if resp is not None:
@@ -229,6 +236,7 @@ def run_condition(base_url: str, tasks: list[Task], combo_id: str, kv: KVSpec,
             rec = _record(task, combo_id, kv, resp, failure, error)
             f.write(json.dumps({**asdict(rec), **stamp}, ensure_ascii=False) + "\n")
             f.flush()
+            os.fsync(f.fileno())    # on disk before the next trial (power loss, kill -9)
             done_keys.add(key)
             done += 1
             invalid += not rec.valid
