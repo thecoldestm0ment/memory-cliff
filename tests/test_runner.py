@@ -1,0 +1,241 @@
+import json
+import math
+from pathlib import Path
+
+import pytest
+import requests
+
+from memcliff.config import KVSpec, Scenario, trial_key
+from memcliff.runner import (
+    InvalidResponse, RunAborted, build_payload, completed_keys, extract_top2,
+    run_condition, validate_response,
+)
+from memcliff.tasks import Task
+
+FIXTURE = Path(__file__).parent / "fixtures" / "completion_response.json"
+
+
+def _task(rep: int, prompt_tokens: int = 55) -> Task:
+    return Task(key=f"m|S1|2048|0|{rep}", model_id="m", scenario=Scenario.S1, length=2048,
+                depth_idx=0, rep=rep, prompt=f"prompt {rep}", prompt_tokens=prompt_tokens,
+                answer="4417")
+
+
+TASK = _task(0)
+T1 = _task(1)
+T2 = _task(2)
+KV = KVSpec("f16", "f16")
+
+
+class FakeResponse:
+    def __init__(self, body: dict, status: int = 200):
+        self._body = body
+        self.status_code = status
+
+    def raise_for_status(self) -> None:
+        if not 200 <= self.status_code < 300:
+            raise requests.HTTPError(f"{self.status_code} error")
+
+    def json(self) -> dict:
+        return self._body
+
+
+def _real() -> dict:
+    return json.loads(FIXTURE.read_text())
+
+
+def fake_post(url, json=None, timeout=None):
+    body = _real()
+    if json["prompt"] == T2.prompt:
+        body["truncated"] = True
+    return FakeResponse(body)
+
+
+def _lines(path: Path) -> list[dict]:
+    return [json.loads(l) for l in path.read_text().splitlines()]
+
+
+def test_payload_disables_cache_and_randomness():
+    p = build_payload(TASK)
+    assert p["cache_prompt"] is False and p["temperature"] == 0.0 and p["top_k"] == 1 and p["n_probs"] == 2
+
+
+def test_payload_full_shape():
+    assert build_payload(TASK) == {"prompt": TASK.prompt, "n_predict": 64, "temperature": 0.0,
+                                   "top_k": 1, "seed": 20261208, "n_probs": 2,
+                                   "cache_prompt": False, "stream": False}
+
+
+def test_truncated_response_is_rejected():
+    with pytest.raises(InvalidResponse):
+        validate_response({"truncated": True, "tokens_evaluated": TASK.prompt_tokens}, TASK)
+
+
+def test_token_count_mismatch_is_rejected():
+    with pytest.raises(InvalidResponse):
+        validate_response({"truncated": False, "tokens_evaluated": TASK.prompt_tokens - 500}, TASK)
+
+
+def test_token_count_within_tolerance_is_accepted():
+    validate_response({"truncated": False, "tokens_evaluated": TASK.prompt_tokens + 2}, TASK)
+    with pytest.raises(InvalidResponse):
+        validate_response({"truncated": False, "tokens_evaluated": TASK.prompt_tokens + 3}, TASK)
+
+
+def test_real_fixture_is_valid():
+    validate_response(_real(), TASK)
+
+
+def test_top2_from_real_fixture_converts_logprobs():
+    data = _real()
+    top2 = extract_top2(data)
+    assert len(top2) == len(data["completion_probabilities"])
+    (t1, p1), (t2, p2) = top2[0]
+    first = data["completion_probabilities"][0]["top_logprobs"]
+    assert (t1, t2) == (first[0]["token"], first[1]["token"]) == ("4", "The")
+    assert p1 == pytest.approx(math.exp(first[0]["logprob"]))
+    assert p2 == pytest.approx(math.exp(first[1]["logprob"]))
+    assert 0 < p2 < p1 <= 1
+
+
+def test_top2_accepts_prob_shape():
+    data = {"completion_probabilities": [
+        {"top_probs": [{"token": "a", "prob": 0.9}, {"token": "b", "prob": 0.1}]}]}
+    assert extract_top2(data) == [[["a", 0.9], ["b", 0.1]]]
+
+
+def test_resume_ignores_partial_last_line(tmp_path):
+    out = tmp_path / "a.jsonl"
+    out.write_text(json.dumps({"trial": "k1", "valid": True}) + "\n" + '{"trial": "k2", "va')
+    assert completed_keys(out) == {"k1"}
+
+
+def test_completed_keys_missing_file(tmp_path):
+    assert completed_keys(tmp_path / "none.jsonl") == set()
+
+
+def test_run_condition_skips_done_and_records_invalid(tmp_path):
+    s = run_condition("http://x", [T1, T2], "C1", KVSpec("f16", "f16"), tmp_path / "a.jsonl",
+                      post=fake_post)
+    assert (s.done, s.invalid) == (2, 1)
+    s2 = run_condition("http://x", [T1, T2], "C1", KVSpec("f16", "f16"), tmp_path / "a.jsonl",
+                       post=fake_post)
+    assert s2.skipped == 2
+
+
+def test_record_fields(tmp_path):
+    out = tmp_path / "a.jsonl"
+    run_condition("http://x", [T1, T2], "C1", KV, out, post=fake_post)
+    r1, r2 = _lines(out)
+    assert r1["trial"] == trial_key("C1", "f16-f16", Scenario.S1, 2048, 0, 1)
+    assert r1["task_key"] == T1.key
+    assert (r1["combo"], r1["kv"], r1["model_id"]) == ("C1", "f16-f16", "m")
+    assert (r1["scenario"], r1["length"], r1["depth_idx"], r1["rep"]) == ("S1", 2048, 0, 1)
+    assert r1["output"] == "4417" and r1["tokens_evaluated"] == 55 and r1["truncated"] is False
+    assert r1["prompt_per_second"] > 0 and r1["predicted_per_second"] > 0
+    assert r1["top2"][0][0][0] == "4"
+    assert r1["valid"] is True and r1["error"] is None and r1["ts"]
+    assert r2["valid"] is False and "truncat" in r2["error"]
+
+
+def test_partial_last_line_trial_reruns(tmp_path):
+    out = tmp_path / "a.jsonl"
+    run_condition("http://x", [T1], "C1", KV, out, post=fake_post)
+    with out.open("a") as f:
+        f.write('{"trial": "' + trial_key("C1", "f16-f16", Scenario.S1, 2048, 0, 2) + '", "va')
+    s = run_condition("http://x", [T1, T2], "C1", KV, out, post=fake_post)
+    assert (s.done, s.skipped) == (1, 1)
+    assert [r["rep"] for r in _lines(out)] == [1, 2]  # partial line replaced, file clean
+
+
+def test_completed_keys_rejects_corrupt_middle_line(tmp_path):
+    out = tmp_path / "a.jsonl"
+    out.write_text('{"trial": "k1"}\n{bad\n{"trial": "k2"}\n')
+    with pytest.raises(ValueError):
+        completed_keys(out)
+
+
+def test_posts_to_completion_with_timeout(tmp_path):
+    calls = []
+
+    def post(url, json=None, timeout=None):
+        calls.append((url, timeout))
+        return FakeResponse(_real())
+
+    run_condition("http://x/", [T1], "C1", KV, tmp_path / "a.jsonl", post=post, timeout_s=12.5)
+    assert calls == [("http://x/completion", 12.5)]
+
+
+def test_after_first_called_once_before_first_record(tmp_path):
+    out = tmp_path / "a.jsonl"
+    seen = []
+
+    def hook():
+        seen.append(out.read_text() if out.exists() else "")
+
+    run_condition("http://x", [T1, T2], "C1", KV, out, post=fake_post, after_first=hook)
+    assert seen == [""]
+
+
+def test_after_first_exception_propagates_without_record(tmp_path):
+    out = tmp_path / "a.jsonl"
+
+    class Boom(RuntimeError):
+        pass
+
+    def hook():
+        raise Boom("fallback")
+
+    with pytest.raises(Boom):
+        run_condition("http://x", [T1, T2], "C1", KV, out, post=fake_post, after_first=hook)
+    assert completed_keys(out) == set()
+
+
+def test_after_first_not_called_when_all_skipped(tmp_path):
+    out = tmp_path / "a.jsonl"
+    run_condition("http://x", [T1], "C1", KV, out, post=fake_post)
+    calls = []
+    run_condition("http://x", [T1], "C1", KV, out, post=fake_post,
+                  after_first=lambda: calls.append(1))
+    assert calls == []
+
+
+def test_request_failures_recorded_and_three_in_a_row_abort(tmp_path):
+    out = tmp_path / "a.jsonl"
+    tasks = [_task(r) for r in range(5)]
+
+    def post(url, json=None, timeout=None):
+        if json["prompt"] == tasks[0].prompt:
+            return FakeResponse({}, status=500)
+        if json["prompt"] == tasks[1].prompt:
+            return FakeResponse(_real())  # success resets the streak
+        raise requests.ConnectionError("down")
+
+    with pytest.raises(RunAborted):
+        run_condition("http://x", tasks, "C1", KV, out, post=post)
+    recs = _lines(out)
+    assert [r["valid"] for r in recs] == [False, True, False, False, False]
+    assert "500" in recs[0]["error"] and "down" in recs[2]["error"]
+    assert recs[0]["output"] is None and recs[0]["top2"] == []
+
+
+def test_invalid_responses_do_not_count_toward_abort(tmp_path):
+    tasks = [_task(r) for r in range(4)]
+
+    def post(url, json=None, timeout=None):
+        body = _real()
+        body["truncated"] = True
+        return FakeResponse(body)
+
+    s = run_condition("http://x", tasks, "C1", KV, tmp_path / "a.jsonl", post=post)
+    assert (s.done, s.invalid, s.skipped) == (4, 4, 0)
+
+
+def test_token_mismatch_recorded_invalid(tmp_path):
+    out = tmp_path / "a.jsonl"
+    bad = _task(1, prompt_tokens=500)
+    s = run_condition("http://x", [bad], "C1", KV, out, post=fake_post)
+    assert s.invalid == 1
+    rec = _lines(out)[0]
+    assert rec["valid"] is False and "tokens_evaluated" in rec["error"]
+    assert rec["output"] == "4417"  # response fields kept for inspection

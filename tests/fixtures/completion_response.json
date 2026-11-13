@@ -1,0 +1,223 @@
+{
+ "index": 0,
+ "content": "4417",
+ "tokens": [],
+ "id_slot": 0,
+ "stop": true,
+ "model": "/root/models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+ "tokens_predicted": 5,
+ "tokens_evaluated": 55,
+ "generation_settings": {
+  "seed": 20261208,
+  "temperature": 0.0,
+  "dynatemp_range": 0.0,
+  "dynatemp_exponent": 1.0,
+  "top_k": 1,
+  "top_p": 0.949999988079071,
+  "min_p": 0.05000000074505806,
+  "top_n_sigma": -1.0,
+  "xtc_probability": 0.0,
+  "xtc_threshold": 0.10000000149011612,
+  "typical_p": 1.0,
+  "repeat_last_n": 64,
+  "repeat_penalty": 1.0,
+  "presence_penalty": 0.0,
+  "frequency_penalty": 0.0,
+  "dry_multiplier": 0.0,
+  "dry_base": 1.75,
+  "dry_allowed_length": 2,
+  "dry_penalty_last_n": 64,
+  "dry_sequence_breakers": [
+   "\n",
+   ":",
+   "\"",
+   "*"
+  ],
+  "mirostat": 0,
+  "mirostat_tau": 5.0,
+  "mirostat_eta": 0.10000000149011612,
+  "adaptive_target": -1.0,
+  "adaptive_decay": 0.8999999761581421,
+  "stop": [],
+  "max_tokens": 64,
+  "n_predict": 64,
+  "n_keep": 0,
+  "n_discard": 0,
+  "ignore_eos": false,
+  "stream": false,
+  "logit_bias": [],
+  "n_probs": 2,
+  "min_keep": 0,
+  "grammar": "",
+  "grammar_lazy": false,
+  "grammar_triggers": [],
+  "preserved_tokens": [],
+  "chat_format": "Content-only",
+  "reasoning_format": "deepseek",
+  "reasoning_in_content": false,
+  "generation_prompt": "",
+  "samplers": [
+   "penalties",
+   "dry",
+   "top_n_sigma",
+   "top_k",
+   "typ_p",
+   "top_p",
+   "min_p",
+   "xtc",
+   "temperature"
+  ],
+  "speculative.types": "none",
+  "timings_per_token": false,
+  "post_sampling_probs": false,
+  "backend_sampling": false,
+  "lora": []
+ },
+ "prompt": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nThe secret code is 4417. Remember it.\n\nWhat is the secret code? Answer with the exact value only.<|im_end|>\n<|im_start|>assistant\n",
+ "has_new_line": false,
+ "truncated": false,
+ "stop_type": "eos",
+ "stopping_word": "",
+ "tokens_cached": 59,
+ "timings": {
+  "cache_n": 0,
+  "prompt_n": 55,
+  "prompt_ms": 316.025,
+  "prompt_per_token_ms": 5.74590909090909,
+  "prompt_per_second": 174.03686417213828,
+  "predicted_n": 5,
+  "predicted_ms": 90.03,
+  "predicted_per_token_ms": 22.5075,
+  "predicted_per_second": 44.42963456625569
+ },
+ "completion_probabilities": [
+  {
+   "id": 19,
+   "token": "4",
+   "bytes": [
+    52
+   ],
+   "logprob": -0.01654958352446556,
+   "top_logprobs": [
+    {
+     "id": 19,
+     "token": "4",
+     "bytes": [
+      52
+     ],
+     "logprob": -0.01654958352446556
+    },
+    {
+     "id": 785,
+     "token": "The",
+     "bytes": [
+      84,
+      104,
+      101
+     ],
+     "logprob": -4.897914409637451
+    }
+   ]
+  },
+  {
+   "id": 19,
+   "token": "4",
+   "bytes": [
+    52
+   ],
+   "logprob": -0.0004033067380078137,
+   "top_logprobs": [
+    {
+     "id": 19,
+     "token": "4",
+     "bytes": [
+      52
+     ],
+     "logprob": -0.0004033067380078137
+    },
+    {
+     "id": 16,
+     "token": "1",
+     "bytes": [
+      49
+     ],
+     "logprob": -8.505331993103027
+    }
+   ]
+  },
+  {
+   "id": 16,
+   "token": "1",
+   "bytes": [
+    49
+   ],
+   "logprob": -0.0008956030942499638,
+   "top_logprobs": [
+    {
+     "id": 16,
+     "token": "1",
+     "bytes": [
+      49
+     ],
+     "logprob": -0.0008956030942499638
+    },
+    {
+     "id": 24,
+     "token": "9",
+     "bytes": [
+      57
+     ],
+     "logprob": -8.363297462463379
+    }
+   ]
+  },
+  {
+   "id": 22,
+   "token": "7",
+   "bytes": [
+    55
+   ],
+   "logprob": -2.6464813345228322e-05,
+   "top_logprobs": [
+    {
+     "id": 22,
+     "token": "7",
+     "bytes": [
+      55
+     ],
+     "logprob": -2.6464813345228322e-05
+    },
+    {
+     "id": 23,
+     "token": "8",
+     "bytes": [
+      56
+     ],
+     "logprob": -11.720584869384766
+    }
+   ]
+  },
+  {
+   "id": 151645,
+   "token": "",
+   "bytes": [],
+   "logprob": -0.0025098801124840975,
+   "top_logprobs": [
+    {
+     "id": 151645,
+     "token": "",
+     "bytes": [],
+     "logprob": -0.0025098801124840975
+    },
+    {
+     "id": 13,
+     "token": ".",
+     "bytes": [
+      46
+     ],
+     "logprob": -6.550742149353027
+    }
+   ]
+  }
+ ]
+}
