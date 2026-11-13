@@ -27,3 +27,6 @@ packages = ["memcliff"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "integration: needs a real llama-server binary and model (set MEMCLIFF_LLAMA_SERVER, MEMCLIFF_TEST_MODEL)",
+]

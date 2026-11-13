@@ -1,0 +1,233 @@
+"""Start/stop llama-server for one condition and check its startup log.
+
+Log formats are those of the pinned llama.cpp tag (see LLAMA_CPP_VERSION).
+KV-cache and buffer lines are only printed at log verbosity 4 (`-lv 4`) in that
+version, so `server_command` adds it whenever `--help` lists the flag.
+"""
+from __future__ import annotations
+
+import os
+import re
+import signal
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO
+
+import requests
+
+from memcliff.config import KVSpec
+
+
+class ServerStartError(RuntimeError):
+    """llama-server did not become ready."""
+
+
+class ServerOOM(ServerStartError):
+    """llama-server exited before ready and its log shows a memory failure."""
+
+
+class KVMismatch(RuntimeError):
+    """The KV cache is not the requested K/V type combination (or a fallback was logged)."""
+
+
+class LogParseError(ValueError):
+    """The startup log lacks the KV-cache lines (e.g. log verbosity too low)."""
+
+
+# Interim rule (design 6-5). The second alternative is the CUDA warning format string in
+# ggml/src/ggml-cuda/fattn.cu at the pinned tag ("... converting K and V to f16 instead (slow)").
+# Task 9's dry-run on the lab GPU must capture the real line and narrow this pattern.
+FALLBACK_RE = re.compile(r"fall(?:s|ing)?.?back|converting K and V to f16", re.IGNORECASE)
+
+OOM_MARKERS = ("out of memory", "failed to allocate", "cudamalloc failed", "unable to allocate",
+               "cuda error: out of memory")
+
+LOG_VERBOSITY = 4
+
+_KV_SIZE_RE = re.compile(
+    r"llama_kv_cache: size =\s*([\d.]+) MiB \([^)]*\), K \((\w+)\):\s*[\d.]+ MiB, V \((\w+)\):")
+_COMPUTE_RE = re.compile(r"(\S+) compute buffer size =\s*([\d.]+) MiB")
+
+
+@dataclass(frozen=True)
+class ServerFeatures:
+    cache_ram_flag: bool
+    context_shift_flag: str | None
+    no_cache_prompt_flag: bool = False   # `--no-cache-prompt` exists
+    fit_flag: bool = False               # `-fit [on|off]` exists (we pass `off`)
+    verbosity_flag: str | None = None    # flag that sets log verbosity, e.g. "-lv"
+
+
+@dataclass(frozen=True)
+class LogInfo:
+    k_type: str        # distinct K types across caches, comma-joined if more than one
+    v_type: str
+    kv_mib: float      # sum over KV caches
+    compute_mib: float  # sum over devices
+    n_kv_caches: int
+    fallback_warning: bool
+
+
+def parse_help(text: str) -> ServerFeatures:
+    if not re.search(r"--flash-attn \[on\|off", text):
+        raise ValueError("llama-server too old: `--flash-attn` does not take on|off")
+    if "--no-context-shift" in text:
+        shift = "--no-context-shift"
+    else:
+        shift = None
+    if re.search(r"(^|[\s,])-lv,", text, re.MULTILINE):
+        verbosity = "-lv"
+    elif "--log-verbosity" in text:
+        verbosity = "--log-verbosity"
+    else:
+        verbosity = None
+    return ServerFeatures(
+        cache_ram_flag=bool(re.search(r"--cache-ram\b", text)),
+        context_shift_flag=shift,
+        no_cache_prompt_flag="--no-cache-prompt" in text,
+        fit_flag=bool(re.search(r"--fit \[on\|off", text)),
+        verbosity_flag=verbosity,
+    )
+
+
+def probe_features(binary: Path) -> ServerFeatures:
+    out = subprocess.run([str(binary), "--help"], capture_output=True, text=True, timeout=60)
+    return parse_help(out.stdout + out.stderr)
+
+
+def server_command(binary: Path, model_path: Path, kv: KVSpec, ctx: int, port: int,
+                   feats: ServerFeatures) -> list[str]:
+    cmd = [
+        str(binary),
+        "-m", str(model_path),
+        "-c", str(ctx),
+        "-ctk", kv.k,
+        "-ctv", kv.v,
+        "-fa", "on",
+        "--parallel", "1",
+        "-ngl", "999",
+        "--port", str(port),
+    ]
+    if feats.cache_ram_flag:
+        cmd += ["--cache-ram", "0"]
+    if feats.context_shift_flag:
+        cmd.append(feats.context_shift_flag)
+    if feats.no_cache_prompt_flag:
+        cmd.append("--no-cache-prompt")
+    if feats.fit_flag:
+        cmd += ["-fit", "off"]  # never let llama.cpp shrink/move anything to fit memory
+    if feats.verbosity_flag:
+        cmd += [feats.verbosity_flag, str(LOG_VERBOSITY)]
+    return cmd
+
+
+def _join_distinct(values: list[str]) -> str:
+    return ",".join(dict.fromkeys(values))
+
+
+def parse_server_log(text: str) -> LogInfo:
+    caches = _KV_SIZE_RE.findall(text)
+    if not caches:
+        raise LogParseError("no 'llama_kv_cache: size = ...' line in server log "
+                            f"(is log verbosity >= {LOG_VERBOSITY}?)")
+    compute: dict[str, float] = {}
+    for dev, mib in _COMPUTE_RE.findall(text):
+        compute[dev] = float(mib)  # a re-reserve reprints; keep the last value per device
+    return LogInfo(
+        k_type=_join_distinct([k for _, k, _ in caches]),
+        v_type=_join_distinct([v for _, _, v in caches]),
+        kv_mib=sum(float(size) for size, _, _ in caches),
+        compute_mib=sum(compute.values()),
+        n_kv_caches=len(caches),
+        fallback_warning=any(FALLBACK_RE.search(line) for line in text.splitlines()),
+    )
+
+
+def check_kv(info: LogInfo, kv: KVSpec) -> None:
+    if info.k_type != kv.k or info.v_type != kv.v:
+        raise KVMismatch(f"requested K/V {kv.label}, log shows K={info.k_type} V={info.v_type}")
+    if info.fallback_warning:
+        raise KVMismatch(f"fallback warning in server log for {kv.label}")
+
+
+def _is_oom(text: str) -> bool:
+    low = text.lower()
+    return any(m in low for m in OOM_MARKERS)
+
+
+class LlamaServer:
+    """Run llama-server with stdout+stderr in `log_path`; use as a context manager."""
+
+    def __init__(self, cmd: list[str], log_path: Path, port: int, kill_after_s: float = 5.0):
+        self.cmd = list(cmd)
+        self.log_path = Path(log_path)
+        self.port = port
+        self.kill_after_s = kill_after_s
+        self.proc: subprocess.Popen | None = None
+        self._log_file: IO[bytes] | None = None
+
+    def __enter__(self) -> LlamaServer:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop()
+
+    def _launch(self) -> None:
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_file = open(self.log_path, "wb")
+        self.proc = subprocess.Popen(self.cmd, stdout=self._log_file, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, start_new_session=True)
+
+    def read_log(self) -> str:
+        try:
+            return self.log_path.read_text(errors="replace")
+        except FileNotFoundError:
+            return ""
+
+    def _tail(self, n: int = 30) -> str:
+        return "\n".join(self.read_log().splitlines()[-n:])
+
+    def start(self, timeout_s: float = 600) -> LogInfo:
+        self._launch()
+        url = f"http://127.0.0.1:{self.port}/health"
+        deadline = time.monotonic() + timeout_s
+        try:
+            while True:
+                if self.proc.poll() is not None:
+                    text = self.read_log()
+                    msg = (f"llama-server exited with code {self.proc.returncode} before ready; "
+                           f"log tail:\n{self._tail()}")
+                    raise (ServerOOM if _is_oom(text) else ServerStartError)(msg)
+                try:
+                    if requests.get(url, timeout=2).status_code == 200:
+                        break
+                except requests.RequestException:
+                    pass  # not listening yet
+                if time.monotonic() > deadline:
+                    raise ServerStartError(f"llama-server not ready after {timeout_s}s; "
+                                           f"log tail:\n{self._tail()}")
+                time.sleep(0.5)
+            return parse_server_log(self.read_log())
+        except BaseException:
+            self.stop()
+            raise
+
+    def _signal(self, sig: int) -> None:
+        try:
+            os.killpg(self.proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self._signal(signal.SIGTERM)
+            try:
+                self.proc.wait(timeout=self.kill_after_s)
+            except subprocess.TimeoutExpired:
+                self._signal(signal.SIGKILL)
+                self.proc.wait()
+        if self._log_file is not None:
+            self._log_file.close()
+            self._log_file = None

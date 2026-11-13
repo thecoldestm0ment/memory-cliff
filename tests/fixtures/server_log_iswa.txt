@@ -1,0 +1,22 @@
+# SYNTHETIC — replace with a real Gemma 3 log from the lab server
+# Line formats copied from llama.cpp b12342 (CPU log in server_log_llama_cpu.txt and
+# src/llama-kv-cache-iswa.cpp); numbers are hand-computed for gemma-3-12b f16-f16, ctx 131072.
+0.00.900.101 I llama_context: constructing llama_context
+0.00.900.120 I llama_context: n_seq_max             = 1
+0.00.900.121 I llama_context: n_ctx                 = 131072
+0.00.900.122 I llama_context: flash_attn            = enabled
+0.00.900.123 I llama_context: kv_unified            = false
+0.00.900.301 I llama_context:  CUDA_Host  output buffer size =     1.00 MiB
+0.00.900.410 I llama_kv_cache_iswa: creating non-SWA KV cache, size = 131072 cells
+0.00.950.026 I llama_kv_cache:      CUDA0 KV buffer size =  8192.00 MiB
+0.00.950.151 I llama_kv_cache: size = 8192.00 MiB (131072 cells,   8 layers,  1/1 seqs), K (f16): 4096.00 MiB, V (f16): 4096.00 MiB
+0.00.950.200 I llama_kv_cache_iswa: creating     SWA KV cache, size = 1536 cells
+0.00.951.026 I llama_kv_cache:      CUDA0 KV buffer size =   480.00 MiB
+0.00.951.151 I llama_kv_cache: size =  480.00 MiB (  1536 cells,  40 layers,  1/1 seqs), K (f16):  240.00 MiB, V (f16):  240.00 MiB
+0.00.951.286 I sched_reserve: reserving ...
+0.00.959.868 I sched_reserve:      CUDA0 compute buffer size =   519.62 MiB
+0.00.959.869 I sched_reserve:  CUDA_Host compute buffer size =   266.52 MiB
+0.00.959.898 I sched_reserve: graph: nodes = 2167, splits = 2, input objects = 6, input tensors = 12
+0.01.958.270 I srv    load_model: initializing, n_slots = 1, n_ctx_slot = 131072, kv_unified = 'false'
+0.01.970.297 I srv  server_run_i: model loaded
+0.01.970.323 I srv  server_on_li: listening on http://127.0.0.1:8099
