@@ -15,7 +15,7 @@ import subprocess
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import IO, Callable, Iterable
+from typing import IO, Callable, Iterable, Sequence
 
 import requests
 
@@ -59,6 +59,8 @@ class MemPoint:
     compute_mib: float  # device (GPU) compute buffers from the server log
     status: str        # "ok" | "kv_mismatch" | "oom" | "error"
     host_compute_mib: float | None = None   # host compute buffers (CUDA_Host, CPU); None: older file
+    # other GPU processes right before this point: True / False, None = unknown. Keep last.
+    shared_gpu: bool | None = None
 
 
 def _data_lines(text: str) -> list[str]:
@@ -203,12 +205,20 @@ def _warm_and_read(server: LlamaServer, info: LogInfo, kv: KVSpec, port: int,
     return max(readings), info, status
 
 
+def _shared_now(gpu_procs: Callable[[], Sequence | None] | None) -> bool | None:
+    if gpu_procs is None:
+        return None
+    procs = gpu_procs()
+    return None if procs is None else bool(procs)
+
+
 def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterable[KVSpec],
                          ctxs: Iterable[int], out_path: Path, *,
                          feats: ServerFeatures | None = None, port: int = 8090,
                          log_dir: Path | None = None, post: Callable = requests.post,
                          sleep: Callable[[float], None] = time.sleep,
-                         used_mib: Callable[[], int] | None = None) -> list[MemPoint]:
+                         used_mib: Callable[[], int] | None = None,
+                         gpu_procs: Callable[[], Sequence | None] | None = None) -> list[MemPoint]:
     """Start the server for each kv × ctx and record GPU memory; appends JSON lines to out_path.
 
     Status: "ok"; "kv_mismatch" (K/V types differ from `kv` or a fallback warning was logged,
@@ -218,6 +228,8 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
 
     `used_mib` replaces the nvidia-smi GPU-memory reading; only for sanity runs on a
     machine without an NVIDIA GPU (the MiB columns are then meaningless).
+    `gpu_procs` lists the other GPU processes (None: unknown); it is called right before
+    each point and sets the point's shared_gpu. Without it every shared_gpu is None.
     """
     if feats is None:
         feats = probe_features(binary)
@@ -230,6 +242,7 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
     with open(out_path, "a") as out:
         for kv in kvs:
             for ctx in ctxs:
+                shared = _shared_now(gpu_procs)
                 idle = read_used()
                 cmd = server_command(binary, model_path, kv, ctx, port, feats)
                 server = LlamaServer(cmd, log_dir / f"{combo}_{kv.label}_{ctx}.log", port)
@@ -238,11 +251,12 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
                     loaded, info, status = _warm_and_read(server, info, kv, port, post, sleep,
                                                           read_used)
                     point = MemPoint(combo, kv.label, ctx, idle, loaded, info.kv_mib,
-                                     info.compute_mib, status, info.host_compute_mib)
+                                     info.compute_mib, status, info.host_compute_mib, shared)
                 except ServerOOM:
-                    point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "oom", 0.0)
+                    point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "oom", 0.0, shared)
                 except (ServerStartError, LogParseError, requests.RequestException):
-                    point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "error", 0.0)
+                    point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "error", 0.0,
+                                     shared)
                 finally:
                     server.stop()
                 out.write(json.dumps(asdict(point)) + "\n")

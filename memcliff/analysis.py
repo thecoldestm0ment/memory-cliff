@@ -51,7 +51,7 @@ import pandas as pd
 from scipy.stats import binomtest
 
 from memcliff.config import (
-    CTX_HEADROOM, CTX_SIZE, DEPTHS, GPU_SIZES_GIB, LENGTHS, PHASES, REPS, RESERVE_GIB,
+    COMBOS, CTX_HEADROOM, CTX_SIZE, DEPTHS, GPU_SIZES_GIB, LENGTHS, PHASES, REPS, RESERVE_GIB,
     RESERVE_RANGE_GIB, Scenario,
 )
 from memcliff.memory import MemPoint
@@ -141,6 +141,18 @@ def _values(v) -> tuple:
 
 def _missing(x) -> bool:
     return x is None or (isinstance(x, float) and math.isnan(x))
+
+
+def _shared_any(flags: Iterable) -> bool | None:
+    """Combined shared_gpu of several status lines or memory points: True if any is true,
+    None ("unknown": no nvidia-smi, or an older file without the field) if none is true but
+    one is unknown, else False."""
+    flags = list(flags)
+    if any(f for f in flags if f is not None):
+        return True
+    if any(f is None for f in flags):
+        return None
+    return False
 
 
 def _job_kind(name: str) -> str | None:
@@ -281,9 +293,12 @@ class _RunSet:
         status = _status_lines(path, jobs)
         mismatch = _mismatched(status)
         memory_metas = {}
-        for f in sorted((path / MEMORY_DIR).glob("job_meta_*.json")):
+        for combo in sorted(COMBOS):       # like _read_memory: only memory/job_meta_<combo>.json
+            f = path / MEMORY_DIR / f"job_meta_{combo}.json"
+            if not f.is_file():
+                continue
             try:
-                memory_metas[f"{MEMORY_DIR}/{f.stem[len('job_meta_'):]}"] = json.loads(f.read_text())
+                memory_metas[f"{MEMORY_DIR}/{combo}"] = json.loads(f.read_text())
             except json.JSONDecodeError as e:
                 raise AnalysisError(f"{f} is not valid JSON: {e}") from None
         return _Run(path.name, path, jobs, metas, status, mismatch, memory_metas)
@@ -566,8 +581,13 @@ def _select_memory(per_run: Sequence[tuple[str, list[MemPoint], set]]) -> tuple[
 
 
 def _read_memory(run_dir: Path) -> list[MemPoint]:
+    """Points of memory/<combo>.jsonl for the combos of config.COMBOS. Any other file or
+    folder there (an aborted curve moved aside, runbook step 10) is not read."""
     points = []
-    for f in sorted((run_dir / MEMORY_DIR).glob("*.jsonl")):
+    for combo in sorted(COMBOS):
+        f = run_dir / MEMORY_DIR / f"{combo}.jsonl"
+        if not f.is_file():
+            continue
         for d in _read_jsonl(f):
             try:
                 points.append(MemPoint(**d))
@@ -1314,7 +1334,9 @@ def _failure_sections(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict], list[
 
 
 def _memory_sections(mem: list[MemPoint], curve_map: dict, details: dict) -> dict:
-    """Fit lengths for GPU_SIZES_GIB x RESERVES_GIB, the H5 table and H6 ratios."""
+    """Fit lengths for GPU_SIZES_GIB x RESERVES_GIB, the H5 table and H6 ratios. Each of
+    these rows carries shared_gpu over the memory points it was computed from (_shared_any:
+    true if any point had other GPU processes, null if unknown)."""
     by_cond: dict[Cond, list[MemPoint]] = {}
     for p in mem:
         by_cond.setdefault((p.combo_id, p.kv), []).append(p)
@@ -1327,13 +1349,14 @@ def _memory_sections(mem: list[MemPoint], curve_map: dict, details: dict) -> dic
         except ValueError as e:
             unavailable.append({"combo": combo, "kv": kv, "reason": str(e)})
             continue
+        shared = _shared_any(p.shared_gpu for p in _ok(pts))
         for g in GPU_SIZES_GIB:
             for r in RESERVES_GIB:
                 ctx = fit_length(pts, g, r)
                 fits.append({"combo": combo, "kv": kv, "gpu_gib": g, "reserve_gib": r, "ctx": ctx,
                              "doc_length": fit_doc_length(ctx), "n_points": len(_ok(pts)),
                              "slope_mib_per_token": slope, "intercept_mib": intercept,
-                             "source": COMPUTED, "exploratory": True})
+                             "shared_gpu": shared, "source": COMPUTED, "exploratory": True})
     fit_of = {(f["combo"], f["kv"], f["gpu_gib"], f["reserve_gib"]): f for f in fits}
     h5 = []
     for (combo, kv, sc) in curve_map:
@@ -1350,7 +1373,8 @@ def _memory_sections(mem: list[MemPoint], curve_map: dict, details: dict) -> dic
                                                "source": MEASURED},
                            "usable_length": min(f["doc_length"], rel or 0),
                            "usable_censored": bool(d["censored"] and f["doc_length"] > (rel or 0)),
-                           "verdict_vs_f16": None, "source": COMPUTED, "exploratory": True})
+                           "verdict_vs_f16": None, "shared_gpu": f["shared_gpu"],
+                           "source": COMPUTED, "exploratory": True})
     h5_base = {(h["combo"], h["scenario"], h["gpu_gib"], h["reserve_gib"]): h
                for h in h5 if h["kv"] == BASELINE_KV}
     for h in h5:
@@ -1372,10 +1396,13 @@ def _memory_sections(mem: list[MemPoint], curve_map: dict, details: dict) -> dic
                 # per-field sources: the actual saving is a difference of GPU readings
                 # (measured); the theoretical saving and the ratio are computed
                 actual, theory = _h6_parts(pts, kv, ctx)
+                used = [p for p in pts if p.ctx == ctx and p.kv in (BASELINE_KV, kv)]
                 per_ctx[ctx] = {"combo": combo, "kv": kv, "ctx": ctx,
                                 "actual_saving_mib": {"value": actual, "source": MEASURED},
                                 "theoretical_saving_mib": {"value": theory, "source": COMPUTED},
-                                "ratio": actual / theory, "source": COMPUTED, "exploratory": True}
+                                "ratio": actual / theory,
+                                "shared_gpu": _shared_any(p.shared_gpu for p in used),
+                                "source": COMPUTED, "exploratory": True}
                 h6_rows.append(per_ctx[ctx])
             if ctxs:      # judged at the largest ctx where both are "ok"
                 top = per_ctx[max(ctxs)]

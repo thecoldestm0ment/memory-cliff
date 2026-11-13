@@ -304,8 +304,8 @@ def test_failure_shapes_and_char_rate():
 
 
 # ---------------------------------------------------------------- memory
-def mp(kv, ctx, used, kv_mib=0.0, status="ok", combo="C1", idle=500):
-    return MemPoint(combo, kv, ctx, idle, idle + used, kv_mib, 0.0, status)
+def mp(kv, ctx, used, kv_mib=0.0, status="ok", combo="C1", idle=500, shared=None):
+    return MemPoint(combo, kv, ctx, idle, idle + used, kv_mib, 0.0, status, 0.0, shared)
 
 
 def test_fit_length_ignores_points_that_are_not_ok():
@@ -730,6 +730,43 @@ def test_analyze_run_tags_follow_the_preregistration(full_run, tmp_path):
     judge = {j["kv"]: j for j in s["h6"]["judgement"]}[Q4]
     assert judge["actual_saving_mib"] == {"value": 5688.0, "source": "measured"}
     assert judge["source"] == "computed"
+
+
+def test_memory_numbers_from_a_shared_point_are_marked(full_run, tmp_path):
+    results, tasks_dir = full_run
+    (results / "run1" / "memory" / "C1.jsonl").write_text("\n".join(mem_lines([
+        mp(F16, 32768, 9096, 4096.0, shared=False), mp(F16, 65536, 13192, 8192.0, shared=True),
+        mp(Q4, 32768, 6352, 1152.0, shared=False), mp(Q4, 65536, 7504, 2304.0, shared=False),
+        mp(KONLY, 32768, 8000, 2624.0, shared=False), mp(KONLY, 65536, 11000, 5248.0)])) + "\n")
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    fit = {(f["kv"], f["gpu_gib"], f["reserve_gib"]): f for f in s["fit_lengths"]}
+    assert fit[(F16, 8, 1.0)]["shared_gpu"] is True        # one F16 point was shared
+    assert fit[(Q4, 8, 1.0)]["shared_gpu"] is False
+    assert fit[(KONLY, 8, 1.0)]["shared_gpu"] is None      # one point unknown, none shared
+    h5 = {(r["kv"], r["scenario"], r["gpu_gib"], r["reserve_gib"]): r for r in s["h5"]}
+    assert h5[(F16, "S1", 8, 1.0)]["shared_gpu"] is True and h5[(Q4, "S1", 8, 1.0)]["shared_gpu"] is False
+    h6 = {(r["kv"], r["ctx"]): r for r in s["h6"]["ratios"]}
+    assert h6[(Q4, 32768)]["shared_gpu"] is False          # f16 and q4 at 32768: alone
+    assert h6[(Q4, 65536)]["shared_gpu"] is True           # f16 at 65536 was shared
+    assert h6[(KONLY, 65536)]["shared_gpu"] is True
+    judge = {j["kv"]: j for j in s["h6"]["judgement"]}
+    assert judge[Q4]["ctx"] == 65536 and judge[Q4]["shared_gpu"] is True
+
+
+def test_memory_reads_only_the_combo_files(full_run, tmp_path):
+    results, tasks_dir = full_run
+    mem = results / "run1" / "memory"
+    # an aborted curve moved aside (runbook step 10) and stray files: none may be read
+    (mem / "aborted-20261120T010000Z").mkdir()
+    (mem / "aborted-20261120T010000Z" / "C1.jsonl").write_text(
+        "\n".join(mem_lines([mp(Q8, 32768, 7000), mp(Q8, 65536, 9000)])) + "\n")
+    (mem / "C1.partial.jsonl").write_text("\n".join(mem_lines([mp(Q8, 32768, 1), mp(Q8, 65536, 2)])) + "\n")
+    (mem / "notes.jsonl").write_text("not json\nnot json either\n")
+    (mem / "job_meta_C1.old.json").write_text("{broken")
+    assert {p.kv for p in load_memory_points([results / "run1"])} == {F16, Q4}
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    assert Q8 not in {f["kv"] for f in s["fit_lengths"]}
+    assert not any("C1.old" in j["job"] for j in s["versions"]["jobs"])
 
 
 def test_memory_kv_mismatch_condition_excluded_without_remeasure(full_run, tmp_path):

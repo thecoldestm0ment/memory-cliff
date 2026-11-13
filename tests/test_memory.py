@@ -1,5 +1,6 @@
 import json
 import time
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
@@ -186,9 +187,11 @@ def test_memory_curve_records_values_and_jsonl(monkeypatch, tmp_path):
     lines = [json.loads(line) for line in out.read_text().splitlines()]
     assert lines == [
         {"combo_id": "C2", "kv": "q8_0-q4_0", "ctx": 65536, "idle_mib": 1000, "loaded_mib": 5000,
-         "kv_mib": 8192.0, "compute_mib": 300.0, "status": "ok", "host_compute_mib": 0.0},
+         "kv_mib": 8192.0, "compute_mib": 300.0, "status": "ok", "host_compute_mib": 0.0,
+         "shared_gpu": None},
         {"combo_id": "C2", "kv": "q8_0-q4_0", "ctx": 131072, "idle_mib": 1100, "loaded_mib": 1100,
-         "kv_mib": 0.0, "compute_mib": 0.0, "status": "oom", "host_compute_mib": 0.0},
+         "kv_mib": 0.0, "compute_mib": 0.0, "status": "oom", "host_compute_mib": 0.0,
+         "shared_gpu": None},
     ]
     # server command, port, and one log file per kv×ctx in out_path.parent/memory_logs
     cmds = [c for c, _, _ in seen]
@@ -261,6 +264,45 @@ def test_memory_curve_records_device_and_host_compute(monkeypatch, tmp_path):
         after_warmup="I sched_reserve:  CUDA_Host compute buffer size =    20.00 MiB\n")
     (p,) = _curve(monkeypatch, tmp_path, server_cls)
     assert (p.compute_mib, p.host_compute_mib, p.status) == (300.0, 20.0, "ok")
+
+
+def test_memory_curve_checks_gpu_processes_right_before_each_point(monkeypatch, tmp_path):
+    events = []
+    base = _fake_server_class()
+
+    class Server(base):
+        def start(self, timeout_s=600):
+            events.append(("start", self.ctx))
+            return super().start(timeout_s)
+
+    monkeypatch.setattr(memory, "LlamaServer", Server)
+    monkeypatch.setattr(memory, "_used_mib", lambda: 1000)
+    found = iter([[], [(7, "blender", 900)], None])     # alone, shared, unknown
+
+    def gpu_procs():
+        events.append(("check", None))
+        return next(found)
+
+    out = tmp_path / "mem.jsonl"
+    pts = measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (KVSpec("f16", "f16"),),
+                               (4096, 16384, 32768), out, feats=NO_FEATS, post=Server.post,
+                               sleep=NO_SLEEP, gpu_procs=gpu_procs)
+    assert [p.shared_gpu for p in pts] == [False, True, None]
+    assert events == [("check", None), ("start", 4096), ("check", None), ("start", 16384),
+                      ("check", None), ("start", 32768)]
+    assert [json.loads(line)["shared_gpu"] for line in out.read_text().splitlines()] == [
+        False, True, None]
+
+
+def test_memory_curve_without_gpu_check_is_unknown(monkeypatch, tmp_path):
+    (p,) = _curve(monkeypatch, tmp_path, _fake_server_class())
+    assert p.shared_gpu is None
+
+
+def test_memory_point_positional_fields_unchanged():
+    p = MemPoint("C1", "f16-f16", 4096, 1, 2, 3.0, 4.0, "ok")
+    assert (p.host_compute_mib, p.shared_gpu) == (None, None)
+    assert [f.name for f in fields(MemPoint)][-1] == "shared_gpu"
 
 
 def test_memory_curve_warmup_failure_is_error(monkeypatch, tmp_path):

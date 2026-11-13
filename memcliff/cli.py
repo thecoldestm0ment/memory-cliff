@@ -865,9 +865,15 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
         _err(f"other processes are using the GPU: {_describe_procs(others)}. The memory curve "
              "must run alone (stop them, or pass --allow-shared)")
         return 2
-    out = Path(args.results_dir) / args.run_id / "memory" / f"{combo.id}.jsonl"
+    mem_dir = Path(args.results_dir) / args.run_id / "memory"
+    out = mem_dir / f"{combo.id}.jsonl"
+    meta_path = mem_dir / f"job_meta_{combo.id}.json"
     if out.exists():
-        _err(f"{out} exists; move it away to measure this combo again")
+        aside = mem_dir / f"aborted-{_utc_stamp()}"
+        _err(f"{out} exists (a finished or an aborted curve) and is never appended to. To measure "
+             f"{combo.id} again, first move the curve, its job_meta and its logs aside "
+             f"(docs/runbook.md step 10): mkdir -p {aside} && mv {out} {meta_path} "
+             f"{mem_dir / 'logs' / combo.id} {aside}/")
         return 2
     binary = Path(args.binary).expanduser()
     _require_binary(binary)
@@ -877,16 +883,31 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
     if not _port_free(args.port):
         raise SetupError(_port_busy_message(args.port))
     kvs = _combo_kvs(combo.id)
-    # a curve is never resumed (the file above must not exist), so this only records versions
-    meta_path = out.parent / f"job_meta_{combo.id}.json"
-    meta_path.parent.mkdir(parents=True, exist_ok=True)
-    meta_path.write_text(json.dumps({**_version_meta(binary, model), "created": _now()},
-                                    indent=2, ensure_ascii=False) + "\n")
+    # a curve is never resumed (the file above must not exist): this records the versions
+    # and the other GPU processes before and after the curve (each point records its own
+    # check as shared_gpu)
+    meta = {**_version_meta(binary, model), "allow_shared": bool(args.allow_shared),
+            "gpu_processes_before": _procs_json(others), "created": _now()}
+
+    def write_meta() -> None:
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+
+    write_meta()
+    if others:
+        _warn(f"other processes on the GPU: {_describe_procs(others)} (--allow-shared; recorded "
+              f"in {meta_path} and as shared_gpu of each point)")
     _say(f"memory-curve: {combo.id} x {', '.join(kv.label for kv in kvs)} x ctx "
          f"{', '.join(map(str, MEMORY_CURVE_CTXS))} -> {out}")
-    points = measure_memory_curve(binary, combo.id, model, kvs, MEMORY_CURVE_CTXS, out,
-                                  feats=feats, port=args.port, log_dir=out.parent / "logs" / combo.id,
-                                  used_mib=None if has_gpu else (lambda: 0))
+    try:
+        points = measure_memory_curve(binary, combo.id, model, kvs, MEMORY_CURVE_CTXS, out,
+                                      feats=feats, port=args.port,
+                                      log_dir=mem_dir / "logs" / combo.id,
+                                      used_mib=None if has_gpu else (lambda: 0),
+                                      gpu_procs=_other_gpu_processes)
+    finally:
+        meta["gpu_processes_after"] = _procs_json(_other_gpu_processes())
+        write_meta()
     rows = [[p.kv, str(p.ctx), p.status, str(p.idle_mib), str(p.loaded_mib),
              f"{p.kv_mib:.0f}", f"{p.compute_mib:.0f}", f"{p.host_compute_mib or 0:.0f}"]
             for p in points]

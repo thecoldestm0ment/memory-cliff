@@ -900,6 +900,63 @@ def test_memory_curve_kvs_and_ctxs(monkeypatch, tmp_path, combo, n_kvs):
     assert {"repo", "llama_server_version", "build_options", "model", "created"} <= set(meta)
 
 
+def _memory_curve_env(monkeypatch, tmp_path, procs_seq):
+    """memory-curve with nvidia-smi present; other_gpu_processes returns procs_seq in turn."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
+    monkeypatch.setattr(cli, "probe_features", lambda b: NO_FEATS)
+    monkeypatch.setattr(cli, "_port_free", lambda port: True)
+    found = iter(procs_seq)
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: next(found))
+    job = _job(tmp_path, [_task(S1, 2048)])
+    return ["memory-curve", "--combo", "C2", "--binary", str(job.binary),
+            "--model-path", str(job.model_path)]
+
+
+def test_memory_curve_allow_shared_leaves_a_trace(monkeypatch, tmp_path, capsys):
+    args = _memory_curve_env(monkeypatch, tmp_path,
+                             [[(5, "jupyter", 2000)], [], [(5, "jupyter", 2100)], []])
+    seen = []
+
+    def fake_curve(*a, gpu_procs=None, **k):
+        seen.append([gpu_procs(), gpu_procs()])   # the per-point checks (two points)
+        return []
+
+    monkeypatch.setattr(cli, "measure_memory_curve", fake_curve)
+    assert main(args + ["--allow-shared"]) == 0
+    assert seen == [[[], [(5, "jupyter", 2100)]]]
+    meta = json.loads((tmp_path / "results" / "run1" / "memory" / "job_meta_C2.json").read_text())
+    assert meta["allow_shared"] is True
+    assert meta["gpu_processes_before"] == [{"pid": 5, "name": "jupyter", "used_mib": 2000}]
+    assert meta["gpu_processes_after"] == []
+    assert "jupyter" in capsys.readouterr().err
+
+
+def test_memory_curve_records_processes_after_an_interrupted_curve(monkeypatch, tmp_path):
+    args = _memory_curve_env(monkeypatch, tmp_path, [[], [(9, "python", 100)]])
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "measure_memory_curve", interrupted)
+    assert main(args) == 130
+    meta = json.loads((tmp_path / "results" / "run1" / "memory" / "job_meta_C2.json").read_text())
+    assert (meta["allow_shared"], meta["gpu_processes_before"]) == (False, [])
+    assert meta["gpu_processes_after"] == [{"pid": 9, "name": "python", "used_mib": 100}]
+
+
+def test_memory_curve_existing_file_says_how_to_move_it(monkeypatch, tmp_path, capsys):
+    args = _memory_curve_env(monkeypatch, tmp_path, [[]])
+    mem = tmp_path / "results" / "run1" / "memory"
+    mem.mkdir(parents=True)
+    (mem / "C2.jsonl").write_text("{}\n")
+    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: pytest.fail("must not run"))
+    assert main(args) == 2
+    err = capsys.readouterr().err
+    assert "mkdir -p" in err and "mv" in err and "job_meta_C2.json" in err and "step 10" in err
+
+
 def test_memory_curve_refuses_shared_gpu(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
