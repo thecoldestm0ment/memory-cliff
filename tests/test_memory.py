@@ -3,6 +3,7 @@ import time
 from pathlib import Path
 
 import pytest
+import requests
 
 from memcliff import memory
 from memcliff.config import KVSpec
@@ -15,7 +16,14 @@ from memcliff.memory import (
     other_gpu_processes,
     parse_gpu_csv,
 )
-from memcliff.server import LogInfo, LogParseError, ServerFeatures, ServerOOM, ServerStartError
+from memcliff.server import (
+    LogInfo,
+    LogParseError,
+    ServerFeatures,
+    ServerOOM,
+    ServerStartError,
+    parse_server_log,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 NO_FEATS = ServerFeatures(False, None)
@@ -75,23 +83,69 @@ def test_used_mib_reads_gpu0(monkeypatch):
     assert seen == [["--query-gpu=memory.used", "--format=csv,noheader,nounits"]]
 
 
-def _fake_server_class(fail: dict[int, BaseException] | None = None, seen: list | None = None):
+def _startup_log(ctx: int, k: str, v: str) -> str:
+    kv_mib = ctx / 8
+    return (f"I llama_kv_cache: size = {kv_mib:.2f} MiB ({ctx} cells,  24 layers,  1/1 seqs), "
+            f"K ({k}): {kv_mib / 2:.2f} MiB, V ({v}): {kv_mib / 2:.2f} MiB\n"
+            "I sched_reserve:      CUDA0 compute buffer size =   300.00 MiB\n")
+
+
+FALLBACK_LINE = "W ggml_cuda: unsupported K/V types, converting K and V to f16 instead (slow)\n"
+
+
+def _fake_server_class(fail: dict[int, BaseException] | None = None, seen: list | None = None,
+                       log_types: tuple[str, str] | None = None, after_warmup: str = "",
+                       post_error: BaseException | None = None):
+    """Fake LlamaServer. `FakeServer.post` is the matching fake warm-up request: it appends
+    `after_warmup` to the most recently started server's log (or raises `post_error`)."""
     fail = fail or {}
 
     class FakeServer:
+        last = None
+        posts: list = []
+
         def __init__(self, cmd, log_path, port):
             self.ctx = int(cmd[cmd.index("-c") + 1])
+            self.k, self.v = cmd[cmd.index("-ctk") + 1], cmd[cmd.index("-ctv") + 1]
+            self.log = ""
             if seen is not None:
                 seen.append((cmd, Path(log_path), port))
 
         def start(self, timeout_s=600):
             if self.ctx in fail:
                 raise fail[self.ctx]
-            return LogInfo("f16", "f16", self.ctx / 8, 300.0, 1, False)
+            self.log = _startup_log(self.ctx, *(log_types or (self.k, self.v)))
+            FakeServer.last = self
+            return parse_server_log(self.log)
+
+        def read_log(self):
+            return self.log
 
         def stop(self):
             pass
+
+        @classmethod
+        def post(cls, url, json, timeout):
+            cls.posts.append((url, json, timeout))
+            if post_error is not None:
+                raise post_error
+            cls.last.log += after_warmup
+            return _OkResponse()
+    FakeServer.posts = []
     return FakeServer
+
+
+def NO_SLEEP(_s):
+    pass
+
+
+class _OkResponse:
+    def raise_for_status(self):
+        pass
+
+
+def _ok_post(url, json, timeout):
+    return _OkResponse()
 
 
 def test_memory_curve_marks_oom(monkeypatch, tmp_path):
@@ -100,28 +154,35 @@ def test_memory_curve_marks_oom(monkeypatch, tmp_path):
         def start(self, timeout_s=600):
             if self.ctx == 131072: raise ServerOOM("out of memory")
             return LogInfo("f16", "f16", self.ctx / 8, 300.0, 1, False)
+        def read_log(self): return _startup_log(self.ctx, "f16", "f16")
         def stop(self): pass
     monkeypatch.setattr(memory, "LlamaServer", FakeServer)
     monkeypatch.setattr(memory, "_used_mib", lambda: 1000)
     pts = measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (KVSpec("f16", "f16"),), (65536, 131072),
-                               tmp_path / "mem.jsonl", feats=NO_FEATS)
+                               tmp_path / "mem.jsonl", feats=NO_FEATS, post=_ok_post, sleep=NO_SLEEP)
     assert [(p.ctx, p.status) for p in pts] == [(65536, "ok"), (131072, "oom")]
 
 
 def test_memory_curve_records_values_and_jsonl(monkeypatch, tmp_path):
     seen = []
-    monkeypatch.setattr(memory, "LlamaServer", _fake_server_class(
-        fail={131072: ServerOOM("oom")}, seen=seen))
-    readings = iter([1000, 5000, 1100, 9999])  # idle, loaded, idle (oom → no loaded read)
+    server_cls = _fake_server_class(fail={131072: ServerOOM("oom")}, seen=seen)
+    monkeypatch.setattr(memory, "LlamaServer", server_cls)
+    # idle, three loaded readings (max is taken), idle (oom → no loaded reads)
+    readings = iter([1000, 4800, 5000, 4900, 1100, 9999])
     monkeypatch.setattr(memory, "_used_mib", lambda: next(readings))
+    sleeps = []
     out = tmp_path / "sub" / "mem.jsonl"
     kv = KVSpec("q8_0", "q4_0")
     pts = measure_memory_curve(Path("bin"), "C2", Path("m.gguf"), (kv,), (65536, 131072), out,
-                               feats=NO_FEATS, port=9001)
+                               feats=NO_FEATS, port=9001, post=server_cls.post, sleep=sleeps.append)
     assert pts == [
         MemPoint("C2", "q8_0-q4_0", 65536, 1000, 5000, 8192.0, 300.0, "ok"),
         MemPoint("C2", "q8_0-q4_0", 131072, 1100, 1100, 0.0, 0.0, "oom"),
     ]
+    assert sleeps == [0.5, 0.5]
+    assert server_cls.posts == [("http://127.0.0.1:9001/completion",
+                                 {"prompt": "Hello", "n_predict": 1, "temperature": 0.0,
+                                  "cache_prompt": False}, 600)]
     lines = [json.loads(line) for line in out.read_text().splitlines()]
     assert lines == [
         {"combo_id": "C2", "kv": "q8_0-q4_0", "ctx": 65536, "idle_mib": 1000, "loaded_mib": 5000,
@@ -140,11 +201,13 @@ def test_memory_curve_records_values_and_jsonl(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("exc", [ServerStartError("boom"), LogParseError("no kv line")])
 def test_memory_curve_marks_error(monkeypatch, tmp_path, exc):
-    monkeypatch.setattr(memory, "LlamaServer", _fake_server_class(fail={4096: exc}))
+    server_cls = _fake_server_class(fail={4096: exc})
+    monkeypatch.setattr(memory, "LlamaServer", server_cls)
     monkeypatch.setattr(memory, "_used_mib", lambda: 700)
     pts = measure_memory_curve(Path("bin"), "C1", Path("m.gguf"),
                                (KVSpec("f16", "f16"), KVSpec("q4_0", "q4_0")), (4096, 16384),
-                               tmp_path / "mem.jsonl", feats=NO_FEATS, log_dir=tmp_path / "logs")
+                               tmp_path / "mem.jsonl", feats=NO_FEATS, log_dir=tmp_path / "logs",
+                               post=server_cls.post, sleep=NO_SLEEP)
     assert [(p.kv, p.ctx, p.status) for p in pts] == [
         ("f16-f16", 4096, "error"), ("f16-f16", 16384, "ok"),
         ("q4_0-q4_0", 4096, "error"), ("q4_0-q4_0", 16384, "ok"),
@@ -155,14 +218,53 @@ def test_memory_curve_marks_error(monkeypatch, tmp_path, exc):
 def test_memory_curve_probes_only_without_feats(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(memory, "probe_features", lambda b: calls.append(b) or NO_FEATS)
-    monkeypatch.setattr(memory, "LlamaServer", _fake_server_class())
+    server_cls = _fake_server_class()
+    monkeypatch.setattr(memory, "LlamaServer", server_cls)
     monkeypatch.setattr(memory, "_used_mib", lambda: 1)
+    fast = dict(post=server_cls.post, sleep=NO_SLEEP)
     measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (KVSpec("f16", "f16"),), (4096,),
-                         tmp_path / "a.jsonl", feats=NO_FEATS)
+                         tmp_path / "a.jsonl", feats=NO_FEATS, **fast)
     assert calls == []
     measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (KVSpec("f16", "f16"),), (4096,),
-                         tmp_path / "b.jsonl")
+                         tmp_path / "b.jsonl", **fast)
     assert calls == [Path("bin")]
+
+
+def _curve(monkeypatch, tmp_path, server_cls, readings=(1000, 2000, 2000, 2000)):
+    monkeypatch.setattr(memory, "LlamaServer", server_cls)
+    it = iter(readings)
+    monkeypatch.setattr(memory, "_used_mib", lambda: next(it))
+    return measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (KVSpec("q4_0", "q4_0"),),
+                                (4096,), tmp_path / "mem.jsonl", feats=NO_FEATS,
+                                post=server_cls.post, sleep=NO_SLEEP)
+
+
+def test_memory_curve_kv_mismatch_at_startup(monkeypatch, tmp_path):
+    # llama.cpp substituted f16 for the requested q4_0 cache; measured values are kept
+    server_cls = _fake_server_class(log_types=("f16", "f16"))
+    pts = _curve(monkeypatch, tmp_path, server_cls)
+    assert pts == [MemPoint("C1", "q4_0-q4_0", 4096, 1000, 2000, 512.0, 300.0, "kv_mismatch")]
+    assert len(server_cls.posts) == 1  # still warmed up and measured
+
+
+def test_memory_curve_fallback_only_after_warmup(monkeypatch, tmp_path):
+    # the FlashAttention fallback warning appears only at the first kernel call;
+    # the warm-up re-parse also picks up the re-reserved compute buffer
+    server_cls = _fake_server_class(
+        after_warmup=FALLBACK_LINE + "I sched_reserve: CUDA0 compute buffer size = 350.00 MiB\n")
+    pts = _curve(monkeypatch, tmp_path, server_cls)
+    assert pts == [MemPoint("C1", "q4_0-q4_0", 4096, 1000, 2000, 512.0, 350.0, "kv_mismatch")]
+
+
+def test_memory_curve_warmup_failure_is_error(monkeypatch, tmp_path):
+    server_cls = _fake_server_class(post_error=requests.ConnectionError("refused"))
+    pts = _curve(monkeypatch, tmp_path, server_cls)
+    assert pts == [MemPoint("C1", "q4_0-q4_0", 4096, 1000, 1000, 0.0, 0.0, "error")]
+
+
+def test_memory_curve_loaded_is_max_of_readings(monkeypatch, tmp_path):
+    pts = _curve(monkeypatch, tmp_path, _fake_server_class(), readings=(1000, 3000, 3500, 3200))
+    assert pts[0].loaded_mib == 3500 and pts[0].status == "ok"
 
 
 def _fake_smi_on_path(tmp_path: Path, monkeypatch) -> Path:

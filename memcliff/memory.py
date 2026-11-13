@@ -11,17 +11,24 @@ import os
 import shutil
 import signal
 import subprocess
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import IO, Iterable
+from typing import IO, Callable, Iterable
+
+import requests
 
 from memcliff.config import KVSpec
 from memcliff.server import (
+    KVMismatch,
     LlamaServer,
+    LogInfo,
     LogParseError,
     ServerFeatures,
     ServerOOM,
     ServerStartError,
+    check_kv,
+    parse_server_log,
     probe_features,
     server_command,
 )
@@ -156,11 +163,55 @@ class GpuSampler:
         self.stop()
 
 
+WARMUP_BODY = {"prompt": "Hello", "n_predict": 1, "temperature": 0.0, "cache_prompt": False}
+WARMUP_TIMEOUT_S = 600
+LOADED_READINGS = 3
+LOADED_READING_GAP_S = 0.5
+
+
+def _kv_status(info: LogInfo, kv: KVSpec) -> str:
+    try:
+        check_kv(info, kv)
+    except KVMismatch:
+        return "kv_mismatch"
+    return "ok"
+
+
+def _warm_and_read(server: LlamaServer, info: LogInfo, kv: KVSpec, port: int,
+                   post: Callable, sleep: Callable[[float], None]) -> tuple[int, LogInfo, str]:
+    """Check K/V types, run one tiny completion, re-check, then read GPU memory.
+
+    The warm-up matters twice: some CUDA allocations (cuBLAS workspace, graphs, pools)
+    happen only on the first decode, and the FlashAttention K/V-type substitution warning
+    is printed only at the first kernel call.
+    """
+    status = _kv_status(info, kv)
+    resp = post(f"http://127.0.0.1:{port}/completion", json=WARMUP_BODY,
+                timeout=WARMUP_TIMEOUT_S)
+    resp.raise_for_status()
+    info = parse_server_log(server.read_log())
+    if status == "ok":
+        status = _kv_status(info, kv)
+    readings = []
+    for i in range(LOADED_READINGS):
+        if i:
+            sleep(LOADED_READING_GAP_S)
+        readings.append(_used_mib())
+    return max(readings), info, status
+
+
 def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterable[KVSpec],
                          ctxs: Iterable[int], out_path: Path, *,
                          feats: ServerFeatures | None = None, port: int = 8090,
-                         log_dir: Path | None = None) -> list[MemPoint]:
-    """Start the server for each kv × ctx and record GPU memory; appends JSON lines to out_path."""
+                         log_dir: Path | None = None, post: Callable = requests.post,
+                         sleep: Callable[[float], None] = time.sleep) -> list[MemPoint]:
+    """Start the server for each kv × ctx and record GPU memory; appends JSON lines to out_path.
+
+    Status: "ok"; "kv_mismatch" (K/V types differ from `kv` or a fallback warning was logged,
+    at startup or after warm-up — the measured MiB values are kept but describe the
+    configuration llama.cpp actually used); "oom"; "error" (start failure, unparsable log or
+    failed warm-up request — MiB values 0.0, loaded_mib = idle_mib).
+    """
     if feats is None:
         feats = probe_features(binary)
     out_path = Path(out_path)
@@ -176,12 +227,12 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
                 server = LlamaServer(cmd, log_dir / f"{combo}_{kv.label}_{ctx}.log", port)
                 try:
                     info = server.start()
-                    loaded = _used_mib()
+                    loaded, info, status = _warm_and_read(server, info, kv, port, post, sleep)
                     point = MemPoint(combo, kv.label, ctx, idle, loaded,
-                                     info.kv_mib, info.compute_mib, "ok")
+                                     info.kv_mib, info.compute_mib, status)
                 except ServerOOM:
                     point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "oom")
-                except (ServerStartError, LogParseError):
+                except (ServerStartError, LogParseError, requests.RequestException):
                     point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "error")
                 finally:
                     server.stop()
