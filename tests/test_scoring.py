@@ -1,7 +1,9 @@
 import pytest
 
 from memcliff.config import Scenario
-from memcliff.scoring import REFUSAL_PATTERNS, Score, normalize, score
+from memcliff.scoring import (
+    REFUSAL_PATTERNS, STOPWORDS, Score, levenshtein, normalize, normalize_s3c, score,
+)
 
 H = "3f9a0c1d2e4b5a6978c0d1e2f3a4b5c6"
 
@@ -70,9 +72,10 @@ def test_number_extracted_from_sentence():
     assert s.correct and s.extracted == "4817305" and s.char_match == 1.0
 
 
-def test_eight_digit_run_is_not_extracted():
+def test_eight_digit_run_is_not_exact_but_graded_by_fallback():
     s = score(Scenario.S2, "4817305", "48173055")
-    assert s.extracted is None and s.failure == "refusal"
+    assert not s.correct and s.extracted == "48173055"
+    assert s.char_match == pytest.approx(6/7) and s.failure == "partial"
 
 
 def test_eight_digit_run_skipped_for_later_seven():
@@ -131,7 +134,7 @@ def test_hash_40_char_run_falls_back_to_longest():
     out = H + "abcdef01"  # 40-char hex run
     s = score(Scenario.S3, H, out)
     assert not s.correct and s.extracted == out
-    assert s.char_match == 1.0 and s.failure == "partial"
+    assert s.char_match == pytest.approx(1 - 8/32) and s.failure == "partial"
 
 
 def test_hash_32_preferred_over_longer_run():
@@ -172,8 +175,13 @@ def test_s3c_partial_word_match():
 
 
 def test_s3c_wrong_value():
+    s = score(Scenario.S3C, P, "a copper teapot sings loudly")
+    assert s.failure == "wrong_value" and s.char_match == pytest.approx(1/6)
+
+
+def test_s3c_no_answer_content_is_refusal():
     s = score(Scenario.S3C, P, "red balloon floats over the city")
-    assert s.failure == "wrong_value" and s.char_match == 0.0
+    assert s.failure == "refusal" and s.extracted is None and s.char_match is None
 
 
 def test_s3c_refusal():
@@ -208,3 +216,101 @@ def test_ip_first_wins():
 def test_refusal_patterns_constant():
     assert "not mentioned" in REFUSAL_PATTERNS and "i don't know" in REFUSAL_PATTERNS
     assert len(REFUSAL_PATTERNS) == 15
+
+
+# --- fix round 1: alignment-based char_match ------------------------------
+
+def test_levenshtein():
+    assert levenshtein("", "abc") == 3
+    assert levenshtein("kitten", "sitting") == 3
+    assert levenshtein("abc", "abc") == 0
+
+
+def test_hash_one_char_deleted_is_partial():
+    s = score(Scenario.S3, H, f"It is {H[:10] + H[11:]}.")
+    assert s.char_match == pytest.approx(31/32) and s.failure == "partial"
+
+
+def test_hash_one_char_inserted_in_backticks_is_partial():
+    s = score(Scenario.S3, H, f"`{H[:10] + 'a' + H[10:]}`")
+    assert s.char_match == pytest.approx(31/32) and s.failure == "partial"
+
+
+def test_number_dropped_digit_falls_back_and_is_partial():
+    s = score(Scenario.S2, "4817305", "The number is 481735.")
+    assert s.extracted == "481735"
+    assert s.char_match == pytest.approx(6/7) and s.failure == "partial"
+
+
+def test_number_doubled_digit_is_partial():
+    s = score(Scenario.S4, "4817305", "48817305")
+    assert s.char_match == pytest.approx(6/7) and s.failure == "partial"
+
+
+def test_number_fallback_bounds():
+    assert score(Scenario.S2, "4817305", "4817").failure == "refusal"
+    assert score(Scenario.S2, "4817305", "4817305123").failure == "refusal"
+
+
+def test_ip_char_match_is_levenshtein():
+    s = score(Scenario.S6, "192.0.2.17", "192.0.2.1")
+    assert s.char_match == pytest.approx(9/10) and s.failure == "partial"
+
+
+def test_char_match_floors_at_zero():
+    s = score(Scenario.S3, H, "a" * 8)
+    assert s.char_match >= 0.0 and s.failure == "wrong_value"
+
+
+# --- fix round 1: separated numbers ------------------------------------------
+
+@pytest.mark.parametrize("out", ["The number is 4,817,305.", "481-7305", "481 7305",
+                                 "4 817 305"])
+def test_separated_numbers_are_collapsed(out):
+    s = score(Scenario.S2, "4817305", out)
+    assert s.correct and s.extracted == "4817305"
+
+
+def test_separator_collapse_does_not_swallow_neighbouring_numbers():
+    assert score(Scenario.S4, "4817305", "server-0042 4817305").correct
+    assert score(Scenario.S2, "4817305", "page 12 4817305").correct
+    # comma + space is two characters, not a join
+    assert score(Scenario.S2, "4817305", "1234567, 4817305").extracted == "1234567"
+
+
+# --- fix round 1: S3c -------------------------------------------------------
+
+def test_s3c_lead_in_near_miss_is_partial():
+    s = score(Scenario.S3C, P, "The phrase is: copper lantern drifts above silent harbor")
+    assert s.char_match == pytest.approx(5/6) and s.failure == "partial"
+
+
+def test_s3c_hedge_with_near_miss_is_partial_not_refusal():
+    s = score(Scenario.S3C, P,
+              "I cannot find it exactly, but it may be copper lantern drifts above silent harbor")
+    assert s.failure == "partial" and s.char_match == pytest.approx(5/6)
+
+
+def test_s3c_hedge_with_exact_phrase_is_correct():
+    assert score(Scenario.S3C, P, f"I cannot find it, but maybe {P}?").correct
+
+
+def test_s3c_pure_refusal():
+    s = score(Scenario.S3C, P, "The document does not mention any such phrase.")
+    assert s.failure == "refusal" and s.extracted is None
+
+
+def test_s3c_stopword_only_overlap_is_refusal():
+    assert score(Scenario.S3C, P, "I don't know what is above.").failure == "refusal"
+
+
+@pytest.mark.parametrize("out", ["**Copper lantern** drifts, above quiet harbor!",
+                                 "`copper lantern drifts above quiet harbor`",
+                                 "(copper) [lantern] drifts; above: quiet? harbor"])
+def test_s3c_inner_punctuation_and_markdown_is_correct(out):
+    assert score(Scenario.S3C, P, out).correct
+
+
+def test_s3c_normalize():
+    assert normalize_s3c('**Copper**, "lantern"; (drifts)!') == "copper lantern drifts"
+    assert "above" in STOPWORDS and "copper" not in STOPWORDS
