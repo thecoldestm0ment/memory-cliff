@@ -6,3 +6,4 @@ tasks/
 __pycache__/
 .pytest_cache/
 memcliff_*.tar.gz
+analysis/
