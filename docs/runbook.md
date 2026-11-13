@@ -125,8 +125,9 @@ $ MODELS=~/models
 $ .venv/bin/python -m memcliff check --binary $BIN --models $MODELS
 ```
 - 모델 3개의 sha256을 계산하느라 1분쯤 걸린다.
-- 기대: `wrote results/run1/env.json`, `check OK`.
-- `env.json`에는 GPU 이름·메모리·드라이버, `llama-server --version`, llama.cpp 태그와 빌드 옵션(`GGML_CUDA_FA_QUANTS` 포함), 모델 파일 sha256, Python·패키지 버전, 이 저장소 커밋, 디스크 여유가 들어간다.
+- 기대: `wrote results/run1/env-<UTC 시각>.json (and results/run1/env.json)`, `check OK`.
+- `check`를 실행할 때마다 `env-<UTC 시각>.json`이 새로 남는다 (덮어쓰지 않음). `env.json`은 가장 최근 것의 사본이다.
+- 기록되는 것: GPU 이름·메모리·드라이버, `llama-server --version`, llama.cpp 태그와 빌드 옵션(`GGML_CUDA_FA_QUANTS` 포함), 모델 파일 sha256, Python·패키지 버전, 이 저장소 커밋, 디스크 여유.
 - `check FAILED`면 그 위의 `error:` 줄을 읽는다 (문제 해결 절 참고). 다른 GPU 프로세스가 있으면 실패한다.
 
 ## 5단계: 과제 만들기 `gen-tasks` (모델 3개)
@@ -140,6 +141,7 @@ $ cat tasks/*/manifest.json
 - `llama31-8b-q4km`은 S1·S2·S3·S3c·S4·S6 (S6에 `data/logs/openssh.log` 필요), 나머지 둘은 S1·S2·S3를 만든다. 시나리오마다 `tasks/<모델>/<S?>.jsonl: 200 tasks` 줄이 나온다.
 - 끊기면 같은 명령을 다시 실행한다. 다 만든 시나리오 파일은 그대로 두고 나머지만 만든다.
 - **`--lengths`·`--reps`는 쓰지 않는다** (집 확인용). 본 실험 명령은 전체 격자(길이 8 × 위치 5 × 반복 5)가 없으면 실행을 거부한다.
+- **9단계(본 실행)를 시작한 뒤에는 `gen-tasks --force`를 하지 않는다.** 과제가 바뀌면 이미 시작한 결과 폴더는 이어서 실행되지 않는다 (`job_meta.json`이 과제 sha256을 비교해 거부).
 
 ## 6단계: 짧은 시험 실행 `dry-run --capture-fallback`
 ```bash
@@ -148,8 +150,8 @@ $ .venv/bin/python -m memcliff dry-run --binary $BIN --models $MODELS --capture-
 - C1 모델, KV 6조건 × S1~S3 × 길이 2K·8K × 위치 0.5 × 반복 0 = 36회, 그리고 대체 경고를 일부러 내는 `q5_1-q5_1` 한 조건(6회).
 - 기대하는 요약표: 6조건 모두 `status ok`, `valid 6/6`, `invalid 0`, `K/V in log`가 조건과 같음(예: `q4_0/f16`), `fallback no`.
 - 그 아래 `--capture-fallback (C1 q5_1-q5_1)` 부분에 **대체 경고 줄**이 나온다 (예: `... no FlashAttention vector kernel compiled for K/V types q5_1-q5_1, converting K and V to f16 instead (slow) ...`). 이 줄이 본 실험의 대체 경고 감지를 좁히는 데 쓰인다.
-- 섞은 조건(`q4_0-f16`, `f16-q4_0`, `q8_0-q4_0`)이 `kv_mismatch`면 빌드에 그 조합이 빠진 것이다 → 3단계를 `--clean`으로 다시.
-- 결과: `results/run1/dry_run/`.
+- 섞은 조건(`q4_0-f16`, `f16-q4_0`, `q8_0-q4_0`)이 `kv_mismatch`면 빌드에 그 조합이 빠진 것이다 → 3단계를 `--clean`으로 다시 한 뒤, 이전 시험 결과를 옮기고(`mv results/run1/dry_run results/run1/dry_run.old`) 6단계를 다시 한다. 옮기지 않으면 "was started with a different build_options" 메시지로 실행을 거부한다.
+- 결과: `results/run1/dry_run/` (처음 시작할 때 `job_meta.json`에 버전이 기록된다).
 
 ## 7단계: 베끼기 능력 확인 `copy-check`
 ```bash
@@ -170,9 +172,10 @@ $ .venv/bin/python -m memcliff bundle --with-tasks
 ```bash
 $ git pull
 $ .venv/bin/python -m pytest -q
-$ .venv/bin/python -m memcliff check --binary $BIN --models $MODELS   # 바뀐 커밋으로 env.json 다시 기록
+$ .venv/bin/python -m memcliff check --binary $BIN --models $MODELS   # 바뀐 커밋으로 env-<시각>.json을 새로 남김
 ```
-  `git pull`로 과제 생성 코드가 바뀐 경우에만 5단계를 `--force`로 다시 한다 (집에서 알려 줌).
+  `git pull`로 과제 생성 코드가 바뀐 경우에만 5단계를 `--force`로 다시 한다 (집에서 알려 줌). 이 단계 뒤의 첫 `run --phase 1`이 만드는 `results/run1/phase1/job_meta.json`의 커밋이 **사전 등록된 코드 버전**이다.
+- **9단계를 시작한 뒤에는 단계 사이에도 `git pull`을 하지 않는다** (집에서 따로 지시할 때만). 커밋이 바뀌면 이미 시작한 결과 폴더는 이어서 실행되지 않는다.
 
 ## 9단계: 본 실행 `run --phase 1` … `6`
 사전 등록(`docs/preregistration.md`)이 커밋돼 있고 바뀌지 않았을 때만 실행된다. 단계는 설계 6-1-1 순서이고, GPU 시간이 모자라면 뒤에서부터 뺀다.
@@ -200,12 +203,16 @@ $ tail -f results/run1/console_phase1.log      # 보기만; Ctrl-C는 tail만 �
 화면에 나오는 것:
 - 조건마다 `[C1 f16-f16] 800 of 800 trials to run` → `starting llama-server f16-f16 ctx 131072` → 10회마다 `trial 10/800, 3.2 min` → `[C1 f16-f16] ok (ctx 131072, ...)`.
 - 끝에 요약표 (`status`, `ctx`, `valid`, `invalid`, `K/V in log`, `fallback`, `oom_lengths`, 서버 로그 경로).
-- 조건마다 `results/run1/phase1/status.jsonl`에 한 줄: `{"phase": 1, "combo": "C1", "kv": "f16-f16", "status": "ok", "ctx_used": 131072, "oom_lengths": [], "shared_gpu": false, "log": "...", "ts": "..."}`.
+- 조건마다 `results/run1/phase1/status.jsonl`에 한 줄: `{"phase": 1, "combo": "C1", "kv": "f16-f16", "status": "ok", "ctx_used": 131072, "oom_lengths": [], "shared_gpu": false, "log": "...", "ts": "..."}`. 시도마다의 기록(`answers_*.jsonl`)에는 그 시도를 처리한 서버 크기 `ctx`가 들어간다.
+- 결과 폴더를 처음 시작할 때 `job_meta.json`(과제 sha256, 저장소 커밋, llama-server 버전, 빌드 옵션, 모델 파일)이 생긴다.
 
 **메모리 부족은 실패가 아니다.** 서버가 최대 길이 131,072로 켜지지 않으면 100,352 → 67,584 → … 로 한 단계씩 줄여 다시 켜고, 들어가는 길이까지만 잰다. 못 잰 길이는 `oom_lengths`에 남고 분석에서 "메모리 부족" 칸이 된다.
 - 24 GB 카드에서 **C2(Llama 8B Q8_0 가중치) f16-f16은 128K 단계가 들어가지 않을 것으로 예상**한다. 96K 단계(ctx 100,352)로 내려가고 `oom_lengths: [129024]`가 기록되면 **예상대로이고 정상**이다.
 - **C1 f16-f16의 128K는 아슬아슬하다** (가중치 약 4.9 GB + KV 캐시 16 GiB + 계산 버퍼). 들어가지 않아도 같은 방식으로 기록된다.
 - 실행 중 서버가 메모리 부족으로 죽으면 한 단계 작은 크기로 다시 켜서 남은 시도를 잇는다.
+- 같은 명령을 다시 실행해도 **이미 메모리 부족으로 기록된 길이는 다시 시도하지 않는다** (`... complete ...; lengths [129024] not measured ...`). GPU가 그때 다른 프로세스와 함께 쓰였던 경우처럼 다시 재 볼 이유가 있을 때만 집과 상의한 뒤 `--retry-oom`을 붙인다.
+
+**`kv_mismatch`가 나오면 여기서 멈춘다.** 화면 끝에 `STOP: kv_mismatch in ...`이 나온다. 같은 명령을 다시 실행하지 말고 결과를 묶어(`bundle`) 집으로 보낸다. 그 조건은 이 실행(`run1`)에서 제외되고, 빌드를 고친 뒤 집에서 알려 주는 **새 `--run-id`**(예: `--run-id run2`)로 다시 잰다 (같은 `run1`에서는 다시 실행되지 않는다).
 
 매일 아침(또는 단계가 끝날 때마다) 결과를 묶어 집으로 보낸다:
 ```bash
@@ -241,25 +248,31 @@ $ .venv/bin/python -m memcliff bundle
 
 ## 중단된 뒤 이어서 하기
 - **같은 명령을 다시 실행하면 된다.** 이미 기록된 시도는 건너뛰고, 요청 실패로 기록된 시도는 다시 돌린다. 결과 파일 마지막 줄이 쓰다 만 상태여도 그 시도만 다시 한다.
-- 모든 시도가 기록된 조건은 `all ... trials already recorded; skipped`로 넘어간다.
+- 더 할 것이 없는 조건은 `[C1 f16-f16] complete: ...`로 넘어간다. 메모리 부족으로 기록된 길이는 다시 시도하지 않는다 (`--retry-oom`일 때만).
+- 이어서 실행하다 서버가 잠깐 안 켜져 `error` 줄이 붙어도 이미 모은 결과는 그대로 쓰인다. 같은 명령을 다시 실행하면 된다.
+- `kv_mismatch`가 기록된 조건은 같은 `--run-id`에서 다시 실행되지 않는다 (위 9단계의 멈춤 규칙).
 - `Ctrl-C`로 멈추면 서버도 함께 꺼진다 (`interrupted; run the same command again to resume`).
 - 터미널이 강제로 끊겨 llama-server가 남았는지 확인: `pgrep -u $USER -fa llama-server`. 남았으면 `pkill -u $USER -f llama-server`.
-- `status.jsonl`에는 실행할 때마다 줄이 붙는다. 분석은 조건마다 마지막 줄을 쓴다.
+- `status.jsonl`에는 실행할 때마다 줄이 붙는다 (지우거나 고치지 않는다).
+- `... was started with a different ... use a new --run-id`: 그 결과 폴더를 시작한 뒤 저장소 커밋·과제·llama-server·빌드·모델 중 무엇이 바뀌었다. 이어서 실행하면 버전이 섞이므로 거부된 것이다. 서버에서 무엇을 바꿨는지(`git status`, `git log -1`) 확인하고 집에 물어본다. 되돌릴 수 없으면 집에서 알려 주는 새 `--run-id`로 실행한다.
 
 ## 문제 해결
 **메모리 부족 (`status: "oom"` 또는 `oom_lengths`)**
 - 위 9단계 설명대로 예상된 경우(C2 f16-f16의 128K 등)면 그대로 둔다.
-- 모든 크기에서 `oom`이면 다른 프로세스가 GPU를 쓰는지 `nvidia-smi`로 본다. 남은 llama-server가 있으면 `pkill -u $USER -f llama-server` 뒤 같은 명령을 다시 실행한다.
+- 모든 크기에서 `oom`이면 다른 프로세스가 GPU를 쓰는지 `nvidia-smi`로 본다. 남은 llama-server가 있으면 `pkill -u $USER -f llama-server` 뒤 같은 명령을 다시 실행한다 (`oom` 줄만 있는 조건은 처음부터 다시 시도된다).
+- 다른 프로세스 때문에 일부 길이만 메모리 부족으로 기록됐다면, 그 프로세스가 끝난 뒤 집과 상의해 `--retry-oom`으로 그 길이만 다시 시도할 수 있다.
 
 **`kv_mismatch`**
+- **본 실행(`run`, `rerun-subset`) 중이면 멈추는 지점이다.** 같은 명령을 다시 실행하지 않는다. `bundle`로 결과를 묶어 집으로 보낸다.
 - `status.jsonl`의 `detail`과 `log`(서버 로그 경로)를 본다.
-  - `requested K/V q4_0-f16, log shows K=f16 ...` 또는 `fallback warning ...`: 빌드에 그 K/V 조합이 빠졌거나 다른 빌드를 쓰고 있다. `check`를 다시 실행해 `GGML_CUDA_FA_QUANTS` 문제가 나오면 `scripts/build_llamacpp.sh --clean`으로 다시 빌드한다.
+  - `requested K/V q4_0-f16, log shows K=f16 ...` 또는 `fallback warning ...`: 빌드에 그 K/V 조합이 빠졌거나 다른 빌드를 쓰고 있다. `check`를 다시 실행해 `GGML_CUDA_FA_QUANTS` 문제가 나오면 집과 상의한 뒤 `scripts/build_llamacpp.sh --clean`으로 다시 빌드한다.
   - 대체 경고가 아닌 줄이 잘못 걸린 것 같으면 서버에서 고치지 말고 로그를 집으로 보낸다.
-- 그 조건은 무효로 처리되고 다음 조건으로 넘어간다. 원인을 고친 뒤 같은 `run` 명령을 다시 실행한다.
+- 그 조건은 이 실행에서 제외된다 (다른 조건은 계속된다). 다시 재는 것은 빌드를 고친 뒤 **집에서 알려 주는 새 `--run-id`**로 한다. 같은 과제를 쓰므로 5단계는 다시 하지 않는다.
+- `dry-run`(6단계)에서 나온 경우는 6단계의 설명대로 다시 빌드하고 `dry_run` 폴더를 옮긴 뒤 다시 한다.
 
 **GPU를 다른 사람이 쓰고 있음**
 - `check`가 `other processes are using the GPU: python (pid ..., ... MiB)`로 실패한다. `nvidia-smi`로 확인하고 주인에게 문의하거나 끝날 때까지 기다린다.
-- 어쩔 수 없을 때만 `check --allow-shared`. `run`은 멈추지 않고 조건마다 `shared_gpu: true`로 기록한다 (정확도는 쓰고 속도·메모리는 따로 표시). `memory-curve`는 혼자 쓸 때만 실행된다.
+- 어쩔 수 없을 때만 `check --allow-shared`. `run`은 멈추지 않고 조건마다 `shared_gpu: true`로 기록한다. 정확도는 그대로 쓰지만 속도·메모리, 그리고 메모리 부족 결과(`ctx_used`, `oom_lengths`)는 다른 프로세스 때문에 달라졌을 수 있어 따로 표시된다. `memory-curve`는 혼자 쓸 때만 실행된다.
 
 **빌드 실패**
 - `nvcc ... not found`: 0단계 (선배에게 CUDA 툴킷 부탁, 또는 Miniforge 환경을 켠 뒤 다시).
