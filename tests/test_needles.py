@@ -82,6 +82,39 @@ def test_values_and_keys_distinct_and_no_leaks(scenario):
                 assert n.value not in other.question
 
 
+def _words(phrases):
+    return {w.lower() for p in phrases for w in p.split()}
+
+
+def test_s1_pools_disjoint():
+    from memcliff import needles as m
+    owners = _words(m._S1_OWNERS)
+    dishes = _words(m._S1_DISHES)
+    ingredients = _words(m._S1_INGREDIENTS)
+    assert not owners & dishes
+    assert not owners & ingredients
+    assert not dishes & ingredients
+    # no near-miss either: a subject word must not be a prefix of an answer word
+    # (e.g. "crumble" / "crumbled")
+    for s in owners | dishes:
+        assert not any(i.startswith(s) or s.startswith(i) for i in ingredients), s
+
+
+def test_s3c_club_words_disjoint_from_motto_vocabulary():
+    from memcliff import needles as m
+    club = _words(m._S3C_TOWNS) | _words(m._S3C_ACTIVITIES) | {"club"}
+    motto = _words(m._ADJECTIVES + m._NOUNS + m._VERBS + m._PREPOSITIONS
+                   + m._ADVERBS + m._TIMES)
+    assert not club & motto
+
+
+@pytest.mark.parametrize("seed", range(0, 300, 7))
+def test_s1_no_leak_across_seeds(seed):
+    for d, r in SLOTS:
+        n = make_needle(Scenario.S1, d, r, seed=seed)
+        assert not _words([n.key.replace("'s", "")]) & _words([n.value])
+
+
 def test_s1_answer_words_not_in_subject():
     for d, r in SLOTS:
         n = make_needle(Scenario.S1, d, r)

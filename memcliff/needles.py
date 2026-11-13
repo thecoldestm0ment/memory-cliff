@@ -30,7 +30,9 @@ class Needle:
 
 # ---------------------------------------------------------------- word lists
 # S1: subject = "<owner>'s <dish>", answer = ingredient (2-3 words).
-# Dish words and ingredient words are disjoint so the answer never leaks.
+# Owner, dish and ingredient pools share no word (checked by
+# tests/test_needles.py::test_s1_pools_disjoint), so for every seed the answer
+# never leaks into the subject or question.
 _S1_OWNERS = (
     "Marta", "Oskar", "Ingrid", "Tobias", "Wren", "Dmitri", "Lucia", "Hamish",
     "Priya", "Anselm", "Greta", "Callum", "Noor", "Fenwick", "Odile", "Rafael",
@@ -39,8 +41,8 @@ _S1_OWNERS = (
 )
 _S1_DISHES = (
     "lentil soup", "harvest pie", "corn chowder", "barley stew", "rye bread",
-    "bean chili", "pumpkin risotto", "potato dumplings", "mushroom casserole",
-    "apple crumble", "chickpea curry", "oat porridge",
+    "bean goulash", "pumpkin risotto", "potato dumplings", "mushroom casserole",
+    "apple tart", "chickpea curry", "oat porridge",
 )
 _S1_INGREDIENTS = (
     "smoked paprika", "toasted fennel seeds", "black cardamom", "saffron threads",
