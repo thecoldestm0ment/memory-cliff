@@ -7,8 +7,8 @@ import memcliff.tasks as tasks_mod
 from conftest import WhitespaceTokenizer
 from memcliff.config import DEPTHS, REPS, Scenario
 from memcliff.special_docs import (
-    build_log_document, build_lookalike_document, make_log_needle, make_lookalike_needle,
-    scan_log,
+    build_log_document, build_lookalike_document, log_start_line, make_log_needle,
+    make_lookalike_needle, scan_log,
 )
 from memcliff.tasks import build_tasks, make_prompt
 
@@ -137,13 +137,24 @@ def test_log_document_order_offset_and_length(log_lines, tok):
     n = make_log_needle(2, 0)
     doc = build_log_document(log_lines, n.sentence, 1024, 0.5, 3, tok)
     lines = doc.split("\n")
-    assert lines[0] == log_lines[3]
+    assert lines[0] == log_lines[3 * len(log_lines) // REPS]
     i = _target_index(lines, n.sentence)
     rest = lines[:i] + lines[i + 1:]
     for a, b in zip(rest, rest[1:-1]):
         assert log_lines[(log_lines.index(a) + 1) % len(log_lines)] == b
     assert abs(i / len(lines) - 0.5) < 0.1
     assert abs(len(tok.tokenize(doc)) - 1024) <= 16
+
+
+def test_log_repetitions_start_in_different_parts_of_the_log(log_lines, tok):
+    # rep r starts at line r * len(log) // REPS (not at line r): five different stretches
+    assert log_start_line(3, 20_000) == 12_000
+    n = make_log_needle(0, 0)
+    starts = []
+    for rep in range(REPS):
+        first = build_log_document(log_lines, n.sentence, 256, 1.0, rep, tok).split("\n")[0]
+        starts.append(log_lines.index(first))
+    assert starts == [r * len(log_lines) // REPS for r in range(REPS)] == [0, 7, 14, 21, 28]
 
 
 @pytest.mark.parametrize("depth, where", [(0.0, 0), (1.0, -1)])

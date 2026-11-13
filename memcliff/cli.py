@@ -10,9 +10,10 @@ Commands, in the order docs/runbook.md uses them:
                 GPU (unless --allow-shared)
   gen-tasks     tasks/<model_id>/<scenario>.jsonl + manifest.json (file -> sha256), built
                 with the model's own tokenizer through a short-lived llama-server
-  dry-run       C1, every KV condition, S1-S3, lengths 2048/8192, depth 0.5, rep 0
-                (36 trials); --capture-fallback adds q5_1-q5_1 to capture the FlashAttention
-                fallback warning of the build
+  dry-run       --combo C1 (default) | C2 | C3: that combo's model and phase KV conditions,
+                S1-S3, lengths 2048/8192, depth 0.5, rep 0 (C1: 36 trials, C2/C3: 18) into
+                dry_run (C1) or dry_run_<combo>; --capture-fallback adds q5_1-q5_1 to capture
+                the FlashAttention fallback warning of the build
   copy-check    design 6-5: C1 f16-f16, 2048 tokens, S1/S2/S3/S3c x 5 depths x 5 reps;
                 passes if every scenario has >= 24 of 25 correct
   run           one phase of design 6-1-1 (config.PHASES); refuses unless
@@ -58,9 +59,15 @@ memory-curve refuse to start while GGML_CUDA_ENABLE_UNIFIED_MEMORY is set to any
 but "" or "0". "shared_gpu" is true, false, or null when the GPU state is unknown (no
 nvidia-smi, or it failed).
 
+SIGTERM and SIGHUP (unless already ignored, as under nohup) stop a command like Ctrl-C:
+llama-server and the GPU sampler are stopped and the same command resumes (`kill -INT
+<pid>` for a background run, docs/runbook.md). An unreadable file or bad input ends with
+a one-paragraph message and exit code 2 instead of a traceback.
+
 Results layout, results/<run_id>/: env-*.json, env.json; <job>/job_meta.json,
 <job>/answers_<combo>_<kv>.jsonl, <job>/status.jsonl, <job>/server_logs/,
-<job>/gpu/<combo>_<kv>.csv for <job> = phase<N> | dry_run | copy_check | rerun;
+<job>/gpu/<combo>_<kv>.csv for <job> = phase<N> | dry_run | dry_run_<combo> | copy_check |
+rerun;
 memory/<combo>.jsonl, memory/job_meta_<combo>.json and memory/logs/.
 """
 from __future__ import annotations
@@ -73,10 +80,12 @@ import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -133,7 +142,7 @@ COPY_CHECK_LENGTH = 2048
 COPY_CHECK_MIN_CORRECT = 24            # of 25 trials per scenario
 RERUN_KVS = (F16, Q4)
 GEN_TASKS_CTX = 4096                   # gen-tasks only tokenizes; ctx does not limit /tokenize
-DEFAULT_LOG_LINES = 20_000             # S6 documents use consecutive lines from line `rep`
+DEFAULT_LOG_LINES = 20_000             # S6 rep r: consecutive lines from line r * 20000 // 5
 PROGRESS_EVERY = 10
 PACKAGES = ("requests", "numpy", "pandas", "scipy", "matplotlib", "pytest", "requests-mock")
 BUILD_OPTIONS = ("GGML_CUDA", "GGML_CUDA_FA", "GGML_CUDA_FA_ALL_QUANTS", "GGML_CUDA_FA_QUANTS",
@@ -197,12 +206,28 @@ def _append_jsonl(path: Path, record: dict) -> None:
         os.fsync(f.fileno())
 
 
+def _read_json_file(path: Path, what: str, hint: str) -> dict:
+    """A JSON object file; SetupError naming the file and what to do if it cannot be read."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise SetupError(f"cannot read {what} {path}: {e}. {hint}") from None
+    if not isinstance(data, dict):
+        raise SetupError(f"{what} {path} is not a JSON object. {hint}")
+    return data
+
+
 def _read_jsonl(path: Path) -> list[dict]:
     """Records of a JSON-lines file; unreadable lines (a cut-off write) are skipped."""
     if not Path(path).exists():
         return []
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise SetupError(f"cannot read {path}: {e}. Result files are not edited by hand: send "
+                         "this message and the file home before running anything else") from None
     out = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         try:
             rec = json.loads(line)
         except json.JSONDecodeError:
@@ -394,7 +419,9 @@ def _short(value) -> str:
 def _ensure_job_meta(path: Path, meta: dict) -> None:
     """Write `path` at a job folder's first start; later, refuse if anything differs."""
     if path.exists():
-        old = json.loads(path.read_text())
+        old = _read_json_file(path, "job_meta", f"It is written at the folder's first start and "
+                              f"only compared afterwards: restore it from a bundle, or move "
+                              f"{path.parent} aside to start this step again (docs/runbook.md)")
         changed = [k for k in JOB_META_KEYS if k in meta and old.get(k) != meta.get(k)]
         if changed:
             details = "; ".join(f"{k}: {_short(old.get(k))} -> {_short(meta.get(k))}"
@@ -473,7 +500,9 @@ def _load_job_tasks(job: Job) -> list[Task]:
     hint = f"run `python -m memcliff gen-tasks --model-id {job.combo.model.id} ...` first"
     if not manifest_path.exists():
         raise SetupError(f"{manifest_path} not found: {hint}")
-    manifest = json.loads(manifest_path.read_text())
+    manifest = _read_json_file(manifest_path, "task manifest",
+                               f"Run gen-tasks for {job.combo.model.id} again: existing task "
+                               "files are kept and the manifest is rewritten")
     tasks: list[Task] = []
     for sc in job.scenarios:
         path = model_dir / f"{sc.value}.jsonl"
@@ -484,7 +513,12 @@ def _load_job_tasks(job: Job) -> list[Task]:
             raise SetupError(f"{path} does not match its sha256 in {manifest_path}; "
                              "rebuild it with gen-tasks --force")
         job._task_files[path.name] = sha
-        tasks += [t for t in read_tasks(path) if _cell(t) in job.cells]
+        try:
+            tasks += [t for t in read_tasks(path) if _cell(t) in job.cells]
+        except (ValueError, KeyError, TypeError) as e:
+            raise SetupError(f"{path} is not a valid task file ({type(e).__name__}: {e}); "
+                             "rebuild it with gen-tasks --force (before any run of this "
+                             "model has started)") from None
     missing = job.cells - {_cell(t) for t in tasks}
     if missing:
         sc, n, d, r = sorted(missing)[0]
@@ -767,10 +801,11 @@ def _run_job(job: Job, kvs: Sequence[KVSpec], capture_kv: KVSpec | None = None,
             _report_capture(rec)
     mismatched = [kv.label for kv, s in zip(kvs, statuses) if s == "kv_mismatch"]
     if mismatched:
-        if job.name == "dry_run":
+        if job.phase == "dry_run":
+            again = "dry-run" if job.combo.id == "C1" else f"dry-run --combo {job.combo.id}"
             _err(f"kv_mismatch in {', '.join(mismatched)}: this llama-server build does not run "
                  "these K/V types as requested. Rebuild (scripts/build_llamacpp.sh --clean), move "
-                 f"{job.out_dir} aside and run dry-run again (docs/runbook.md step 6)")
+                 f"{job.out_dir} aside and run `{again}` again (docs/runbook.md step 6)")
         else:
             _err(f"STOP: kv_mismatch in {', '.join(mismatched)}. Do not run this command again; "
                  "send the results home (docs/runbook.md, kv_mismatch). A re-measurement after "
@@ -821,11 +856,16 @@ def copy_check_verdict(table: dict[Scenario, tuple[int, int]]) -> tuple[bool, li
 
 
 # ---------------------------------------------------------------- commands
+def _dry_run_folder(combo_id: str) -> str:
+    """dry_run for C1 (as before), dry_run_<combo> for the others: job_meta is per model."""
+    return "dry_run" if combo_id == "C1" else f"dry_run_{combo_id}"
+
+
 def cmd_dry_run(args: argparse.Namespace) -> int:
-    combo = COMBOS["C1"]
+    combo = COMBOS[args.combo]
     kvs = args.kvs or _combo_kvs(combo.id)
     cells = _cells(BASIC, DRY_RUN_LENGTHS, (DRY_RUN_DEPTH_IDX,), (0,))
-    job = _make_job(args, "dry_run", "dry_run", combo, BASIC, cells)
+    job = _make_job(args, _dry_run_folder(combo.id), "dry_run", combo, BASIC, cells)
     _say(f"dry-run: {combo.id} x {', '.join(kv.label for kv in kvs)} x S1-S3 x {DRY_RUN_LENGTHS} "
          f"tokens, depth {DEPTHS[DRY_RUN_DEPTH_IDX]}, rep 0 ({len(cells) * len(kvs)} trials)")
     return _run_job(job, kvs, capture_kv=CAPTURE_KV if args.capture_fallback else None,
@@ -1355,8 +1395,11 @@ def _parser() -> argparse.ArgumentParser:
     g.set_defaults(func=cmd_gen_tasks)
 
     d = sub.add_parser("dry-run", parents=[paths, server, resume], help="short end-to-end run")
+    d.add_argument("--combo", choices=sorted(COMBOS), default="C1",
+                   help="model and KV conditions of this combo (default: C1); results go to "
+                        "dry_run (C1) or dry_run_<combo>")
     d.add_argument("--kvs", type=_kv_list, default=None,
-                   help="comma list of K-V conditions (default: the 6 of C1)")
+                   help="comma list of K-V conditions (default: the combo's phase conditions)")
     d.add_argument("--capture-fallback", action="store_true",
                    help=f"add {CAPTURE_KV.label} to capture the FlashAttention fallback warning")
     d.set_defaults(func=cmd_dry_run)
@@ -1397,6 +1440,45 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
+def _raise_interrupt(signum, frame) -> None:
+    raise KeyboardInterrupt(f"signal {signal.Signals(signum).name}")
+
+
+def _install_signal_handlers() -> dict:
+    """SIGTERM and SIGHUP raise KeyboardInterrupt, so `kill <pid>` or a closed terminal stops
+    llama-server and the GPU sampler through the same cleanup as Ctrl-C. A signal that is
+    already ignored stays ignored (SIGHUP under nohup). Returns the previous handlers."""
+    previous: dict = {}
+    if threading.current_thread() is not threading.main_thread():
+        return previous
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is None or signal.getsignal(sig) is signal.SIG_IGN:
+            continue
+        previous[sig] = signal.signal(sig, _raise_interrupt)
+    return previous
+
+
+def _restore_signal_handlers(previous: dict) -> None:
+    for sig, handler in previous.items():
+        signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+
+
+def _failure_message(command: str, e: Exception) -> str:
+    """One paragraph for an unexpected ValueError / OSError: what failed, which file, what to do."""
+    if isinstance(e, json.JSONDecodeError):
+        what = f"a JSON file could not be read ({e.msg}, line {e.lineno} column {e.colno})"
+    else:
+        what = f"{type(e).__name__}: {e}"
+    filename = getattr(e, "filename", None)
+    where = f" File: {filename}." if filename else ""
+    return (f"{command} stopped: {what}.{where} Results recorded so far are kept. Check the "
+            "file or input named here (a file cut off or edited by hand, a missing or unreadable "
+            "file, task files that could not be built), restore or fix it, and run the same "
+            "command again; if the cause is not clear, change nothing on the server and send "
+            "this message home (docs/runbook.md, 문제 해결)")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     try:
@@ -1408,6 +1490,7 @@ def main(argv: list[str] | None = None) -> int:
         if problem:
             _err(problem)
             return 2
+    previous = _install_signal_handlers()
     try:
         return args.func(args)
     except (SetupError, ServerStartError, LogParseError) as e:
@@ -1416,3 +1499,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         _err("interrupted; run the same command again to resume (recorded trials are skipped)")
         return 130
+    except (ValueError, OSError) as e:    # json.JSONDecodeError is a ValueError
+        _err(_failure_message(args.command, e))
+        return 2
+    finally:
+        _restore_signal_handlers(previous)

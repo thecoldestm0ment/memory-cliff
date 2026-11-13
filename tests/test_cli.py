@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import signal
 import subprocess
 import tarfile
+import time
 from pathlib import Path
 
 import pytest
@@ -696,6 +699,33 @@ def test_dry_run_kvs_override(monkeypatch, tmp_path):
     assert sum(len(j.cells) for *_, j in seen) == 18
 
 
+@pytest.mark.parametrize("combo, folder", [("C1", "dry_run"), ("C3", "dry_run_C3"),
+                                           ("C2", "dry_run_C2")])
+def test_dry_run_combo_uses_its_model_kvs_and_folder(monkeypatch, tmp_path, combo, folder):
+    monkeypatch.chdir(tmp_path)
+    seen = _capture_conditions(monkeypatch)
+    args = ["dry-run", "--capture-fallback"] + ([] if combo == "C1" else ["--combo", combo])
+    assert main(args) == 0
+    regular = [(c, kv, job) for c, kv, cap, job in seen if not cap]
+    assert [kv for _, kv, _ in regular] == [kv.label for kv in cli._combo_kvs(combo)]
+    assert [(c, kv) for c, kv, cap, _ in seen if cap] == [(combo, "q5_1-q5_1")]
+    for c, _, job in regular:
+        assert c == combo and job.combo.id == combo and job.phase == "dry_run"
+        assert job.out_dir == Path("results") / "run1" / folder
+        assert job.model_path.name == COMBOS[combo].model.gguf_file
+        assert job.cells == cli._cells((S1, S2, S3), (2048, 8192), (2,), (0,))
+    assert sum(len(j.cells) for _, _, j in regular) == 6 * len(cli._combo_kvs(combo))
+
+
+def test_dry_run_kv_mismatch_names_the_combo_command(world, tmp_path, capsys):
+    world(log_kv=("f16", "f16"))
+    job = _job(tmp_path, [_task(S1, 2048)], name="dry_run_C3", phase="dry_run")
+    job.combo = COMBOS["C3"]
+    assert cli._run_job(job, (KVSpec("q4_0", "q4_0"),)) != 0
+    err = capsys.readouterr().err
+    assert "dry-run --combo C3" in err and "dry_run_C3" in err and "STOP" not in err
+
+
 @pytest.mark.parametrize("bad", ["f16-q9_9", "f16", "f16-f16-f16"])
 def test_bad_kv_label_rejected(monkeypatch, tmp_path, bad):
     monkeypatch.chdir(tmp_path)
@@ -1021,6 +1051,121 @@ def test_bundle_with_tasks(monkeypatch, tmp_path):
 def test_bundle_missing_run_dir(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     assert main(["bundle", "--run-id", "nope"]) != 0
+
+
+# ---------------------------------------------------------------- signals, errors
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP], ids=["TERM", "HUP"])
+def test_sigterm_and_sighup_stop_like_ctrl_c(monkeypatch, capsys, sig):
+    before = signal.getsignal(sig)
+    during = []
+
+    def fake_command(args):
+        during.append(signal.getsignal(sig))
+        os.kill(os.getpid(), sig)
+        time.sleep(5)                     # interrupted long before this ends
+        return 0
+
+    monkeypatch.setattr(cli, "cmd_bundle", fake_command)
+    t0 = time.monotonic()
+    assert main(["bundle"]) == 130
+    assert time.monotonic() - t0 < 4
+    assert during == [cli._raise_interrupt]
+    assert "interrupted" in capsys.readouterr().err
+    assert signal.getsignal(sig) is before            # restored when main returns
+
+
+def test_ignored_sighup_stays_ignored(monkeypatch):
+    # nohup starts the command with SIGHUP ignored: a closed terminal must not stop it
+    old = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        during = []
+        monkeypatch.setattr(cli, "cmd_bundle",
+                            lambda args: during.append(signal.getsignal(signal.SIGHUP)) or 0)
+        assert main(["bundle"]) == 0
+        assert during == [signal.SIG_IGN]
+    finally:
+        signal.signal(signal.SIGHUP, old)
+
+
+def test_sigterm_during_a_condition_stops_server_and_sampler(world, tmp_path, monkeypatch):
+    w = world()
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: [])
+    samplers = []
+
+    class Sampler(_FakeSampler):
+        stopped = False
+
+        def __init__(self, out_csv):
+            super().__init__(out_csv)
+            samplers.append(self)
+
+        def stop(self):
+            self.stopped = True
+
+    def killed(*a, **k):
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(5)
+
+    monkeypatch.setattr(cli, "GpuSampler", Sampler)
+    monkeypatch.setattr(cli, "run_condition", killed)
+    job = _job(tmp_path, [_task(S1, 2048)])
+    previous = cli._install_signal_handlers()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            cli._run_one_condition(C1, F16, job)
+    finally:
+        cli._restore_signal_handlers(previous)
+    assert w.servers and all(s.stopped for s in w.servers) and samplers[0].stopped
+
+
+@pytest.mark.parametrize("exc, needle", [
+    (ValueError("prompt for llama31-8b-q4km|S6|2048|0|0 has 2080 tokens, outside 2048±16"),
+     "outside 2048±16"),
+    (json.JSONDecodeError("Expecting value", "{", 1), "JSON"),
+    (FileNotFoundError(2, "No such file or directory", "results/run1/phase1/x.jsonl"),
+     "results/run1/phase1/x.jsonl"),
+], ids=["value", "json", "oserror"])
+def test_unexpected_errors_are_one_friendly_paragraph(monkeypatch, capsys, exc, needle):
+    def boom(args):
+        raise exc
+
+    monkeypatch.setattr(cli, "cmd_gen_tasks", boom)
+    assert main(["gen-tasks", "--model-id", "llama31-8b-q4km"]) == 2
+    err = capsys.readouterr().err
+    assert needle in err and "gen-tasks stopped" in err and "Traceback" not in err
+    assert err.count("\n") == 1 and "run the same command again" in err
+
+
+def test_broken_job_meta_names_the_file(tmp_path):
+    path = tmp_path / "phase1" / "job_meta.json"
+    path.parent.mkdir()
+    path.write_text('{"repo": ')
+    with pytest.raises(cli.SetupError, match="job_meta.json") as e:
+        cli._ensure_job_meta(path, {"repo": {}})
+    assert "aside" in str(e.value)
+    path.write_text("[1, 2]")
+    with pytest.raises(cli.SetupError, match="job_meta.json"):
+        cli._ensure_job_meta(path, {"repo": {}})
+
+
+def test_broken_manifest_through_main_is_a_message(monkeypatch, tmp_path, capsys):
+    model_dir = tmp_path / "tasks" / C1.model.id
+    model_dir.mkdir(parents=True)
+    (model_dir / "manifest.json").write_text("{cut off")
+    job = _job(tmp_path, [_task(S1, 2048)])
+    assert main(["copy-check", "--tasks-dir", str(tmp_path / "tasks"), "--results-dir",
+                 str(tmp_path / "results"), "--binary", str(job.binary),
+                 "--model-path", str(job.model_path)]) == 2
+    err = capsys.readouterr().err
+    assert str(model_dir / "manifest.json") in err and "gen-tasks" in err and "Traceback" not in err
+
+
+def test_unreadable_status_file_names_the_file(tmp_path):
+    path = tmp_path / "status.jsonl"
+    path.write_bytes(b'{"kv": "\xff\xfe"}\n')
+    with pytest.raises(cli.SetupError, match="status.jsonl"):
+        cli._read_jsonl(path)
 
 
 # ---------------------------------------------------------------- check / env.json

@@ -3,7 +3,8 @@
 S4 hides one "The access code for server-NNNN is DDDDDDD." sentence among many
 sentences of the identical format (one per 256 body tokens, at least 4) spread
 evenly through essay filler. S6 hides one sshd "Accepted publickey" line in a
-public system log; the answer is the client IP address.
+public system log; the answer is the client IP address. Repetition r of an S6
+document starts at log line r * N // REPS (N lines), i.e. in a different part of the log.
 
 Like `needles.py`, all randomness comes from string-seeded `random.Random`, and
 target keys/values are distinct across the 25 (depth_idx, rep) slots.
@@ -144,11 +145,18 @@ def _pick_perm(items: tuple[str, ...], seed: int, tag: str) -> list[str]:
     return perm
 
 
+def log_start_line(rep: int, n_lines: int) -> int:
+    """First log line of repetition `rep`: rep * n_lines // REPS, so the REPS repetitions
+    start in different parts of the log (not at neighbouring lines)."""
+    return rep * n_lines // REPS
+
+
 def build_log_document(log_lines: list[str], target_line: str, body_tokens: int,
                        depth: float, rep: int, tok: Tokenizer,
                        hay: Haystack | None = None) -> str:
-    """Log lines in order from line `rep` (cycling) filling about `body_tokens`,
-    with `target_line` at the line boundary nearest `depth`; joined by '\\n'.
+    """Log lines in order from line `log_start_line(rep, number of non-blank lines)`
+    (cycling) filling about `body_tokens`, with `target_line` at the line boundary
+    nearest `depth`; joined by '\\n'.
 
     The target line gets the syslog "Mon DD HH:MM:SS host " prefix of its
     neighbouring line (bare if the neighbours have none), so it has the shape of
@@ -156,4 +164,5 @@ def build_log_document(log_lines: list[str], target_line: str, body_tokens: int,
     sentence, hence the task, stays independent of the log). `hay`, if given, is
     a prepared `Haystack.from_lines(log_lines, tok)` reused across calls."""
     hay = hay if hay is not None else Haystack.from_lines(log_lines, tok)
-    return hay.build(target_line, body_tokens, depth, rep)[0]
+    # one source per non-blank line: the filler for start index s begins at line s
+    return hay.build(target_line, body_tokens, depth, log_start_line(rep, len(hay.sources)))[0]
