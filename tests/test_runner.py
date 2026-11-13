@@ -310,3 +310,27 @@ def test_after_first_stays_pending_after_failed_first_response(tmp_path):
                   after_first=hook)
     assert seen == [[1]]  # once, after the 500 record, before the second record
     assert [r["valid"] for r in _lines(out)] == [False, True, True]
+
+
+def test_stamp_added_to_every_record(tmp_path):
+    # the CLI stamps the server ctx so trials run under a reduced ctx stay identifiable
+    out = tmp_path / "a.jsonl"
+    tasks = [T1, T2, _task(3)]  # valid, invalid (truncated), request failure
+
+    def post(url, json=None, timeout=None):
+        if json["prompt"] == tasks[2].prompt:
+            raise requests.ConnectionError("down")
+        return fake_post(url, json=json, timeout=timeout)
+
+    run_condition("http://x", tasks, "C1", KV, out, post=post, stamp={"ctx": 100352})
+    recs = _lines(out)
+    assert [r["failure"] for r in recs] == [None, "invalid", "request"]
+    assert all(r["ctx"] == 100352 for r in recs)
+    assert completed_keys(out) == {recs[0]["trial"], recs[1]["trial"]}
+
+
+def test_stamp_cannot_replace_record_fields(tmp_path):
+    with pytest.raises(ValueError, match="trial"):
+        run_condition("http://x", [T1], "C1", KV, tmp_path / "a.jsonl", post=fake_post,
+                      stamp={"trial": "x"})
+    assert not (tmp_path / "a.jsonl").exists()

@@ -126,15 +126,18 @@ class World:
 
     def __init__(self, max_ctx: int = 131072, log_kv: tuple[str, str] | None = None,
                  crash_at: int | None = None, after_first_log: str = "", crash_log: str =
-                 "CUDA error: out of memory\n"):
+                 "CUDA error: out of memory\n", request_fail: frozenset = frozenset()):
         self.max_ctx = max_ctx
         self.log_kv = log_kv
         self.crash_at = crash_at
         self.after_first_log = after_first_log
         self.crash_log = crash_log
+        self.request_fail = request_fail      # (length, depth_idx) recorded as request failures
+        self.start_error: Exception | None = None  # raised by every start while set
         self.servers: list = []
         self.tried: list[int] = []
         self.calls: list[list[int]] = []
+        self.stamps: list = []
         world = self
 
         class FakeServer:
@@ -154,6 +157,8 @@ class World:
 
             def start(self, timeout_s=600):
                 world.tried.append(self.ctx)
+                if world.start_error is not None:
+                    raise world.start_error
                 if self.ctx > world.max_ctx:
                     raise ServerOOM("cudaMalloc failed: out of memory")
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -169,8 +174,9 @@ class World:
         self.server_cls = FakeServer
 
     def run_condition(self, base_url, tasks, combo_id, kv, out_path, post=None, timeout_s=1800.0,
-                      after_first=None):
+                      after_first=None, stamp=None):
         self.calls.append([t.length for t in tasks])
+        self.stamps.append(stamp)
         srv = self.servers[-1]
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
         with open(out_path, "a") as f:
@@ -183,8 +189,10 @@ class World:
                     srv.log += self.crash_log
                     raise RunAborted("3 request failures in a row")
                 key = trial_key(combo_id, kv.label, t.scenario, t.length, t.depth_idx, t.rep)
-                f.write(json.dumps({"trial": key, "valid": True, "failure": None,
-                                    "output": t.answer}) + "\n")
+                failed = len(self.calls) == 1 and (t.length, t.depth_idx) in self.request_fail
+                f.write(json.dumps({"trial": key, "valid": not failed,
+                                    "failure": "request" if failed else None,
+                                    "output": t.answer, **(stamp or {})}) + "\n")
         return RunSummary(len(tasks), 0, 0)
 
 
@@ -427,6 +435,120 @@ def test_job_manifest_mismatch_is_setup_error(tmp_path):
         job.tasks()
 
 
+# ---------------------------------------------------------------- re-invocation (fix round 1)
+def _fresh_job(job: cli.Job) -> cli.Job:
+    """The same job as a new command invocation would build it (nothing cached in memory)."""
+    return cli.Job(name=job.name, phase=job.phase, combo=job.combo, scenarios=job.scenarios,
+                   cells=job.cells, out_dir=job.out_dir, tasks_dir=job.tasks_dir,
+                   binary=job.binary, model_path=job.model_path, port=job.port,
+                   _tasks=list(job.tasks()), _feats=NO_FEATS)
+
+
+def test_records_carry_the_server_ctx(world, tmp_path):
+    w = world(crash_at=98304)
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 98304), _task(S1, 129024)])
+    cli._run_one_condition(C1, F16, job)
+    assert w.stamps == [{"ctx": 131072}, {"ctx": 100352}]
+    recs = [json.loads(line) for line in job.answers_path(F16).read_text().splitlines()]
+    assert [(r["trial"].split("|")[3], r["ctx"]) for r in recs] == [("2048", 131072),
+                                                                   ("98304", 100352)]
+
+
+def test_rerun_does_not_retry_lengths_recorded_as_oom(world, tmp_path, capsys):
+    # C2 f16-f16 on 24 GB: 128K does not fit; re-running the phase must not lose the condition
+    w = world(max_ctx=100352)
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 129024)])
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    n_servers = len(w.servers)
+    again = _fresh_job(job)
+    assert cli._run_one_condition(C1, F16, again) == "ok"
+    assert len(w.servers) == n_servers                  # no server started
+    assert len(_status_lines(job)) == 1                 # no new status line
+    out = capsys.readouterr().out
+    assert "complete" in out and "129024" in out and "--retry-oom" in out
+
+
+def test_retry_oom_tries_the_oom_lengths_again(world, tmp_path):
+    w = world(max_ctx=100352)
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 129024)])
+    cli._run_one_condition(C1, F16, job)
+    w.max_ctx = 131072                                   # e.g. the GPU was shared before
+    again = _fresh_job(job)
+    again.retry_oom = True
+    assert cli._run_one_condition(C1, F16, again) == "ok"
+    assert w.calls[-1] == [129024] and w.tried[-1] == 131072
+    last = _status_lines(job)[-1]
+    assert last["status"] == "ok" and last["oom_lengths"] == [] and last["ctx_used"] == 131072
+
+
+def test_transient_error_on_rerun_keeps_oom_lengths(world, tmp_path):
+    w = world(max_ctx=100352, request_fail=frozenset({(2048, 1)}))
+    job = _job(tmp_path, [_task(S1, 2048, d=0), _task(S1, 2048, d=1), _task(S1, 129024)])
+    assert cli._run_one_condition(C1, F16, job) == "ok"          # one request failure left
+    w.start_error = ServerStartError("port 8090 is already in use")
+    assert cli._run_one_condition(C1, F16, _fresh_job(job)) == "error"
+    w.start_error = None
+    assert cli._run_one_condition(C1, F16, _fresh_job(job)) == "ok"
+    lines = _status_lines(job)
+    assert [(r["status"], r["oom_lengths"]) for r in lines] == [
+        ("ok", [129024]), ("error", [129024]), ("ok", [129024])]
+    assert all(129024 not in call for call in w.calls)  # never retried without --retry-oom
+    assert w.calls[-1] == [2048]
+
+
+def test_kv_mismatch_is_not_rerun_in_the_same_run(world, tmp_path, capsys):
+    w = world(log_kv=("f16", "f16"))
+    kv = KVSpec("q4_0", "f16")
+    job = _job(tmp_path, [_task(S1, 2048)])
+    assert cli._run_one_condition(C1, kv, job) == "kv_mismatch"
+    n_servers = len(w.servers)
+    assert cli._run_one_condition(C1, kv, _fresh_job(job)) == "kv_mismatch"
+    assert len(w.servers) == n_servers and len(_status_lines(job)) == 1
+    assert "--run-id" in capsys.readouterr().err
+
+
+def test_run_job_says_stop_after_kv_mismatch(world, tmp_path, capsys):
+    world(log_kv=("f16", "f16"))
+    job = _job(tmp_path, [_task(S1, 2048)])
+    assert cli._run_job(job, (KVSpec("q4_0", "f16"),)) != 0
+    assert "STOP" in capsys.readouterr().err
+
+
+def test_job_meta_written_once_and_checked_on_resume(world, tmp_path):
+    world()
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 8192)])
+    cli._run_one_condition(C1, F16, job)
+    meta_path = job.out_dir / "job_meta.json"
+    meta = json.loads(meta_path.read_text())
+    assert {"repo", "llama_server_version", "build_options", "model", "tasks", "created"} <= set(meta)
+    assert len(meta["repo"]["commit"]) == 40 and isinstance(meta["repo"]["dirty"], bool)
+    assert meta["model"] == {"file": "model.gguf", "bytes": 4}
+    cli._run_one_condition(C1, KVSpec("q8_0", "q8_0"), _fresh_job(job))   # same versions: fine
+    meta["repo"]["commit"] = "0" * 40
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(cli.SetupError, match="--run-id"):
+        cli._run_one_condition(C1, KVSpec("q4_0", "q4_0"), _fresh_job(job))
+
+
+def test_job_meta_refuses_rebuilt_tasks(world, tmp_path):
+    world()
+    tasks = _grid((S1,), (2048,), depths=(2,), reps=(0,))
+    model_dir = _write_task_files(tmp_path / "tasks", tasks)
+    job = _job(tmp_path, tasks)
+    job._tasks = None
+    cli._run_one_condition(C1, F16, job)
+    assert json.loads((job.out_dir / "job_meta.json").read_text())["tasks"]["files"] == {
+        "S1.jsonl": hashlib.sha256((model_dir / "S1.jsonl").read_bytes()).hexdigest()}
+    # gen-tasks --force produced different tasks: resuming must not mix them
+    write_tasks([Task(t.key, t.model_id, t.scenario, t.length, t.depth_idx, t.rep, "other",
+                      t.prompt_tokens, "other answer") for t in tasks], model_dir / "S1.jsonl")
+    cli._write_manifest(model_dir)
+    again = _job(tmp_path, tasks)
+    again._tasks = None
+    with pytest.raises(cli.SetupError, match="tasks"):
+        cli._run_one_condition(C1, KVSpec("q8_0", "q8_0"), again)
+
+
 # ---------------------------------------------------------------- dry-run, rerun
 def _capture_conditions(monkeypatch):
     seen = []
@@ -491,6 +613,15 @@ def test_run_phase_uses_full_grid(monkeypatch, tmp_path):
     job = seen[0][3]
     assert job.out_dir == Path("results") / "run1" / "phase1" and job.phase == 1
     assert len(job.cells) == 4 * len(LENGTHS) * 5 * 5   # S1, S2, S3, S3c
+    assert job.retry_oom is False
+
+
+def test_retry_oom_option_reaches_the_job(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["run", "--phase", "5", "--retry-oom"]) == 0
+    assert all(job.retry_oom for *_, job in seen)
 
 
 # ---------------------------------------------------------------- copy-check
@@ -665,6 +796,8 @@ def test_memory_curve_kvs_and_ctxs(monkeypatch, tmp_path, combo, n_kvs):
     assert combo_id == combo and len(kvs) == n_kvs and tuple(ctxs) == MEMORY_CURVE_CTXS
     assert out == Path("results") / "run1" / "memory" / f"{combo}.jsonl"
     assert k["used_mib"]() == 0
+    meta = json.loads((tmp_path / "results" / "run1" / "memory" / f"job_meta_{combo}.json").read_text())
+    assert {"repo", "llama_server_version", "build_options", "model", "created"} <= set(meta)
 
 
 def test_memory_curve_refuses_shared_gpu(monkeypatch, tmp_path, capsys):
@@ -764,6 +897,20 @@ def test_check_writes_env_json_without_gpu(monkeypatch, lab):
     assert env["essays"]["files"] == 1
     assert "requests" in env["packages"]
     assert len(env["repo"]["commit"]) == 40 and isinstance(env["repo"]["dirty"], bool)
+
+
+def test_check_keeps_every_env_file(monkeypatch, lab):
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    stamps = iter(["20261113T010000Z", "20261113T020000Z", "20261113T020000Z"])
+    monkeypatch.setattr(cli, "_utc_stamp", lambda: next(stamps))
+    for _ in range(3):
+        assert main(_check_args(lab)) == 0
+    run_dir = lab["results"] / "run1"
+    names = sorted(p.name for p in run_dir.glob("env-*.json"))
+    assert names == ["env-20261113T010000Z.json", "env-20261113T020000Z.1.json",
+                     "env-20261113T020000Z.json"]
+    latest = run_dir / "env-20261113T020000Z.1.json"
+    assert (run_dir / "env.json").read_text() == latest.read_text()
 
 
 def test_check_fails_on_missing_inputs(monkeypatch, lab, capsys):

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -180,14 +180,21 @@ def _record(task: Task, combo_id: str, kv: KVSpec, resp: dict | None,
 
 def run_condition(base_url: str, tasks: list[Task], combo_id: str, kv: KVSpec,
                   out_path: Path, post=requests.post, timeout_s: float = 1800.0,
-                  after_first: Callable[[], None] | None = None) -> RunSummary:
+                  after_first: Callable[[], None] | None = None,
+                  stamp: dict | None = None) -> RunSummary:
     """Run every task not yet recorded in `out_path`, one request at a time.
 
     Request failures (exception, non-2xx, unparseable body) and invalid responses are
     recorded with valid=False; on resume only request failures are retried.
     MAX_REQUEST_FAILURES request failures in a row raise RunAborted. `after_first`
     runs once, right after the first successful (2xx, JSON) response of this
-    invocation and before its record is written; its exceptions propagate."""
+    invocation and before its record is written; its exceptions propagate.
+    `stamp` (e.g. {"ctx": 131072}) is added to every record written by this call; its
+    keys must not be AnswerRecord fields."""
+    stamp = dict(stamp or {})
+    clash = set(stamp) & {f.name for f in fields(AnswerRecord)}
+    if clash:
+        raise ValueError(f"stamp keys {sorted(clash)} would replace record fields")
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     done_keys = completed_keys(out_path)
@@ -220,7 +227,7 @@ def run_condition(base_url: str, tasks: list[Task], combo_id: str, kv: KVSpec,
                 except InvalidResponse as e:
                     failure, error = FAILURE_INVALID, str(e)
             rec = _record(task, combo_id, kv, resp, failure, error)
-            f.write(json.dumps(asdict(rec), ensure_ascii=False) + "\n")
+            f.write(json.dumps({**asdict(rec), **stamp}, ensure_ascii=False) + "\n")
             f.flush()
             done_keys.add(key)
             done += 1

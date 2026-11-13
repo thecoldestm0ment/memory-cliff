@@ -2,10 +2,11 @@
 
 Commands, in the order docs/runbook.md uses them:
 
-  check         record the environment in results/<run_id>/env.json. Fails on a missing
-                binary/model/essays, a CUDA build without the needed FlashAttention K/V
-                combinations, a llama.cpp checkout other than LLAMA_CPP_VERSION, or other
-                processes on the GPU (unless --allow-shared)
+  check         record the environment in results/<run_id>/env-<UTC time>.json (env.json is
+                a copy of the latest). Fails on a missing binary/model/essays, a CUDA build
+                without the needed FlashAttention K/V combinations, a llama.cpp checkout
+                other than LLAMA_CPP_VERSION, or other processes on the GPU (unless
+                --allow-shared)
   gen-tasks     tasks/<model_id>/<scenario>.jsonl + manifest.json (file -> sha256), built
                 with the model's own tokenizer through a short-lived llama-server
   dry-run       C1, every KV condition, S1-S3, lengths 2048/8192, depth 0.5, rep 0
@@ -34,12 +35,22 @@ and at the end -> stop -> append one line to <job>/status.jsonl:
 any size. "oom_lengths" are the document lengths left unmeasured for lack of memory,
 at start or because the server died out of memory mid-run (it is then restarted one
 ladder step smaller for the trials that still fit). "ctx_used" is the size of the last
-server. A condition whose trials are all recorded already is skipped without a line;
-trials recorded as request failures are retried by the next invocation.
+server; every answer record carries the "ctx" of the server that produced it.
 
-Results layout, results/<run_id>/: env.json; <job>/answers_<combo>_<kv>.jsonl,
-<job>/status.jsonl, <job>/server_logs/, <job>/gpu/<combo>_<kv>.csv for <job> =
-phase<N> | dry_run | copy_check | rerun; memory/<combo>.jsonl and memory/logs/.
+Re-running a command resumes it: recorded trials are skipped, request failures are
+retried, and the lengths in the condition's most recent "ok" line's "oom_lengths" are
+not tried again unless --retry-oom is given (their earlier result stands). A condition
+with nothing left to run is reported complete without a new line. A condition with a
+kv_mismatch line is not run again under the same --run-id (re-measure in a new one).
+
+Every job folder gets job_meta.json at its first start (task file sha256s, repo commit
+and dirty flag, `llama-server --version`, build options, model file); resuming with any
+of these changed is refused, so one folder never mixes versions.
+
+Results layout, results/<run_id>/: env-*.json, env.json; <job>/job_meta.json,
+<job>/answers_<combo>_<kv>.jsonl, <job>/status.jsonl, <job>/server_logs/,
+<job>/gpu/<combo>_<kv>.csv for <job> = phase<N> | dry_run | copy_check | rerun;
+memory/<combo>.jsonl, memory/job_meta_<combo>.json and memory/logs/.
 """
 from __future__ import annotations
 
@@ -85,6 +96,9 @@ DEFAULT_BINARY = "~/llama.cpp/build/bin/llama-server"
 DEFAULT_MODELS = "~/models"
 DEFAULT_PORT = 8090
 MANIFEST = "manifest.json"
+JOB_META = "job_meta.json"
+# job_meta.json entries that must not change while a job folder is resumed
+JOB_META_KEYS = ("repo", "llama_server_version", "build_options", "model", "tasks")
 
 # FlashAttention K/V combinations the CUDA build must contain (design 6-5)
 REQUIRED_FA_QUANTS = ("f16-f16", "q8_0-q8_0", "q4_0-q4_0", "q4_0-f16", "f16-q4_0", "q8_0-q4_0")
@@ -129,6 +143,10 @@ def _err(msg: str) -> None:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _utc_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
 def _sha256_file(path: Path) -> str:
@@ -241,6 +259,13 @@ def _preregistration_committed() -> bool:
     return same is not None and same.returncode == 0
 
 
+def _repo_state() -> dict:
+    """This repository's commit and whether tracked files differ from it."""
+    status = _git_out("status", "--porcelain", "--untracked-files=no")
+    return {"commit": _git_out("rev-parse", "HEAD"),
+            "dirty": None if status is None else bool(status)}
+
+
 def _require_prereg() -> bool:
     if _preregistration_committed():
         return True
@@ -296,6 +321,36 @@ def _write_manifest(model_dir: Path) -> dict[str, str]:
     return manifest
 
 
+def _version_meta(binary: Path, model_path: Path) -> dict:
+    """What a result folder was produced with (compared on resume, see _ensure_job_meta)."""
+    return {"repo": _repo_state(),
+            "llama_server_version": _cmd_output([str(binary), "--version"]),
+            "build_options": _build_options(binary.resolve().parent.parent),
+            "model": {"file": model_path.name, "bytes": model_path.stat().st_size}}
+
+
+def _short(value) -> str:
+    text = json.dumps(value, ensure_ascii=False)
+    return text if len(text) <= 160 else text[:157] + "..."
+
+
+def _ensure_job_meta(path: Path, meta: dict) -> None:
+    """Write `path` at a job folder's first start; later, refuse if anything differs."""
+    if path.exists():
+        old = json.loads(path.read_text())
+        changed = [k for k in JOB_META_KEYS if k in meta and old.get(k) != meta.get(k)]
+        if changed:
+            details = "; ".join(f"{k}: {_short(old.get(k))} -> {_short(meta.get(k))}"
+                                for k in changed)
+            raise SetupError(
+                f"{path.parent} was started with a different {', '.join(changed)} ({details}). "
+                "Resuming would mix versions in one result folder: use a new --run-id "
+                f"(or move {path.parent} aside to start this step again)")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({**meta, "created": _now()}, indent=2, ensure_ascii=False) + "\n")
+
+
 # ---------------------------------------------------------------- jobs
 @dataclass
 class Job:
@@ -310,8 +365,11 @@ class Job:
     binary: Path
     model_path: Path
     port: int
+    retry_oom: bool = False   # also retry lengths an earlier "ok" line recorded as out of memory
     _tasks: list[Task] | None = field(default=None, repr=False)
     _feats: ServerFeatures | None = field(default=None, repr=False)
+    _task_files: dict[str, str] = field(default_factory=dict, repr=False)  # name -> sha256
+    _meta_checked: bool = field(default=False, repr=False)
 
     @property
     def base_url(self) -> str:
@@ -340,6 +398,17 @@ class Job:
             self._feats = _probe(self.binary)
         return self._feats
 
+    def ensure_meta(self) -> None:
+        """job_meta.json: written at the folder's first start, compared on every resume.
+        Call after tasks() so the task file digests are known."""
+        if self._meta_checked:
+            return
+        meta = {**_version_meta(self.binary, self.model_path),
+                "tasks": {"model_id": self.combo.model.id,
+                          "files": dict(sorted(self._task_files.items()))}}
+        _ensure_job_meta(self.out_dir / JOB_META, meta)
+        self._meta_checked = True
+
 
 def _load_job_tasks(job: Job) -> list[Task]:
     model_dir = job.tasks_dir / job.combo.model.id
@@ -353,9 +422,11 @@ def _load_job_tasks(job: Job) -> list[Task]:
         path = model_dir / f"{sc.value}.jsonl"
         if not path.exists():
             raise SetupError(f"{path} not found: {hint}")
-        if manifest.get(path.name) != _sha256_file(path):
+        sha = _sha256_file(path)
+        if manifest.get(path.name) != sha:
             raise SetupError(f"{path} does not match its sha256 in {manifest_path}; "
                              "rebuild it with gen-tasks --force")
+        job._task_files[path.name] = sha
         tasks += [t for t in read_tasks(path) if _cell(t) in job.cells]
     missing = job.cells - {_cell(t) for t in tasks}
     if missing:
@@ -373,7 +444,8 @@ def _make_job(args: argparse.Namespace, name: str, phase: int | str, combo: Comb
     return Job(name=name, phase=phase, combo=combo, scenarios=tuple(scenarios), cells=cells,
                out_dir=Path(args.results_dir) / args.run_id / name,
                tasks_dir=Path(args.tasks_dir), binary=Path(args.binary).expanduser(),
-               model_path=_model_path(args, combo), port=args.port)
+               model_path=_model_path(args, combo), port=args.port,
+               retry_oom=getattr(args, "retry_oom", False))
 
 
 # ---------------------------------------------------------------- one condition
@@ -451,21 +523,41 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
     label = f"{combo.id} {kv.label}"
     job.check_inputs()
     tasks = job.tasks()
+    job.ensure_meta()
+    history = [r for r in _read_jsonl(job.status_path)
+               if r.get("combo") == combo.id and r.get("kv") == kv.label]
+    if not capture and any(r.get("status") == "kv_mismatch" for r in history):
+        _warn(f"[{label}] a kv_mismatch is recorded for this condition in {job.status_path}: it "
+              "is excluded from this run and not run again here. Send the results home; after "
+              "the build is fixed it is re-measured under a new --run-id (docs/runbook.md)")
+        return "kv_mismatch"
+    known_oom: set[int] = set()
+    if not job.retry_oom:   # an earlier "ok" run already found these lengths do not fit
+        last_ok = next((r for r in reversed(history) if r.get("status") == "ok"), None)
+        if last_ok is not None:
+            known_oom = {int(n) for n in last_ok.get("oom_lengths") or []}
     answers = job.answers_path(kv)
     done = completed_keys(answers)
-    pending = [t for t in tasks if _trial(combo, kv, t) not in done]
+    todo = [t for t in tasks if _trial(combo, kv, t) not in done]
+    pending = [t for t in todo if t.length not in known_oom]
+    kept_oom = {t.length for t in todo if t.length in known_oom}
     if not pending:
-        _say(f"[{label}] all {len(tasks)} trials already recorded; skipped")
+        note = (f"; lengths {sorted(kept_oom)} not measured (out of memory in an earlier run; "
+                "--retry-oom tries them again)" if kept_oom else "")
+        _say(f"[{label}] complete: {len(tasks) - len(todo)} of {len(tasks)} trials recorded{note}")
         return "ok"
     feats = job.feats()
     _say(f"[{label}] {len(pending)} of {len(tasks)} trials to run")
     before = _other_gpu_processes()
     if before:
         _warn(f"other processes on the GPU: {_describe_procs(before)} (recorded as shared_gpu)")
+    if kept_oom:
+        _say(f"    lengths {sorted(kept_oom)} stay unmeasured (out of memory in an earlier run; "
+             "--retry-oom tries them again)")
     status, detail = "ok", None
     ctx_used: int | None = None
     fallback: bool | None = None
-    oom: set[int] = set()
+    oom: set[int] = set(kept_oom)   # carried into this line so the next resume keeps them
     logs: list[Path] = []
     ladder: list[int] = list(ctx_ladder())
     remaining = pending
@@ -495,7 +587,8 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
                 hook = None if capture else (lambda s=srv: check_kv(parse_server_log(s.read_log()), kv))
                 try:
                     run_condition(job.base_url, run_now, combo.id, kv, answers,
-                                  post=_progress_post(label, len(run_now)), after_first=hook)
+                                  post=_progress_post(label, len(run_now)), after_first=hook,
+                                  stamp={"ctx": ctx_used})
                 except RunAborted:
                     if not _is_oom(srv.read_log()[started:]):
                         raise
@@ -588,6 +681,16 @@ def _run_job(job: Job, kvs: Sequence[KVSpec], capture_kv: KVSpec | None = None,
     for rec in recs:
         if capture_kv is not None and rec["kv"] == capture_kv.label:
             _report_capture(rec)
+    mismatched = [kv.label for kv, s in zip(kvs, statuses) if s == "kv_mismatch"]
+    if mismatched:
+        if job.name == "dry_run":
+            _err(f"kv_mismatch in {', '.join(mismatched)}: this llama-server build does not run "
+                 "these K/V types as requested. Rebuild (scripts/build_llamacpp.sh --clean), move "
+                 f"{job.out_dir} aside and run dry-run again (docs/runbook.md step 6)")
+        else:
+            _err(f"STOP: kv_mismatch in {', '.join(mismatched)}. Do not run this command again; "
+                 "send the results home (docs/runbook.md, kv_mismatch). A re-measurement after "
+                 "fixing the build goes into a new --run-id")
     failed = any(s != "ok" for s in statuses) or (strict and problems > 0)
     return 1 if failed else 0
 
@@ -717,6 +820,11 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
     if not _port_free(args.port):
         raise SetupError(_port_busy_message(args.port))
     kvs = _combo_kvs(combo.id)
+    # a curve is never resumed (the file above must not exist), so this only records versions
+    meta_path = out.parent / f"job_meta_{combo.id}.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.write_text(json.dumps({**_version_meta(binary, model), "created": _now()},
+                                    indent=2, ensure_ascii=False) + "\n")
     _say(f"memory-curve: {combo.id} x {', '.join(kv.label for kv in kvs)} x ctx "
          f"{', '.join(map(str, MEMORY_CURVE_CTXS))} -> {out}")
     points = measure_memory_curve(binary, combo.id, model, kvs, MEMORY_CURVE_CTXS, out,
@@ -916,7 +1024,6 @@ def _collect_env(args: argparse.Namespace) -> dict:
             packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
             packages[name] = None
-    status = _git_out("status", "--porcelain")
     return {
         "created": _now(),
         "run_id": args.run_id,
@@ -933,8 +1040,7 @@ def _collect_env(args: argparse.Namespace) -> dict:
         "python": sys.version,
         "packages": packages,
         "platform": platform.platform(),
-        "repo": {"commit": _git_out("rev-parse", "HEAD"),
-                 "dirty": None if status is None else bool(status)},
+        "repo": _repo_state(),
         "disk_free_gib": _disk_free_gib(Path(args.results_dir)),
     }
 
@@ -989,10 +1095,12 @@ def cmd_check(args: argparse.Namespace) -> int:
         _warn("more than one GPU: run every command with CUDA_DEVICE_ORDER=PCI_BUS_ID "
               "CUDA_VISIBLE_DEVICES=0 so llama-server and the memory readings (GPU 0) agree")
     env["problems"] = problems
-    out = Path(args.results_dir) / args.run_id / "env.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(args.results_dir) / args.run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    out = _fresh_path(run_dir / f"env-{_utc_stamp()}.json")   # every check is kept
     out.write_text(json.dumps(env, indent=2, ensure_ascii=False) + "\n")
-    _say(f"wrote {out}")
+    shutil.copyfile(out, run_dir / "env.json")                 # env.json = the latest check
+    _say(f"wrote {out} (and {run_dir / 'env.json'})")
     if problems:
         for p in problems:
             _err(p)
@@ -1050,6 +1158,10 @@ def _parser() -> argparse.ArgumentParser:
                         help="use this GGUF instead of the combo's file (home smoke run)")
     server.add_argument("--port", type=int, default=DEFAULT_PORT,
                         help=f"llama-server port (default: {DEFAULT_PORT})")
+    resume = argparse.ArgumentParser(add_help=False)
+    resume.add_argument("--retry-oom", action="store_true",
+                        help="also retry the lengths an earlier run of a condition recorded as "
+                             "out of memory (default: they stay unmeasured)")
 
     p = argparse.ArgumentParser(prog="python -m memcliff",
                                 description="Memory Cliff experiment commands (docs/runbook.md)")
@@ -1077,21 +1189,23 @@ def _parser() -> argparse.ArgumentParser:
     g.add_argument("--force", action="store_true", help="rebuild existing scenario files")
     g.set_defaults(func=cmd_gen_tasks)
 
-    d = sub.add_parser("dry-run", parents=[paths, server], help="short end-to-end run")
+    d = sub.add_parser("dry-run", parents=[paths, server, resume], help="short end-to-end run")
     d.add_argument("--kvs", type=_kv_list, default=None,
                    help="comma list of K-V conditions (default: the 6 of C1)")
     d.add_argument("--capture-fallback", action="store_true",
                    help=f"add {CAPTURE_KV.label} to capture the FlashAttention fallback warning")
     d.set_defaults(func=cmd_dry_run)
 
-    cc = sub.add_parser("copy-check", parents=[paths, server], help="design 6-5 copy ability check")
+    cc = sub.add_parser("copy-check", parents=[paths, server, resume],
+                        help="design 6-5 copy ability check")
     cc.set_defaults(func=cmd_copy_check)
 
-    r = sub.add_parser("run", parents=[paths, server], help="run one phase")
+    r = sub.add_parser("run", parents=[paths, server, resume], help="run one phase")
     r.add_argument("--phase", type=int, required=True, choices=[ph.number for ph in PHASES])
     r.set_defaults(func=cmd_run)
 
-    rr = sub.add_parser("rerun-subset", parents=[paths, server], help="240-trial reproducibility run")
+    rr = sub.add_parser("rerun-subset", parents=[paths, server, resume],
+                        help="240-trial reproducibility run")
     rr.set_defaults(func=cmd_rerun_subset)
 
     m = sub.add_parser("memory-curve", parents=[paths, server], help="memory curve of one combo")
