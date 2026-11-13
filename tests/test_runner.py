@@ -239,3 +239,74 @@ def test_token_mismatch_recorded_invalid(tmp_path):
     rec = _lines(out)[0]
     assert rec["valid"] is False and "tokens_evaluated" in rec["error"]
     assert rec["output"] == "4417"  # response fields kept for inspection
+
+
+def test_failure_field_values(tmp_path):
+    out = tmp_path / "a.jsonl"
+    tasks = [T1, T2, _task(3)]
+
+    def post(url, json=None, timeout=None):
+        if json["prompt"] == tasks[2].prompt:
+            raise requests.ConnectionError("down")
+        return fake_post(url, json=json, timeout=timeout)
+
+    run_condition("http://x", tasks, "C1", KV, out, post=post)
+    assert [r["failure"] for r in _lines(out)] == [None, "invalid", "request"]
+
+
+def test_request_failure_retried_on_resume_invalid_not(tmp_path):
+    out = tmp_path / "a.jsonl"
+    tasks = [T1, T2, _task(3)]  # T2 truncated (invalid), task 3 request failure
+
+    def failing(url, json=None, timeout=None):
+        if json["prompt"] == tasks[2].prompt:
+            return FakeResponse({}, status=503)
+        return fake_post(url, json=json, timeout=timeout)
+
+    run_condition("http://x", tasks, "C1", KV, out, post=failing)
+    assert completed_keys(out) == {trial_key("C1", "f16-f16", Scenario.S1, 2048, 0, r)
+                                   for r in (1, 2)}
+    sent = []
+
+    def ok(url, json=None, timeout=None):
+        sent.append(json["prompt"])
+        return fake_post(url, json=json, timeout=timeout)
+
+    s = run_condition("http://x", tasks, "C1", KV, out, post=ok)
+    assert sent == [tasks[2].prompt]
+    assert (s.done, s.skipped, s.invalid) == (1, 2, 0)
+    last = _lines(out)[-1]
+    assert last["rep"] == 3 and last["valid"] is True and last["failure"] is None
+    assert len(completed_keys(out)) == 3
+
+
+def test_aborted_trials_retried_on_resume(tmp_path):
+    out = tmp_path / "a.jsonl"
+    tasks = [_task(r) for r in range(4)]
+
+    def down(url, json=None, timeout=None):
+        raise requests.ConnectionError("down")
+
+    with pytest.raises(RunAborted):
+        run_condition("http://x", tasks, "C1", KV, out, post=down)
+    assert completed_keys(out) == set()
+    s = run_condition("http://x", tasks, "C1", KV, out, post=fake_post)
+    assert (s.done, s.skipped) == (4, 0)
+
+
+def test_after_first_stays_pending_after_failed_first_response(tmp_path):
+    out = tmp_path / "a.jsonl"
+    seen = []
+
+    def post(url, json=None, timeout=None):
+        if json["prompt"] == T1.prompt:
+            return FakeResponse({}, status=500)
+        return FakeResponse(_real())
+
+    def hook():
+        seen.append([r["rep"] for r in _lines(out)])
+
+    run_condition("http://x", [T1, _task(3), _task(4)], "C1", KV, out, post=post,
+                  after_first=hook)
+    assert seen == [[1]]  # once, after the 500 record, before the second record
+    assert [r["valid"] for r in _lines(out)] == [False, True, True]

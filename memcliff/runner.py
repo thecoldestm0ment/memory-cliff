@@ -9,6 +9,13 @@ Response shape at the pinned tag (b12342, see tests/fixtures/completion_response
 and `completion_probabilities[i].top_logprobs[j].{token, logprob}`. That version
 reports natural-log probabilities, so `top2` stores exp(logprob). A `top_probs`/`prob`
 shape (post-sampling probabilities) is accepted as is.
+
+Every record has : None (valid), "invalid" (the server answered but the
+trial is unusable: truncated or token-count mismatch) or "request" (exception,
+non-2xx status or unparseable body). Analysis drops both kinds via .
+On resume, "invalid" trials count as done and are not retried; "request" failures
+are temporary (e.g. a server crash) and are retried, so the file can hold several
+records for one trial key: the last one is the result.
 """
 from __future__ import annotations
 
@@ -26,6 +33,8 @@ from memcliff.tasks import Task
 
 TOKEN_TOLERANCE = 2      # allowed |tokens_evaluated - prompt_tokens|
 MAX_REQUEST_FAILURES = 3  # consecutive request failures before RunAborted
+FAILURE_INVALID = "invalid"
+FAILURE_REQUEST = "request"
 
 
 class InvalidResponse(ValueError):
@@ -61,6 +70,7 @@ class AnswerRecord:
     predicted_per_second: float | None
     top2: list   # per generated token: [[token1, p1], [token2, p2]]
     valid: bool
+    failure: str | None  # None, FAILURE_INVALID or FAILURE_REQUEST
     error: str | None
     ts: str
 
@@ -103,8 +113,9 @@ def extract_top2(resp: dict) -> list:
 
 
 def completed_keys(path: Path) -> set[str]:
-    """Trial keys already recorded (valid or not). An unreadable last line (a write
-    cut off by an interruption) is ignored; an unreadable earlier line is an error."""
+    """Trial keys already settled: valid or invalid records, not request failures
+    (those are retried). An unreadable last line (a write cut off by an
+    interruption) is ignored; an unreadable earlier line is an error."""
     path = Path(path)
     if not path.exists():
         return set()
@@ -114,11 +125,14 @@ def completed_keys(path: Path) -> set[str]:
         if not line.strip():
             continue
         try:
-            keys.add(json.loads(line)["trial"])
+            rec = json.loads(line)
+            key = rec["trial"]
         except (json.JSONDecodeError, KeyError, TypeError):
             if i == len(lines) - 1:
                 break
             raise ValueError(f"{path}: unreadable record on line {i + 1}") from None
+        if rec.get("failure") != FAILURE_REQUEST:
+            keys.add(key)
     return keys
 
 
@@ -137,7 +151,7 @@ def _now() -> str:
 
 
 def _record(task: Task, combo_id: str, kv: KVSpec, resp: dict | None,
-            error: str | None) -> AnswerRecord:
+            failure: str | None, error: str | None) -> AnswerRecord:
     resp = resp or {}
     timings = resp.get("timings") or {}
     return AnswerRecord(
@@ -157,7 +171,8 @@ def _record(task: Task, combo_id: str, kv: KVSpec, resp: dict | None,
         prompt_per_second=timings.get("prompt_per_second"),
         predicted_per_second=timings.get("predicted_per_second"),
         top2=extract_top2(resp),
-        valid=error is None,
+        valid=failure is None,
+        failure=failure,
         error=error,
         ts=_now(),
     )
@@ -168,10 +183,11 @@ def run_condition(base_url: str, tasks: list[Task], combo_id: str, kv: KVSpec,
                   after_first: Callable[[], None] | None = None) -> RunSummary:
     """Run every task not yet recorded in `out_path`, one request at a time.
 
-    Request failures (exception or non-2xx) and invalid responses are recorded with
-    valid=False and not retried on resume. MAX_REQUEST_FAILURES request failures in a
-    row raise RunAborted. `after_first` runs once, right after the first HTTP response
-    of this invocation and before its record is written; its exceptions propagate."""
+    Request failures (exception, non-2xx, unparseable body) and invalid responses are
+    recorded with valid=False; on resume only request failures are retried.
+    MAX_REQUEST_FAILURES request failures in a row raise RunAborted. `after_first`
+    runs once, right after the first successful (2xx, JSON) response of this
+    invocation and before its record is written; its exceptions propagate."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     done_keys = completed_keys(out_path)
@@ -187,33 +203,29 @@ def run_condition(base_url: str, tasks: list[Task], combo_id: str, kv: KVSpec,
                 skipped += 1
                 continue
             resp: dict | None = None
+            failure: str | None = None
             error: str | None = None
-            request_failed = False
             try:
                 r = post(url, json=build_payload(task), timeout=timeout_s)
-            except requests.RequestException as e:
-                r, error, request_failed = None, f"request failed: {e}", True
-            if r is not None:
+                r.raise_for_status()
+                resp = r.json()
+            except (requests.RequestException, ValueError) as e:
+                resp, failure, error = None, FAILURE_REQUEST, f"request failed: {e}"
+            if resp is not None:
                 if hook_pending:
                     hook_pending = False
                     after_first()
                 try:
-                    r.raise_for_status()
-                    resp = r.json()
-                except (requests.RequestException, ValueError) as e:
-                    resp, error, request_failed = None, f"request failed: {e}", True
-            if resp is not None:
-                try:
                     validate_response(resp, task)
                 except InvalidResponse as e:
-                    error = str(e)
-            rec = _record(task, combo_id, kv, resp, error)
+                    failure, error = FAILURE_INVALID, str(e)
+            rec = _record(task, combo_id, kv, resp, failure, error)
             f.write(json.dumps(asdict(rec), ensure_ascii=False) + "\n")
             f.flush()
             done_keys.add(key)
             done += 1
             invalid += not rec.valid
-            failures = failures + 1 if request_failed else 0
+            failures = failures + 1 if failure == FAILURE_REQUEST else 0
             if failures >= MAX_REQUEST_FAILURES:
                 raise RunAborted(f"{failures} request failures in a row; last: {error}")
     return RunSummary(done=done, skipped=skipped, invalid=invalid)
