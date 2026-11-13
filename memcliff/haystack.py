@@ -26,6 +26,9 @@ _SENTENCE_GAP = re.compile(r"(?<=[.!?])\s+|(?<=[.!?][\"')\]])\s+")
 _MAX_MEASURES = 3   # full-document tokenize calls per document
 _CLOSE_ENOUGH = 2   # stop re-targeting once within this many tokens
 
+# syslog line prefix "Mon DD HH:MM:SS host "
+_SYSLOG_PREFIX = re.compile(r"^\w{3}\s+\d+ \d\d:\d\d:\d\d \S+ ")
+
 Unit = tuple[str, str]      # (unit text, separator that follows it)
 Insert = tuple[str, float]  # (sentence, relative depth) inserted besides the needle
 
@@ -65,6 +68,8 @@ class Haystack:
 
     needle_sep = " "      # separator written after each inserted sentence
     fragment_end = "."    # appended to the word-prefix that closes the budget
+    # if set, an inserted sentence borrows this prefix from a neighbouring unit
+    line_prefix: re.Pattern[str] | None = None
 
     def __init__(self, essays: list[str], tok: Tokenizer) -> None:
         self._setup([split_sentences(e) for e in essays], tok)
@@ -77,6 +82,7 @@ class Haystack:
         hay._setup([[(ln.rstrip(), "\n")] for ln in lines if ln.strip()], tok)
         hay.needle_sep = "\n"
         hay.fragment_end = ""
+        hay.line_prefix = _SYSLOG_PREFIX  # inserted lines borrow a neighbour's prefix
         return hay
 
     def _setup(self, sources: list[list[Unit]], tok: Tokenizer) -> None:
@@ -134,10 +140,24 @@ class Haystack:
             at.setdefault(_boundary(cum, d * cum[-1]), []).append(sent)
         doc: list[Unit] = []
         for k in range(len(units) + 1):
-            doc += [(sent, self.needle_sep) for sent in at.get(k, ())]
+            doc += [(self._decorate(sent, units, k), self.needle_sep)
+                    for sent in at.get(k, ())]
             if k < len(units):
                 doc.append(units[k])
         return "".join(t + s for t, s in doc).rstrip()
+
+    def _decorate(self, sent: str, units: list[Unit], k: int) -> str:
+        """`sent` inserted at boundary k, with `line_prefix` copied from the line
+        before it (else after it, then one further out on each side); bare if
+        none of those has the prefix (e.g. a cut-off last line)."""
+        if self.line_prefix is None:
+            return sent
+        for j in (k - 1, k, k - 2, k + 1):
+            if 0 <= j < len(units):
+                m = self.line_prefix.match(units[j][0])
+                if m:
+                    return m.group(0) + sent
+        return sent
 
     def build(self, needle_sentence: str, target: int, depth: float, rep: int,
               wrap: Callable[[str], str] = lambda d: d,

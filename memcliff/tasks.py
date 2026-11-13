@@ -11,12 +11,18 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from memcliff.config import DEPTHS, LENGTHS, REPS, Scenario
-from memcliff.haystack import Haystack
+from memcliff.haystack import _CLOSE_ENOUGH, _MAX_MEASURES, Haystack
 from memcliff.needles import Needle, make_needle, make_phrase_needle
-from memcliff.special_docs import lookalike_distractors, make_log_needle, make_lookalike_needle
+from memcliff.special_docs import (
+    LogUsage, build_log_document, build_lookalike_document, make_log_needle,
+    make_lookalike_needle, scan_log,
+)
 from memcliff.tokenizer import Tokenizer
+
+BodyBuilder = Callable[[int], tuple[str, tuple[str, ...]]]  # body tokens -> (doc, distractors)
 
 PROMPT_TOLERANCE = 16
 ANSWER_INSTRUCTION = "Answer with the exact value only."
@@ -44,8 +50,38 @@ def make_prompt(document: str, question: str, tok: Tokenizer) -> str:
     return tok.apply_template(f"{document}\n\n{question} {ANSWER_INSTRUCTION}")
 
 
+def _fit_prompt(build_body: BodyBuilder, question: str, length: int,
+                tok: Tokenizer) -> tuple[str, int, tuple[str, ...]]:
+    """Prompt of about `length` tokens around `build_body(body_tokens)`, a call to
+    a public S4/S6 document builder.
+
+    The body target starts at `length` minus the empty prompt's tokens and is
+    corrected after each full measure (at most `_MAX_MEASURES`), so the document
+    in the prompt is exactly the public builder's output for the final body
+    target. Returns (prompt, its token count, distractors)."""
+    body = length - len(tok.tokenize(make_prompt("", question, tok)))
+    for _ in range(_MAX_MEASURES):
+        doc, distractors = build_body(body)
+        prompt = make_prompt(doc, question, tok)
+        n = len(tok.tokenize(prompt))
+        if abs(length - n) <= _CLOSE_ENOUGH:
+            break
+        body += length - n
+    return prompt, n, distractors
+
+
+def _body_builder(sc: Scenario, n: Needle, depth: float, rep: int, tok: Tokenizer,
+                  essays: list[str], essay_hay: Haystack, log_lines: list[str] | None,
+                  log_hay: Haystack | None) -> BodyBuilder:
+    if sc is Scenario.S4:
+        return lambda body: build_lookalike_document(essays, n, body, depth, rep, tok,
+                                                     hay=essay_hay)
+    return lambda body: (build_log_document(log_lines, n.sentence, body, depth, rep, tok,
+                                            hay=log_hay), ())
+
+
 def _needle(scenario: Scenario, depth_idx: int, rep: int, tok: Tokenizer,
-            log_lines: list[str] | None) -> Needle:
+            used: LogUsage | None) -> Needle:
     if scenario is Scenario.S3C:
         # control for S3: phrase with as many tokens as the S3 hash of the same slot
         target = len(tok.tokenize(make_needle(Scenario.S3, depth_idx, rep).value))
@@ -53,7 +89,7 @@ def _needle(scenario: Scenario, depth_idx: int, rep: int, tok: Tokenizer,
     if scenario is Scenario.S4:
         return make_lookalike_needle(depth_idx, rep)
     if scenario is Scenario.S6:
-        return make_log_needle(depth_idx, rep, log_lines=log_lines)
+        return make_log_needle(depth_idx, rep, used=used)
     return make_needle(scenario, depth_idx, rep)
 
 
@@ -63,27 +99,34 @@ def build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str
     """Tasks for every (scenario, length, depth, rep); each prompt has `length`
     tokens within ±PROMPT_TOLERANCE.
 
-    S4 documents are essays with look-alike distractors (their values go to
-    `Task.distractors`); S6 documents are built from `log_lines`, required then."""
+    S4 documents come from `build_lookalike_document` (distractor values go to
+    `Task.distractors`), S6 documents from `build_log_document` over `log_lines`
+    (required then; scanned once for users/IPs to avoid)."""
     scenarios = tuple(Scenario(s) for s in scenarios)
     if Scenario.S6 in scenarios and log_lines is None:
         raise ValueError("S6 tasks need log_lines")
     essay_hay = Haystack(essays, tok)
     tasks: list[Task] = []
     for sc in scenarios:
-        hay = Haystack.from_lines(log_lines, tok) if sc is Scenario.S6 else essay_hay
-        needles = {(d, r): _needle(sc, d, r, tok, log_lines)
+        is_log = sc is Scenario.S6
+        used = scan_log(log_lines) if is_log else None
+        log_hay = Haystack.from_lines(log_lines, tok) if is_log else None
+        needles = {(d, r): _needle(sc, d, r, tok, used)
                    for d in range(len(DEPTHS)) for r in range(reps)}
         for length in lengths:
             for d, depth in enumerate(DEPTHS):
                 for r in range(reps):
                     n = needles[d, r]
-                    extra, distractors = (lookalike_distractors(n, length)
-                                          if sc is Scenario.S4 else ((), ()))
-                    prompt, n_tokens = hay.build(
-                        n.sentence, length, depth, r,
-                        wrap=lambda doc, q=n.question: make_prompt(doc, q, tok),
-                        extra=extra)
+                    if sc in (Scenario.S4, Scenario.S6):
+                        build_body = _body_builder(sc, n, depth, r, tok, essays, essay_hay,
+                                                   log_lines, log_hay)
+                        prompt, n_tokens, distractors = _fit_prompt(
+                            build_body, n.question, length, tok)
+                    else:
+                        distractors = ()
+                        prompt, n_tokens = essay_hay.build(
+                            n.sentence, length, depth, r,
+                            wrap=lambda doc, q=n.question: make_prompt(doc, q, tok))
                     if abs(n_tokens - length) > PROMPT_TOLERANCE:
                         raise ValueError(
                             f"prompt for {task_key(model_id, sc, length, d, r)} has "

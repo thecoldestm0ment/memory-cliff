@@ -2,12 +2,15 @@ import re
 
 import pytest
 
+import memcliff.special_docs as special_docs
+import memcliff.tasks as tasks_mod
 from conftest import WhitespaceTokenizer
 from memcliff.config import DEPTHS, REPS, Scenario
 from memcliff.special_docs import (
     build_log_document, build_lookalike_document, make_log_needle, make_lookalike_needle,
+    scan_log,
 )
-from memcliff.tasks import build_tasks
+from memcliff.tasks import build_tasks, make_prompt
 
 _DOC_NETS = ("192.0.2.", "198.51.100.", "203.0.113.")
 _SLOTS = [(d, r) for d in range(len(DEPTHS)) for r in range(REPS)]
@@ -122,16 +125,24 @@ def test_log_needle_skips_ips_in_source_logs(log_lines):
     assert make_log_needle(0, 0, log_lines=lines).value == ip  # longer address: no clash
 
 
+_PREFIX = re.compile(r"^\w{3}\s+\d+ \d\d:\d\d:\d\d \S+ ")
+
+
+def _target_index(lines, sentence):
+    (i,) = [i for i, l in enumerate(lines) if l.endswith(sentence)]
+    return i
+
+
 def test_log_document_order_offset_and_length(log_lines, tok):
     n = make_log_needle(2, 0)
     doc = build_log_document(log_lines, n.sentence, 1024, 0.5, 3, tok)
     lines = doc.split("\n")
     assert lines[0] == log_lines[3]
-    rest = [l for l in lines if l != n.sentence]
+    i = _target_index(lines, n.sentence)
+    rest = lines[:i] + lines[i + 1:]
     for a, b in zip(rest, rest[1:-1]):
         assert log_lines[(log_lines.index(a) + 1) % len(log_lines)] == b
-    pos = lines.index(n.sentence) / len(lines)
-    assert abs(pos - 0.5) < 0.1
+    assert abs(i / len(lines) - 0.5) < 0.1
     assert abs(len(tok.tokenize(doc)) - 1024) <= 16
 
 
@@ -139,7 +150,35 @@ def test_log_document_order_offset_and_length(log_lines, tok):
 def test_log_document_edges(log_lines, tok, depth, where):
     n = make_log_needle(0, 0)
     lines = build_log_document(log_lines, n.sentence, 512, depth, 0, tok).split("\n")
-    assert lines[where] == n.sentence
+    assert lines[where].endswith(n.sentence)
+
+
+@pytest.mark.parametrize("depth", [0.0, 0.25, 0.5, 1.0])
+def test_log_target_takes_neighbour_prefix(log_lines, tok, depth):
+    n = make_log_needle(1, 1)
+    lines = build_log_document(log_lines, n.sentence, 1024, depth, 1, tok).split("\n")
+    i = _target_index(lines, n.sentence)
+    # nearest prefixed line: before, after, then one further out (the line just
+    # before a depth-1.0 target is the cut-off last filler line)
+    order = [j for j in (i - 1, i + 1, i - 2, i + 2) if 0 <= j < len(lines)]
+    prefixes = [m.group(0) for j in order if (m := _PREFIX.match(lines[j]))]
+    assert lines[i] == prefixes[0] + n.sentence
+    if depth < 1.0:
+        assert _PREFIX.match(lines[i + 1] if i == 0 else lines[i - 1]).group(0) == prefixes[0]
+
+
+def test_log_target_bare_without_syslog_prefix(tok):
+    plain = [f"kernel: eth0 link up, speed {i} Mbps" for i in range(30)]
+    n = make_log_needle(0, 0)
+    lines = build_log_document(plain, n.sentence, 512, 0.5, 0, tok).split("\n")
+    assert lines[_target_index(lines, n.sentence)] == n.sentence
+
+
+def test_scan_log_matches_per_call_scan(log_lines):
+    used = scan_log(log_lines)
+    assert "jenkins" in used.users and "173.234.31.186" in used.ips
+    for d, r in _SLOTS:
+        assert make_log_needle(d, r, used=used) == make_log_needle(d, r, log_lines=log_lines)
 
 
 # ------------------------------------------------------------------ build_tasks
@@ -153,7 +192,6 @@ def test_build_tasks_s4(essays, tok):
         target = make_lookalike_needle(t.depth_idx, t.rep)
         assert t.key == f"m|S4|{t.length}|{t.depth_idx}|{t.rep}"
         assert t.answer == target.value and t.prompt.count(target.sentence) == 1
-        assert len(t.distractors) == max(4, t.length // 256)
         assert target.value not in t.distractors
         assert abs(t.prompt_tokens - t.length) <= 16
         assert t.prompt_tokens == len(tok.tokenize(t.prompt))
@@ -169,6 +207,62 @@ def test_build_tasks_s6(essays, tok, log_lines):
         assert n.question in t.prompt and t.distractors == ()
         assert abs(t.prompt_tokens - t.length) <= 16
         assert t.prompt_tokens == len(tok.tokenize(t.prompt))
+
+
+def _spy(monkeypatch, name):
+    """Record (body_tokens, result) of each call build_tasks makes to a builder."""
+    calls = []
+    real = getattr(tasks_mod, name)
+
+    def wrapper(*args, **kwargs):
+        out = real(*args, **kwargs)
+        calls.append((args[2], out))
+        return out
+    monkeypatch.setattr(tasks_mod, name, wrapper)
+    return calls
+
+
+def test_build_tasks_s4_uses_public_builder_and_body_count(monkeypatch, essays, tok):
+    calls = _spy(monkeypatch, "build_lookalike_document")
+    (t,) = build_tasks("m", (Scenario.S4,), essays, tok, lengths=(2048,), reps=1)[2:3]
+    target = make_lookalike_needle(t.depth_idx, t.rep)
+    overhead = len(tok.tokenize(make_prompt("", target.question, tok)))
+    # the last call of this cell is the one whose document is in the prompt
+    cell = [c for c in calls if target.sentence in c[1][0]]
+    body, (doc, distractors) = cell[-1]
+    assert t.prompt == make_prompt(doc, target.question, tok)
+    assert t.distractors == distractors
+    # same body size through the public builder (fresh corpus) gives the same document
+    assert build_lookalike_document(essays, target, body, DEPTHS[t.depth_idx], t.rep,
+                                    tok) == (doc, distractors)
+    # count follows body tokens, not prompt length: 2048 // 256 would be 8
+    assert abs(body - (2048 - overhead)) <= 16
+    assert len(t.distractors) == max(4, body // 256) == 7
+
+
+def test_build_tasks_s6_uses_public_builder(monkeypatch, essays, tok, log_lines):
+    calls = _spy(monkeypatch, "build_log_document")
+    ts = build_tasks("m", (Scenario.S6,), essays, tok, log_lines=log_lines,
+                     lengths=(1024,), reps=1)
+    for t in ts:
+        n = make_log_needle(t.depth_idx, t.rep, log_lines=log_lines)
+        body, doc = [c for c in calls if n.sentence in c[1]][-1]
+        assert t.prompt == make_prompt(doc, n.question, tok)
+        assert build_log_document(log_lines, n.sentence, body, DEPTHS[t.depth_idx],
+                                  t.rep, tok) == doc
+
+
+def test_build_tasks_scans_log_once(monkeypatch, essays, tok, log_lines):
+    count = {"n": 0}
+    real = special_docs.scan_log
+
+    def counting(lines):
+        count["n"] += 1
+        return real(lines)
+    monkeypatch.setattr(special_docs, "scan_log", counting)
+    monkeypatch.setattr(tasks_mod, "scan_log", counting)
+    ts = build_tasks("m", (Scenario.S6,), essays, tok, log_lines=log_lines, **SHORT)
+    assert count["n"] == 1 and len(ts) == 2 * len(DEPTHS) * 2
 
 
 def test_build_tasks_s6_requires_log_lines(essays, tok):

@@ -13,6 +13,7 @@ from __future__ import annotations
 import ipaddress
 import random
 import re
+from dataclasses import dataclass
 
 from memcliff.config import DEPTHS, REPS, SEED, Scenario
 from memcliff.haystack import Haystack, Insert
@@ -61,13 +62,17 @@ def lookalike_distractors(target: Needle, body_tokens: int,
 
 
 def build_lookalike_document(essays: list[str], target: Needle, body_tokens: int,
-                             depth: float, rep: int, tok: Tokenizer,
-                             seed: int = SEED) -> tuple[str, tuple[str, ...]]:
+                             depth: float, rep: int, tok: Tokenizer, seed: int = SEED,
+                             hay: Haystack | None = None) -> tuple[str, tuple[str, ...]]:
     """Essay filler of about `body_tokens` with the target sentence at `depth` and
-    look-alike distractors spread evenly. Returns (document, distractor values)."""
+    look-alike distractors (`distractor_count(body_tokens)`) spread evenly.
+    Returns (document, distractor values).
+
+    `hay`, if given, is a prepared `Haystack(essays, tok)` reused across calls
+    (keeps its token-count cache); `essays` is then not re-read."""
+    hay = hay if hay is not None else Haystack(essays, tok)
     inserts, values = lookalike_distractors(target, body_tokens, seed)
-    doc, _ = Haystack(essays, tok).build(target.sentence, body_tokens, depth, rep,
-                                         extra=inserts)
+    doc, _ = hay.build(target.sentence, body_tokens, depth, rep, extra=inserts)
     return doc, values
 
 
@@ -91,23 +96,37 @@ _DOC_IPS = tuple(str(h) for net in _DOC_NETS for h in ipaddress.ip_network(net).
 _IPV4 = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?!\.?\d)")
 
 
-def _used_users(text: str) -> set[str]:
-    return {u for u in _LOG_USERS if re.search(rf"(?<!\w){re.escape(u)}(?!\w)", text)}
+@dataclass(frozen=True)
+class LogUsage:
+    """Pool users and IPv4 addresses that occur in a source log."""
+    users: frozenset[str] = frozenset()
+    ips: frozenset[str] = frozenset()
+
+
+def scan_log(log_lines: list[str]) -> LogUsage:
+    """One pass over the log text: which pool users and which IPs it contains.
+    Compute once per log and pass to `make_log_needle(used=...)`."""
+    text = "\n".join(log_lines)
+    users = frozenset(u for u in _LOG_USERS
+                      if re.search(rf"(?<!\w){re.escape(u)}(?!\w)", text))
+    return LogUsage(users, frozenset(_IPV4.findall(text)))
 
 
 def make_log_needle(depth_idx: int, rep: int, seed: int = SEED,
-                    log_lines: list[str] | None = None) -> Needle:
+                    log_lines: list[str] | None = None,
+                    used: LogUsage | None = None) -> Needle:
     """S6 target: one sshd public-key login line; key = user, value = client IP.
 
-    Users and IPs come from seed-dependent permutations indexed by slot. With
-    `log_lines`, users and IPs that already occur in them are skipped (the next
-    candidate of the permutation is used), keeping slots distinct."""
+    Users and IPs come from seed-dependent permutations indexed by slot. Users and
+    IPs that occur in the source log are skipped (the next candidate of the
+    permutation is used), keeping slots distinct. Pass `used=scan_log(lines)`
+    when making many needles; `log_lines` alone scans the log on every call."""
     sc = Scenario.S6
     slot = _slot(depth_idx, rep)
-    text = "\n".join(log_lines or ())
-    used_users, used_ips = _used_users(text), set(_IPV4.findall(text))
-    users = [u for u in _pick_perm(_LOG_USERS, seed, "users") if u not in used_users]
-    ips = [ip for ip in _pick_perm(_DOC_IPS, seed, "ips") if ip not in used_ips]
+    if used is None:
+        used = scan_log(log_lines) if log_lines is not None else LogUsage()
+    users = [u for u in _pick_perm(_LOG_USERS, seed, "users") if u not in used.users]
+    ips = [ip for ip in _pick_perm(_DOC_IPS, seed, "ips") if ip not in used.ips]
     if slot >= min(len(users), len(ips)):
         raise ValueError(f"not enough unused S6 users/IPs for slot {slot}")
     user, ip = users[slot], ips[slot]
@@ -126,7 +145,15 @@ def _pick_perm(items: tuple[str, ...], seed: int, tag: str) -> list[str]:
 
 
 def build_log_document(log_lines: list[str], target_line: str, body_tokens: int,
-                       depth: float, rep: int, tok: Tokenizer) -> str:
+                       depth: float, rep: int, tok: Tokenizer,
+                       hay: Haystack | None = None) -> str:
     """Log lines in order from line `rep` (cycling) filling about `body_tokens`,
-    with `target_line` at the line boundary nearest `depth`; joined by '\\n'."""
-    return Haystack.from_lines(log_lines, tok).build(target_line, body_tokens, depth, rep)[0]
+    with `target_line` at the line boundary nearest `depth`; joined by '\\n'.
+
+    The target line gets the syslog "Mon DD HH:MM:SS host " prefix of its
+    neighbouring line (bare if the neighbours have none), so it has the shape of
+    the lines around it. Its pid is not adjusted to the neighbours' (the needle
+    sentence, hence the task, stays independent of the log). `hay`, if given, is
+    a prepared `Haystack.from_lines(log_lines, tok)` reused across calls."""
+    hay = hay if hay is not None else Haystack.from_lines(log_lines, tok)
+    return hay.build(target_line, body_tokens, depth, rep)[0]
