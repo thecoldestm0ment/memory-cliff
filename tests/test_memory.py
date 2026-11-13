@@ -267,6 +267,21 @@ def test_memory_curve_loaded_is_max_of_readings(monkeypatch, tmp_path):
     assert pts[0].loaded_mib == 3500 and pts[0].status == "ok"
 
 
+def test_memory_curve_used_mib_override_skips_nvidia_smi(monkeypatch, tmp_path):
+    # GPU-less sanity run (cli memory-curve --allow-no-gpu): readings come from `used_mib`
+    server_cls = _fake_server_class()
+    monkeypatch.setattr(memory, "LlamaServer", server_cls)
+
+    def no_smi():
+        raise AssertionError("nvidia-smi must not be read")
+
+    monkeypatch.setattr(memory, "_used_mib", no_smi)
+    pts = measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (KVSpec("f16", "f16"),), (4096,),
+                               tmp_path / "mem.jsonl", feats=NO_FEATS, post=server_cls.post,
+                               sleep=NO_SLEEP, used_mib=lambda: 0)
+    assert pts == [MemPoint("C1", "f16-f16", 4096, 0, 0, 512.0, 300.0, "ok")]
+
+
 def _fake_smi_on_path(tmp_path: Path, monkeypatch) -> Path:
     bindir = tmp_path / "bin"
     bindir.mkdir()

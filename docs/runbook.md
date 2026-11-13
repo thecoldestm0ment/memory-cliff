@@ -1,0 +1,276 @@
+---
+tags:
+  - memorycliff/runbook
+작성 날짜: 2026-11-13
+---
+# 기억 절벽 — 연구실 서버 실행 순서서
+
+연구실 서버에서 **사람이 직접** 따라 하는 순서다. 서버에는 AI 에이전트를 설치하지 않는다 (지도교수 지시). 서버에서 도는 것은 이 저장소의 Python·셸 스크립트와 llama.cpp뿐이다.
+
+- **서버**: NVIDIA RTX 3090 (Ampere, compute capability 8.6, 24 GB), 사용자당 RAM 64 GB, **sudo 없음**. 시스템 전체에 설치해야 하는 것은 선배에게 부탁한다. 이 문서의 스크립트는 sudo·apt를 쓰지 않는다.
+- 명령은 모두 **저장소 폴더**(`~/memory-cliff`)에서 실행한다. 아래 `$`는 셸 프롬프트다.
+- 서버에서는 **코드를 고치지 않는다.** 고칠 것이 생기면 결과를 집으로 보내고, 집에서 고친 코드를 `git pull`로 받는다.
+- 몇 시간 걸리는 명령(5·9·10·11단계)은 접속이 끊겨도 계속 돌도록 `tmux`(또는 `screen`) 안에서 실행한다. 둘 다 없으면 `nohup ... &`를 쓴다 (9단계 예시).
+- 집으로 보내는 시점: **6단계(`dry-run --capture-fallback`)와 7단계(`copy-check`) 뒤에 반드시 멈추고** 결과를 집에서 확인한 뒤 9단계로 간다.
+
+---
+
+## 0단계: 사전 점검 (읽기만 하는 명령)
+아무것도 설치하지 않고 확인만 한다. 결과를 적어 둔다.
+
+```bash
+$ nvidia-smi                       # 위쪽에 Driver Version, CUDA Version(드라이버가 지원하는 최대 CUDA), 아래에 RTX 3090 / 24576MiB
+$ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+$ nvcc --version || ls -d /usr/local/cuda*/bin/nvcc   # CUDA 툴킷(빌드용 컴파일러). "release 12.x" 등
+$ gcc --version | head -1; g++ --version | head -1; make --version | head -1; git --version
+$ python3 --version                # 3.10 이상이어야 한다
+$ python3 -m venv --help > /dev/null && echo venv-ok
+$ df -h ~                          # 여유 40 GB 이상 (모델 약 21 GB + llama.cpp 빌드 + 과제·결과)
+$ curl -sI https://github.com | head -1; curl -sI https://huggingface.co | head -1   # HTTP/2 200 (또는 301/302)
+$ nproc; free -g
+$ command -v tmux screen
+```
+
+기대하는 것과 없을 때:
+| 확인 | 기대 | 없으면 |
+| --- | --- | --- |
+| `nvidia-smi` | RTX 3090, 24576MiB, CUDA Version 12.x 이상 | 선배에게 문의 (드라이버) |
+| `nvcc` | `release 12.x` (드라이버의 CUDA Version 이하) | 선배에게 CUDA 툴킷 설치 부탁, 또는 아래 Miniforge 방법 |
+| gcc·g++·make·git | 버전이 나옴 | 선배에게 부탁 (build-essential, git) |
+| `python3` | 3.10 이상, `venv-ok` | 선배에게 python3-venv(예: python3.10-venv) 부탁, 또는 Miniforge |
+| 디스크 | 40 GB 이상 | 정리하거나 다른 위치를 쓰고 그 경로를 명령에 넘긴다 |
+| github.com·huggingface.co | 응답이 옴 | 프록시 설정을 선배에게 확인 |
+
+**선배에게 부탁할 목록** (없는 것만): 드라이버와 맞는 CUDA 툴킷(`nvcc`), `python3-venv`, `gcc`/`g++`/`make`/`git`.
+
+**sudo 없이 해결하는 방법 (Miniforge)**: 홈 폴더에 conda를 설치하고 그 안에 Python과 CUDA 컴파일러를 받는다. `cuda-version`은 `nvidia-smi`의 CUDA Version과 **주 버전이 같고 그보다 높지 않은** 값으로 한다 (예: 드라이버가 12.4면 12.4).
+```bash
+$ curl -fsSLo ~/Miniforge3.sh https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
+$ bash ~/Miniforge3.sh -b -p ~/miniforge3
+$ source ~/miniforge3/bin/activate
+$ conda create -y -n memcliff -c conda-forge python=3.11 cuda-version=12.4 cuda-nvcc cuda-cudart-dev libcublas-dev
+$ conda activate memcliff
+$ nvcc --version                   # conda 환경의 nvcc
+```
+- 시스템 gcc가 이 nvcc에 비해 너무 새 버전이라 빌드가 실패하면 같은 환경에 `conda install -y -c conda-forge gxx=12`.
+- 이 방법을 썼다면 1단계의 `python3` 대신 conda 환경의 `python`으로 가상환경을 만들고, **빌드할 때와 실험할 때 모두** 먼저 `source ~/miniforge3/bin/activate && conda activate memcliff`를 한다 (llama-server가 conda의 CUDA 라이브러리를 쓴다).
+
+---
+
+## 1단계: 저장소 받기
+```bash
+$ cd ~
+$ git clone <memory-cliff 비공개 저장소 주소> memory-cliff   # 본인 GitHub 인증(토큰 등)으로
+$ cd ~/memory-cliff
+$ git checkout <실험용 브랜치>        # 집에서 알려 준 브랜치·커밋
+$ git log -1 --oneline
+$ git log --diff-filter=A --oneline -- docs/preregistration.md   # 사전 등록 커밋이 보여야 한다
+$ python3 -m venv .venv               # Miniforge를 썼다면: python -m venv .venv
+$ .venv/bin/pip install -e ".[dev]" huggingface_hub
+$ .venv/bin/python -m pytest -q       # 기대: "... passed, 1 skipped" (실패 0)
+```
+
+## 2단계: 데이터·모델 받기
+```bash
+$ scripts/fetch_data.sh essays
+```
+기대: `essays: 49 files in .../data/essays (digest 448488d4..., commit 021385d6...)`. 내용이 고정값과 다르면 오류로 멈춘다.
+
+```bash
+$ scripts/fetch_data.sh logs
+```
+- 먼저 **NOTICE**가 나온다. Loghub(https://github.com/logpai/loghub)와 Zenodo 페이지에서 **데이터 사용 조건을 읽고 확인**한 뒤 진행한다 (설계 11절의 미확인 항목). 확인한 내용·날짜를 메모한다.
+- 기대: `logs: .../data/logs/openssh.log (수십만 lines, sha256 ...)`. 이 sha256을 메모한다.
+- 다른 로그를 쓰려면 `MEMCLIFF_LOGS_URL=<주소> scripts/fetch_data.sh logs`.
+
+모델 (약 21 GB):
+```bash
+$ mkdir -p ~/models
+$ .venv/bin/hf download bartowski/Meta-Llama-3.1-8B-Instruct-GGUF Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf --local-dir ~/models
+$ .venv/bin/hf download bartowski/Meta-Llama-3.1-8B-Instruct-GGUF Meta-Llama-3.1-8B-Instruct-Q8_0.gguf --local-dir ~/models
+$ .venv/bin/hf download ggml-org/gemma-3-12b-it-GGUF gemma-3-12b-it-Q4_K_M.gguf --local-dir ~/models
+$ ls -l ~/models
+```
+- `hf`가 없다는 오류면 같은 인자로 `.venv/bin/huggingface-cli download ...`.
+- 파일 이름은 `memcliff/config.py`의 `COMBOS`와 **정확히 같아야** 한다 (`Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf`, `Meta-Llama-3.1-8B-Instruct-Q8_0.gguf`, `gemma-3-12b-it-Q4_K_M.gguf`). 크기는 대략 4.9 GB, 8.5 GB, 7.3 GB.
+- 모델 사용 조건(Llama 3.1 Community License, Gemma Terms of Use)을 확인한다. 모델 파일의 sha256은 4단계 `check`가 기록한다.
+
+## 3단계: llama.cpp 빌드
+```bash
+$ scripts/build_llamacpp.sh            # ~/llama.cpp 에 고정 태그로 받아 CUDA 빌드
+```
+- 공용 서버라 CPU를 덜 쓰려면 `scripts/build_llamacpp.sh --jobs 8`.
+- 기본으로 **RTX 3090용(sm_86)만** 컴파일한다 (`CUDA_ARCHITECTURES` 기본값 86). 여섯 가지 FlashAttention K/V 조합을 모두 넣는 빌드라 아키텍처를 하나로 줄여야 빨리 끝난다. 다른 GPU면 예: `CUDA_ARCHITECTURES=89 scripts/build_llamacpp.sh`.
+- `nvcc`가 없으면 바로 `error: nvcc (the CUDA compiler) was not found ...`로 멈춘다 → 0단계.
+
+기대하는 끝부분:
+```text
+build options:
+  CMAKE_BUILD_TYPE:STRING=Release
+  CMAKE_CUDA_ARCHITECTURES:STRING=86
+  GGML_CUDA:BOOL=ON
+  GGML_CUDA_FA_QUANTS:STRING=f16-f16;q8_0-q8_0;q4_0-q4_0;q4_0-f16;f16-q4_0;q8_0-q4_0
+version: ...
+/home/<나>/llama.cpp/build/bin/llama-server
+```
+이후 명령에서 쓰도록 변수로 둔다 (새 터미널마다 다시):
+```bash
+$ cd ~/memory-cliff
+$ BIN=~/llama.cpp/build/bin/llama-server
+$ MODELS=~/models
+```
+
+## 4단계: 환경 점검 `check`
+```bash
+$ .venv/bin/python -m memcliff check --binary $BIN --models $MODELS
+```
+- 모델 3개의 sha256을 계산하느라 1분쯤 걸린다.
+- 기대: `wrote results/run1/env.json`, `check OK`.
+- `env.json`에는 GPU 이름·메모리·드라이버, `llama-server --version`, llama.cpp 태그와 빌드 옵션(`GGML_CUDA_FA_QUANTS` 포함), 모델 파일 sha256, Python·패키지 버전, 이 저장소 커밋, 디스크 여유가 들어간다.
+- `check FAILED`면 그 위의 `error:` 줄을 읽는다 (문제 해결 절 참고). 다른 GPU 프로세스가 있으면 실패한다.
+
+## 5단계: 과제 만들기 `gen-tasks` (모델 3개)
+```bash
+$ .venv/bin/python -m memcliff gen-tasks --model-id llama31-8b-q4km --binary $BIN --models $MODELS
+$ .venv/bin/python -m memcliff gen-tasks --model-id llama31-8b-q8   --binary $BIN --models $MODELS
+$ .venv/bin/python -m memcliff gen-tasks --model-id gemma3-12b-q4km --binary $BIN --models $MODELS
+$ cat tasks/*/manifest.json
+```
+- 그 모델의 토크나이저로 문서 길이를 맞추려고 서버를 잠깐 켠다 (답은 만들지 않음).
+- `llama31-8b-q4km`은 S1·S2·S3·S3c·S4·S6 (S6에 `data/logs/openssh.log` 필요), 나머지 둘은 S1·S2·S3를 만든다. 시나리오마다 `tasks/<모델>/<S?>.jsonl: 200 tasks` 줄이 나온다.
+- 끊기면 같은 명령을 다시 실행한다. 다 만든 시나리오 파일은 그대로 두고 나머지만 만든다.
+- **`--lengths`·`--reps`는 쓰지 않는다** (집 확인용). 본 실험 명령은 전체 격자(길이 8 × 위치 5 × 반복 5)가 없으면 실행을 거부한다.
+
+## 6단계: 짧은 시험 실행 `dry-run --capture-fallback`
+```bash
+$ .venv/bin/python -m memcliff dry-run --binary $BIN --models $MODELS --capture-fallback
+```
+- C1 모델, KV 6조건 × S1~S3 × 길이 2K·8K × 위치 0.5 × 반복 0 = 36회, 그리고 대체 경고를 일부러 내는 `q5_1-q5_1` 한 조건(6회).
+- 기대하는 요약표: 6조건 모두 `status ok`, `valid 6/6`, `invalid 0`, `K/V in log`가 조건과 같음(예: `q4_0/f16`), `fallback no`.
+- 그 아래 `--capture-fallback (C1 q5_1-q5_1)` 부분에 **대체 경고 줄**이 나온다 (예: `... no FlashAttention vector kernel compiled for K/V types q5_1-q5_1, converting K and V to f16 instead (slow) ...`). 이 줄이 본 실험의 대체 경고 감지를 좁히는 데 쓰인다.
+- 섞은 조건(`q4_0-f16`, `f16-q4_0`, `q8_0-q4_0`)이 `kv_mismatch`면 빌드에 그 조합이 빠진 것이다 → 3단계를 `--clean`으로 다시.
+- 결과: `results/run1/dry_run/`.
+
+## 7단계: 베끼기 능력 확인 `copy-check`
+```bash
+$ .venv/bin/python -m memcliff copy-check --binary $BIN --models $MODELS
+```
+- C1, f16-f16, 길이 2K, S1·S2·S3·S3c × 위치 5 × 반복 5 = 100회.
+- 기대: 종류마다 `25/25`(또는 `24/25`) `pass`, 마지막에 `copy check PASSED`.
+- **S3가 FAIL이면 멈춘다.** 해시 길이를 다시 정해야 한다 (설계 6-5). 그대로 8단계로 결과를 보낸다.
+
+## 8단계: 결과를 집으로 보내 확인 (여기서 멈춤)
+```bash
+$ .venv/bin/python -m memcliff bundle --with-tasks
+```
+- `memcliff_run1.tar.gz`와 sha256이 나온다. `--with-tasks`는 과제 파일까지 넣는다 (집에서 채점할 때 필요; **처음 한 번만**, 과제는 바뀌지 않는다).
+- 집 컴퓨터로 복사한다 (예: 집에서 `scp <id>@<서버>:~/memory-cliff/memcliff_run1.tar.gz .`, 또는 학교 클라우드). 집에서 `sha256sum memcliff_run1.tar.gz`가 서버에서 나온 값과 같은지 확인한다.
+- 집에서 할 일: dry-run·copy-check 결과 확인, 대체 경고 줄로 `FALLBACK_RE`를 좁혀 커밋(사전 등록 변경 기록에 적음), 필요하면 해시 길이 재결정.
+- 집에서 "진행"이 나오면 서버에서:
+```bash
+$ git pull
+$ .venv/bin/python -m pytest -q
+$ .venv/bin/python -m memcliff check --binary $BIN --models $MODELS   # 바뀐 커밋으로 env.json 다시 기록
+```
+  `git pull`로 과제 생성 코드가 바뀐 경우에만 5단계를 `--force`로 다시 한다 (집에서 알려 줌).
+
+## 9단계: 본 실행 `run --phase 1` … `6`
+사전 등록(`docs/preregistration.md`)이 커밋돼 있고 바뀌지 않았을 때만 실행된다. 단계는 설계 6-1-1 순서이고, GPU 시간이 모자라면 뒤에서부터 뺀다.
+
+| 단계 | 내용 | 시도 수 | 어림 시간 (4090급 기준, 3090은 조금 더) |
+| --- | --- | --- | --- |
+| 1 | C1 f16-f16 → q8_0-q8_0 → q4_0-q4_0 × S1·S2·S3·S3c | 2,400 | 약 10~12시간 |
+| 2 | C1 q4_0-f16 → f16-q4_0 → q8_0-q4_0 × S1~S3 | 1,800 | 약 8~9시간 |
+| 3 | C1 기본 3조건 × S6 (로그) | 600 | 약 4~6시간 |
+| 4 | C3 Gemma 기본 3조건 × S1~S3 | 1,800 | 약 11~13시간 |
+| 5 | C2 Llama 8비트 기본 3조건 × S1~S3 | 1,800 | 약 8~9시간 |
+| 6 | C1 기본 3조건 × S4 (닮은꼴) | 600 | 약 4~6시간 |
+
+tmux 안에서:
+```bash
+$ tmux new -s memcliff
+$ .venv/bin/python -m memcliff run --phase 1 --binary $BIN --models $MODELS 2>&1 | tee -a results/run1/console_phase1.log
+```
+(나갈 때 `Ctrl-b d`, 다시 볼 때 `tmux attach -t memcliff`.) tmux가 없으면:
+```bash
+$ nohup .venv/bin/python -m memcliff run --phase 1 --binary $BIN --models $MODELS >> results/run1/console_phase1.log 2>&1 &
+$ tail -f results/run1/console_phase1.log      # 보기만; Ctrl-C는 tail만 멈춘다
+```
+
+화면에 나오는 것:
+- 조건마다 `[C1 f16-f16] 800 of 800 trials to run` → `starting llama-server f16-f16 ctx 131072` → 10회마다 `trial 10/800, 3.2 min` → `[C1 f16-f16] ok (ctx 131072, ...)`.
+- 끝에 요약표 (`status`, `ctx`, `valid`, `invalid`, `K/V in log`, `fallback`, `oom_lengths`, 서버 로그 경로).
+- 조건마다 `results/run1/phase1/status.jsonl`에 한 줄: `{"phase": 1, "combo": "C1", "kv": "f16-f16", "status": "ok", "ctx_used": 131072, "oom_lengths": [], "shared_gpu": false, "log": "...", "ts": "..."}`.
+
+**메모리 부족은 실패가 아니다.** 서버가 최대 길이 131,072로 켜지지 않으면 100,352 → 67,584 → … 로 한 단계씩 줄여 다시 켜고, 들어가는 길이까지만 잰다. 못 잰 길이는 `oom_lengths`에 남고 분석에서 "메모리 부족" 칸이 된다.
+- 24 GB 카드에서 **C2(Llama 8B Q8_0 가중치) f16-f16은 128K 단계가 들어가지 않을 것으로 예상**한다. 96K 단계(ctx 100,352)로 내려가고 `oom_lengths: [129024]`가 기록되면 **예상대로이고 정상**이다.
+- **C1 f16-f16의 128K는 아슬아슬하다** (가중치 약 4.9 GB + KV 캐시 16 GiB + 계산 버퍼). 들어가지 않아도 같은 방식으로 기록된다.
+- 실행 중 서버가 메모리 부족으로 죽으면 한 단계 작은 크기로 다시 켜서 남은 시도를 잇는다.
+
+매일 아침(또는 단계가 끝날 때마다) 결과를 묶어 집으로 보낸다:
+```bash
+$ .venv/bin/python -m memcliff bundle          # 과제 파일은 8단계에서 이미 보냈으므로 --with-tasks 없이
+```
+
+단계 2~6도 같은 방식: `run --phase 2`, `run --phase 3`, …
+
+## 10단계: 메모리 곡선 `memory-curve`
+설계 6-1-1의 7번: 각 조합을 처음 돌리는 무렵에 함께 한다 (C1은 단계 1 뒤, C3은 단계 4 뒤, C2는 단계 5 뒤). 조합당 약 20~30분. GPU를 혼자 쓸 때만 실행된다.
+```bash
+$ .venv/bin/python -m memcliff memory-curve --combo C1 --binary $BIN --models $MODELS
+$ .venv/bin/python -m memcliff memory-curve --combo C3 --binary $BIN --models $MODELS
+$ .venv/bin/python -m memcliff memory-curve --combo C2 --binary $BIN --models $MODELS
+```
+- C1은 KV 6조건, C2·C3은 3조건 × 서버 최대 길이 4,096 · 16,384 · 32,768 · 65,536 · 98,304 · 131,072.
+- 기대: 표 (`kv`, `ctx`, `status`, `idle MiB`, `loaded MiB`, `KV MiB`, `compute MiB`). 큰 ctx에서 `oom`은 정상이다. 결과: `results/run1/memory/<조합>.jsonl`.
+- 같은 조합을 다시 재려면 기존 파일을 옮긴 뒤 실행한다 (덮어쓰지 않으려고 실행을 거부함).
+
+## 11단계: 재현성 확인 `rerun-subset` (마지막)
+```bash
+$ .venv/bin/python -m memcliff rerun-subset --binary $BIN --models $MODELS 2>&1 | tee -a results/run1/console_rerun.log
+```
+C1 f16-f16·q4_0-q4_0 × S1~S3 × 반복 0 × 모든 위치·길이 = 240회 → `results/run1/rerun/`. 약 1시간.
+
+## 12단계: 마지막 묶기와 복사
+```bash
+$ .venv/bin/python -m memcliff bundle
+```
+`memcliff_run1.tar.gz`를 집으로 복사하고 sha256을 비교한다. 서버의 `results/`, `tasks/`, 모델은 분석이 끝날 때까지 지우지 않는다.
+
+---
+
+## 중단된 뒤 이어서 하기
+- **같은 명령을 다시 실행하면 된다.** 이미 기록된 시도는 건너뛰고, 요청 실패로 기록된 시도는 다시 돌린다. 결과 파일 마지막 줄이 쓰다 만 상태여도 그 시도만 다시 한다.
+- 모든 시도가 기록된 조건은 `all ... trials already recorded; skipped`로 넘어간다.
+- `Ctrl-C`로 멈추면 서버도 함께 꺼진다 (`interrupted; run the same command again to resume`).
+- 터미널이 강제로 끊겨 llama-server가 남았는지 확인: `pgrep -u $USER -fa llama-server`. 남았으면 `pkill -u $USER -f llama-server`.
+- `status.jsonl`에는 실행할 때마다 줄이 붙는다. 분석은 조건마다 마지막 줄을 쓴다.
+
+## 문제 해결
+**메모리 부족 (`status: "oom"` 또는 `oom_lengths`)**
+- 위 9단계 설명대로 예상된 경우(C2 f16-f16의 128K 등)면 그대로 둔다.
+- 모든 크기에서 `oom`이면 다른 프로세스가 GPU를 쓰는지 `nvidia-smi`로 본다. 남은 llama-server가 있으면 `pkill -u $USER -f llama-server` 뒤 같은 명령을 다시 실행한다.
+
+**`kv_mismatch`**
+- `status.jsonl`의 `detail`과 `log`(서버 로그 경로)를 본다.
+  - `requested K/V q4_0-f16, log shows K=f16 ...` 또는 `fallback warning ...`: 빌드에 그 K/V 조합이 빠졌거나 다른 빌드를 쓰고 있다. `check`를 다시 실행해 `GGML_CUDA_FA_QUANTS` 문제가 나오면 `scripts/build_llamacpp.sh --clean`으로 다시 빌드한다.
+  - 대체 경고가 아닌 줄이 잘못 걸린 것 같으면 서버에서 고치지 말고 로그를 집으로 보낸다.
+- 그 조건은 무효로 처리되고 다음 조건으로 넘어간다. 원인을 고친 뒤 같은 `run` 명령을 다시 실행한다.
+
+**GPU를 다른 사람이 쓰고 있음**
+- `check`가 `other processes are using the GPU: python (pid ..., ... MiB)`로 실패한다. `nvidia-smi`로 확인하고 주인에게 문의하거나 끝날 때까지 기다린다.
+- 어쩔 수 없을 때만 `check --allow-shared`. `run`은 멈추지 않고 조건마다 `shared_gpu: true`로 기록한다 (정확도는 쓰고 속도·메모리는 따로 표시). `memory-curve`는 혼자 쓸 때만 실행된다.
+
+**빌드 실패**
+- `nvcc ... not found`: 0단계 (선배에게 CUDA 툴킷 부탁, 또는 Miniforge 환경을 켠 뒤 다시).
+- `unsupported GNU version` (gcc가 nvcc보다 새 버전): Miniforge 환경에 `gxx=12`를 넣고 다시 빌드, 또는 `scripts/build_llamacpp.sh -- -DCMAKE_CUDA_HOST_COMPILER=<맞는 g++ 경로>`.
+- `Could not find CUDAToolkit` (conda의 nvcc를 쓸 때): `scripts/build_llamacpp.sh -- -DCUDAToolkit_ROOT=$CONDA_PREFIX`.
+- `No space left on device`: `df -h ~` 확인, 정리 후 다시.
+- 그 밖: 빌드 출력의 첫 `error` 줄을 집으로 보낸다. llama.cpp 태그는 바꾸지 않는다.
+
+**그 밖의 오류**
+- `port 8090 is already in use`: 남은 llama-server를 끄거나(`pkill -u $USER -f llama-server`) `--port 8091`.
+- `status: "error"`: `detail`과 `log`의 서버 로그 끝부분을 본다. 같은 명령을 다시 실행하면 남은 시도를 잇는다. 되풀이되면 로그를 집으로 보낸다.
+- `tasks/... not found` 또는 `... tasks this command needs are not in ...`: 5단계를 (그 모델에 대해) 다시 한다.
+- `docs/preregistration.md is not committed ...`: 서버에서 이 파일을 고쳤거나 저장소가 덜 받아졌다. `git status`로 확인하고 `git checkout -- docs/preregistration.md`로 되돌린 뒤 `git pull`.
+- `check`가 `llama.cpp source ... is at ..., expected b12342`: `scripts/build_llamacpp.sh`로 다시 빌드한다.

@@ -178,7 +178,8 @@ def _kv_status(info: LogInfo, kv: KVSpec) -> str:
 
 
 def _warm_and_read(server: LlamaServer, info: LogInfo, kv: KVSpec, port: int,
-                   post: Callable, sleep: Callable[[float], None]) -> tuple[int, LogInfo, str]:
+                   post: Callable, sleep: Callable[[float], None],
+                   read_used: Callable[[], int]) -> tuple[int, LogInfo, str]:
     """Check K/V types, run one tiny completion, re-check, then read GPU memory.
 
     The warm-up matters twice: some CUDA allocations (cuBLAS workspace, graphs, pools)
@@ -196,7 +197,7 @@ def _warm_and_read(server: LlamaServer, info: LogInfo, kv: KVSpec, port: int,
     for i in range(LOADED_READINGS):
         if i:
             sleep(LOADED_READING_GAP_S)
-        readings.append(_used_mib())
+        readings.append(read_used())
     return max(readings), info, status
 
 
@@ -204,16 +205,21 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
                          ctxs: Iterable[int], out_path: Path, *,
                          feats: ServerFeatures | None = None, port: int = 8090,
                          log_dir: Path | None = None, post: Callable = requests.post,
-                         sleep: Callable[[float], None] = time.sleep) -> list[MemPoint]:
+                         sleep: Callable[[float], None] = time.sleep,
+                         used_mib: Callable[[], int] | None = None) -> list[MemPoint]:
     """Start the server for each kv × ctx and record GPU memory; appends JSON lines to out_path.
 
     Status: "ok"; "kv_mismatch" (K/V types differ from `kv` or a fallback warning was logged,
     at startup or after warm-up — the measured MiB values are kept but describe the
     configuration llama.cpp actually used); "oom"; "error" (start failure, unparsable log or
     failed warm-up request — MiB values 0.0, loaded_mib = idle_mib).
+
+    `used_mib` replaces the nvidia-smi GPU-memory reading; only for sanity runs on a
+    machine without an NVIDIA GPU (the MiB columns are then meaningless).
     """
     if feats is None:
         feats = probe_features(binary)
+    read_used = used_mib if used_mib is not None else _used_mib
     out_path = Path(out_path)
     log_dir = Path(log_dir) if log_dir is not None else out_path.parent / "memory_logs"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -222,12 +228,13 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
     with open(out_path, "a") as out:
         for kv in kvs:
             for ctx in ctxs:
-                idle = _used_mib()
+                idle = read_used()
                 cmd = server_command(binary, model_path, kv, ctx, port, feats)
                 server = LlamaServer(cmd, log_dir / f"{combo}_{kv.label}_{ctx}.log", port)
                 try:
                     info = server.start()
-                    loaded, info, status = _warm_and_read(server, info, kv, port, post, sleep)
+                    loaded, info, status = _warm_and_read(server, info, kv, port, post, sleep,
+                                                          read_used)
                     point = MemPoint(combo, kv.label, ctx, idle, loaded,
                                      info.kv_mib, info.compute_mib, status)
                 except ServerOOM:

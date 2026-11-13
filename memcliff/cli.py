@@ -1,0 +1,1125 @@
+"""Command line: ``python -m memcliff <command>``, run from the repository root.
+
+Commands, in the order docs/runbook.md uses them:
+
+  check         record the environment in results/<run_id>/env.json. Fails on a missing
+                binary/model/essays, a CUDA build without the needed FlashAttention K/V
+                combinations, a llama.cpp checkout other than LLAMA_CPP_VERSION, or other
+                processes on the GPU (unless --allow-shared)
+  gen-tasks     tasks/<model_id>/<scenario>.jsonl + manifest.json (file -> sha256), built
+                with the model's own tokenizer through a short-lived llama-server
+  dry-run       C1, every KV condition, S1-S3, lengths 2048/8192, depth 0.5, rep 0
+                (36 trials); --capture-fallback adds q5_1-q5_1 to capture the FlashAttention
+                fallback warning of the build
+  copy-check    design 6-5: C1 f16-f16, 2048 tokens, S1/S2/S3/S3c x 5 depths x 5 reps;
+                passes if every scenario has >= 24 of 25 correct
+  run           one phase of design 6-1-1 (config.PHASES); refuses unless
+                docs/preregistration.md is committed and unchanged
+  rerun-subset  design 6-5 reproducibility: C1 f16-f16 and q4_0-q4_0 x S1-S3 x rep 0
+                (240 trials)
+  memory-curve  design 6-4 memory curve for one combo (needs nvidia-smi)
+  bundle        memcliff_<run_id>.tar.gz of results/<run_id> and tasks/*/manifest.json
+
+One condition (dry-run, copy-check, run, rerun-subset): note other GPU processes ->
+sample GPU memory (when nvidia-smi exists) -> start llama-server down
+config.ctx_ladder() while it is out of memory -> check the K/V types in its log ->
+run the pending trials that fit that server, re-checking the log after the first
+answer (llama.cpp prints the CUDA K/V fallback warning only at the first kernel call)
+and at the end -> stop -> append one line to <job>/status.jsonl:
+
+  {"phase", "combo", "kv", "status": "ok"|"oom"|"kv_mismatch"|"error", "ctx_used",
+   "oom_lengths": [...], "shared_gpu", "log", "ts"}   (+ "detail" when not ok)
+
+"ok" means the trials that fit a server were run; "oom" that no server could start at
+any size. "oom_lengths" are the document lengths left unmeasured for lack of memory,
+at start or because the server died out of memory mid-run (it is then restarted one
+ladder step smaller for the trials that still fit). "ctx_used" is the size of the last
+server. A condition whose trials are all recorded already is skipped without a line;
+trials recorded as request failures are retried by the next invocation.
+
+Results layout, results/<run_id>/: env.json; <job>/answers_<combo>_<kv>.jsonl,
+<job>/status.jsonl, <job>/server_logs/, <job>/gpu/<combo>_<kv>.csv for <job> =
+phase<N> | dry_run | copy_check | rerun; memory/<combo>.jsonl and memory/logs/.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.metadata
+import json
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Iterable, Sequence
+
+import requests
+
+from memcliff import memory
+from memcliff.config import (
+    COMBOS, CTX_HEADROOM, DEPTHS, LENGTHS, MEMORY_CURVE_CTXS, PHASES, REPS, Combo, KVSpec,
+    Scenario, ctx_ladder, lengths_for_ctx, trial_key,
+)
+from memcliff.haystack import load_corpus
+from memcliff.memory import GpuSampler, measure_memory_curve
+from memcliff.runner import RunAborted, completed_keys, run_condition
+from memcliff.scoring import score
+from memcliff.server import (
+    FALLBACK_RE, KVMismatch, LlamaServer, LogParseError, ServerFeatures, ServerOOM,
+    ServerStartError, _is_oom, check_kv, parse_server_log, probe_features, server_command,
+)
+from memcliff.tasks import Task, build_tasks, read_tasks, write_tasks
+from memcliff.tokenizer import ServerTokenizer
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PREREG = "docs/preregistration.md"
+LLAMA_CPP_VERSION_FILE = Path(__file__).resolve().parent / "LLAMA_CPP_VERSION"
+DEFAULT_BINARY = "~/llama.cpp/build/bin/llama-server"
+DEFAULT_MODELS = "~/models"
+DEFAULT_PORT = 8090
+MANIFEST = "manifest.json"
+
+# FlashAttention K/V combinations the CUDA build must contain (design 6-5)
+REQUIRED_FA_QUANTS = ("f16-f16", "q8_0-q8_0", "q4_0-q4_0", "q4_0-f16", "f16-q4_0", "q8_0-q4_0")
+KV_TYPES = frozenset({"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"})
+F16 = KVSpec("f16", "f16")
+Q4 = KVSpec("q4_0", "q4_0")
+CAPTURE_KV = KVSpec("q5_1", "q5_1")   # not in the build's FA list: provokes the fallback warning
+
+BASIC = (Scenario.S1, Scenario.S2, Scenario.S3)
+DRY_RUN_LENGTHS = (2048, 8192)
+DRY_RUN_DEPTH_IDX = 2                  # DEPTHS[2] == 0.5
+COPY_CHECK_SCENARIOS = (Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S3C)
+COPY_CHECK_LENGTH = 2048
+COPY_CHECK_MIN_CORRECT = 24            # of 25 trials per scenario
+RERUN_KVS = (F16, Q4)
+GEN_TASKS_CTX = 4096                   # gen-tasks only tokenizes; ctx does not limit /tokenize
+DEFAULT_LOG_LINES = 20_000             # S6 documents use consecutive lines from line `rep`
+PROGRESS_EVERY = 10
+PACKAGES = ("requests", "numpy", "pandas", "scipy", "matplotlib", "pytest", "requests-mock")
+BUILD_OPTIONS = ("GGML_CUDA", "GGML_CUDA_FA_QUANTS", "CMAKE_BUILD_TYPE",
+                 "CMAKE_CUDA_ARCHITECTURES", "CMAKE_CUDA_COMPILER", "LLAMA_CURL")
+
+Cell = tuple  # (Scenario, length, depth_idx, rep)
+
+
+class SetupError(RuntimeError):
+    """Missing or inconsistent inputs (binary, model, tasks): stops the whole command."""
+
+
+# ---------------------------------------------------------------- small helpers
+def _say(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def _warn(msg: str) -> None:
+    print(f"warning: {msg}", file=sys.stderr, flush=True)
+
+
+def _err(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr, flush=True)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _fresh_path(path: Path) -> Path:
+    """`path`, or `<stem>.<n><suffix>` with the first n not taken (keeps earlier files)."""
+    n = 0
+    candidate = path
+    while candidate.exists():
+        n += 1
+        candidate = path.with_name(f"{path.stem}.{n}{path.suffix}")
+    return candidate
+
+
+def _append_jsonl(path: Path, record: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    """Records of a JSON-lines file; unreadable lines (a cut-off write) are skipped."""
+    if not Path(path).exists():
+        return []
+    out = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out
+
+
+def _last_records(path: Path) -> dict[str, dict]:
+    """trial key -> its last record (a retried trial has several; the last one counts)."""
+    return {rec["trial"]: rec for rec in _read_jsonl(path) if "trial" in rec}
+
+
+def _trial(combo: Combo, kv: KVSpec, t: Task) -> str:
+    return trial_key(combo.id, kv.label, t.scenario, t.length, t.depth_idx, t.rep)
+
+
+def _cells(scenarios: Iterable, lengths: Iterable[int], depth_idxs: Iterable[int],
+           reps: Iterable[int]) -> frozenset:
+    lengths, depth_idxs, reps = tuple(lengths), tuple(depth_idxs), tuple(reps)
+    return frozenset((Scenario(s), n, d, r) for s in scenarios for n in lengths
+                     for d in depth_idxs for r in reps)
+
+
+def _cell(t: Task) -> Cell:
+    return (t.scenario, t.length, t.depth_idx, t.rep)
+
+
+def _describe_procs(procs: Sequence[tuple[int, str, int]]) -> str:
+    return ", ".join(f"{name} (pid {pid}, {mib} MiB)" for pid, name, mib in procs)
+
+
+def _combo_kvs(combo_id: str) -> tuple[KVSpec, ...]:
+    """KV conditions of all phases of a combo, in phase order, without repeats."""
+    return tuple(dict.fromkeys(kv for p in PHASES if p.combo_id == combo_id for kv in p.kvs))
+
+
+def _model_scenarios(model_id: str) -> tuple[Scenario, ...]:
+    """Scenarios of every phase whose combo uses this model, in Scenario order."""
+    used = {sc for p in PHASES if COMBOS[p.combo_id].model.id == model_id for sc in p.scenarios}
+    return tuple(sc for sc in Scenario if sc in used)
+
+
+def load_log_lines(path: Path, max_lines: int | None = None) -> list[str]:
+    """Non-blank lines of a log file (line endings stripped), at most `max_lines`."""
+    lines: list[str] = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.rstrip("\r\n")
+            if line.strip():
+                lines.append(line)
+                if max_lines is not None and len(lines) >= max_lines:
+                    break
+    return lines
+
+
+# ---------------------------------------------------------------- git / preregistration
+def _git(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(["git", "-C", str(cwd or REPO_ROOT), *args],
+                              capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_out(*args: str, cwd: Path | None = None) -> str | None:
+    r = _git(*args, cwd=cwd)
+    return r.stdout.strip() if r is not None and r.returncode == 0 else None
+
+
+def _preregistration_committed() -> bool:
+    """docs/preregistration.md is in HEAD and neither index nor working tree differ from it."""
+    in_head = _git("cat-file", "-e", f"HEAD:{PREREG}")
+    if in_head is None or in_head.returncode != 0:
+        return False
+    same = _git("diff", "--quiet", "HEAD", "--", PREREG)
+    return same is not None and same.returncode == 0
+
+
+def _require_prereg() -> bool:
+    if _preregistration_committed():
+        return True
+    _err(f"{PREREG} is not committed, or differs from the committed version: the "
+         f"preregistration must be committed before any experiment run "
+         f"(git add {PREREG} && git commit)")
+    return False
+
+
+# ---------------------------------------------------------------- inputs
+def _require_binary(binary: Path) -> None:
+    if not (binary.is_file() and os.access(binary, os.X_OK)):
+        raise SetupError(f"llama-server not found or not executable: {binary} "
+                         "(build it with scripts/build_llamacpp.sh, or pass --binary)")
+
+
+def _require_file(path: Path, what: str) -> None:
+    if not path.is_file():
+        raise SetupError(f"{what} not found: {path}")
+
+
+def _probe(binary: Path) -> ServerFeatures:
+    try:
+        return probe_features(binary)
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        raise SetupError(f"cannot read `{binary} --help`: {e}") from None
+
+
+def _model_path(args: argparse.Namespace, combo: Combo) -> Path:
+    if args.model_path:
+        return Path(args.model_path).expanduser()
+    return Path(args.models).expanduser() / combo.model.gguf_file
+
+
+def _port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def _port_busy_message(port: int) -> str:
+    return (f"port {port} is already in use (a llama-server left running? "
+            "`pkill -f llama-server`, or pass --port)")
+
+
+def _write_manifest(model_dir: Path) -> dict[str, str]:
+    manifest = {p.name: _sha256_file(p) for p in sorted(model_dir.glob("*.jsonl"))}
+    (model_dir / MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    return manifest
+
+
+# ---------------------------------------------------------------- jobs
+@dataclass
+class Job:
+    """One results folder (phase<N>, dry_run, copy_check, rerun) and the grid cells it runs."""
+    name: str
+    phase: int | str          # "phase" value written to status.jsonl
+    combo: Combo
+    scenarios: tuple[Scenario, ...]
+    cells: frozenset          # exactly the (scenario, length, depth_idx, rep) cells to run
+    out_dir: Path
+    tasks_dir: Path
+    binary: Path
+    model_path: Path
+    port: int
+    _tasks: list[Task] | None = field(default=None, repr=False)
+    _feats: ServerFeatures | None = field(default=None, repr=False)
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def status_path(self) -> Path:
+        return self.out_dir / "status.jsonl"
+
+    def answers_path(self, kv: KVSpec) -> Path:
+        return self.out_dir / f"answers_{self.combo.id}_{kv.label}.jsonl"
+
+    def check_inputs(self) -> None:
+        _require_binary(self.binary)
+        _require_file(self.model_path, "model file")
+
+    def tasks(self) -> list[Task]:
+        """The job's tasks, sorted by (length, scenario, depth, rep): shorter documents of
+        every scenario finish first if the run is cut short."""
+        if self._tasks is None:
+            self._tasks = _load_job_tasks(self)
+        return self._tasks
+
+    def feats(self) -> ServerFeatures:
+        if self._feats is None:
+            self._feats = _probe(self.binary)
+        return self._feats
+
+
+def _load_job_tasks(job: Job) -> list[Task]:
+    model_dir = job.tasks_dir / job.combo.model.id
+    manifest_path = model_dir / MANIFEST
+    hint = f"run `python -m memcliff gen-tasks --model-id {job.combo.model.id} ...` first"
+    if not manifest_path.exists():
+        raise SetupError(f"{manifest_path} not found: {hint}")
+    manifest = json.loads(manifest_path.read_text())
+    tasks: list[Task] = []
+    for sc in job.scenarios:
+        path = model_dir / f"{sc.value}.jsonl"
+        if not path.exists():
+            raise SetupError(f"{path} not found: {hint}")
+        if manifest.get(path.name) != _sha256_file(path):
+            raise SetupError(f"{path} does not match its sha256 in {manifest_path}; "
+                             "rebuild it with gen-tasks --force")
+        tasks += [t for t in read_tasks(path) if _cell(t) in job.cells]
+    missing = job.cells - {_cell(t) for t in tasks}
+    if missing:
+        sc, n, d, r = sorted(missing)[0]
+        raise SetupError(f"{len(missing)} of the {len(job.cells)} tasks this command needs are "
+                         f"not in {model_dir} (e.g. {sc.value} length {n} depth_idx {d} rep {r}); "
+                         "were they built with fewer --lengths/--reps? Rebuild with gen-tasks")
+    order = {sc: i for i, sc in enumerate(job.scenarios)}
+    tasks.sort(key=lambda t: (t.length, order[t.scenario], t.depth_idx, t.rep))
+    return tasks
+
+
+def _make_job(args: argparse.Namespace, name: str, phase: int | str, combo: Combo,
+              scenarios: Sequence[Scenario], cells: frozenset) -> Job:
+    return Job(name=name, phase=phase, combo=combo, scenarios=tuple(scenarios), cells=cells,
+               out_dir=Path(args.results_dir) / args.run_id / name,
+               tasks_dir=Path(args.tasks_dir), binary=Path(args.binary).expanduser(),
+               model_path=_model_path(args, combo), port=args.port)
+
+
+# ---------------------------------------------------------------- one condition
+def _start_with_ladder(start: Callable[[int], object],
+                       ladder: Sequence[int] | None = None) -> dict:
+    """Call `start(ctx)` for each ctx of `ladder` (default config.ctx_ladder(), largest
+    first), moving down while it raises ServerOOM; other errors propagate.
+
+    Returns {"status": "ok", "ctx_used", "oom_lengths": LENGTHS that do not fit ctx_used,
+    "server": what start returned}, or {"status": "oom", "ctx_used": None,
+    "oom_lengths": all LENGTHS, "server": None} when every step is out of memory."""
+    for ctx in (ctx_ladder() if ladder is None else ladder):
+        try:
+            server = start(ctx)
+        except ServerOOM:
+            _say(f"    out of memory at ctx {ctx}; trying the next smaller size")
+            continue
+        fits = set(lengths_for_ctx(ctx))
+        return {"status": "ok", "ctx_used": ctx,
+                "oom_lengths": [n for n in LENGTHS if n not in fits], "server": server}
+    return {"status": "oom", "ctx_used": None, "oom_lengths": list(LENGTHS), "server": None}
+
+
+def _other_gpu_processes() -> list[tuple[int, str, int]]:
+    """Other compute processes on the GPU; [] without nvidia-smi."""
+    if not memory.nvidia_smi_available():
+        return []
+    try:
+        return memory.other_gpu_processes(own_pids={os.getpid()})
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        _warn(f"could not list GPU processes: {e}")
+        return []
+
+
+def _start_server(job: Job, kv: KVSpec, ctx: int, feats: ServerFeatures,
+                  logs: list[Path]) -> tuple[LlamaServer, object]:
+    if not _port_free(job.port):
+        raise ServerStartError(_port_busy_message(job.port))
+    log = _fresh_path(job.out_dir / "server_logs" / f"{job.combo.id}_{kv.label}_ctx{ctx}.log")
+    logs.append(log)
+    srv = LlamaServer(server_command(job.binary, job.model_path, kv, ctx, job.port, feats),
+                      log, job.port)
+    _say(f"    starting llama-server {kv.label} ctx {ctx}")
+    info = srv.start()
+    return srv, info
+
+
+def _progress_post(label: str, total: int, post: Callable = requests.post) -> Callable:
+    sent = 0
+    t0 = time.monotonic()
+
+    def wrapped(*args, **kwargs):
+        nonlocal sent
+        sent += 1
+        if sent == 1 or sent % PROGRESS_EVERY == 0 or sent == total:
+            _say(f"    [{label}] trial {sent}/{total}, {(time.monotonic() - t0) / 60:.1f} min")
+        return post(*args, **kwargs)
+    return wrapped
+
+
+def _fits(t: Task, ctx: int) -> bool:
+    return t.length + CTX_HEADROOM <= ctx
+
+
+def _fallback_lines(text: str) -> list[str]:
+    return [ln for ln in text.splitlines() if FALLBACK_RE.search(ln)]
+
+
+def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False) -> str:
+    """Run the job's not-yet-recorded trials for one KV condition, append its status line
+    (module docstring) and return the status.
+
+    `capture` (dry-run --capture-fallback): the K/V checks are skipped and the status line
+    gets "fallback_warning" instead."""
+    label = f"{combo.id} {kv.label}"
+    job.check_inputs()
+    tasks = job.tasks()
+    answers = job.answers_path(kv)
+    done = completed_keys(answers)
+    pending = [t for t in tasks if _trial(combo, kv, t) not in done]
+    if not pending:
+        _say(f"[{label}] all {len(tasks)} trials already recorded; skipped")
+        return "ok"
+    feats = job.feats()
+    _say(f"[{label}] {len(pending)} of {len(tasks)} trials to run")
+    before = _other_gpu_processes()
+    if before:
+        _warn(f"other processes on the GPU: {_describe_procs(before)} (recorded as shared_gpu)")
+    status, detail = "ok", None
+    ctx_used: int | None = None
+    fallback: bool | None = None
+    oom: set[int] = set()
+    logs: list[Path] = []
+    ladder: list[int] = list(ctx_ladder())
+    remaining = pending
+    sampler = None
+    if memory.nvidia_smi_available():
+        sampler = GpuSampler(_fresh_path(job.out_dir / "gpu" / f"{combo.id}_{kv.label}.csv"))
+    t0 = time.monotonic()
+    try:
+        if sampler is not None:
+            sampler.start()
+        while remaining:
+            steps = [c for c in ladder if any(_fits(t, c) for t in remaining)]
+            res = _start_with_ladder(lambda ctx: _start_server(job, kv, ctx, feats, logs), steps)
+            if res["ctx_used"] is None:
+                oom |= {t.length for t in remaining}
+                if ctx_used is None:
+                    status, detail = "oom", "out of memory at every server size"
+                break
+            srv, info = res["server"]
+            ctx_used = res["ctx_used"]
+            try:
+                started = len(srv.read_log())
+                if not capture:
+                    check_kv(info, kv)
+                run_now = [t for t in remaining if _fits(t, ctx_used)]
+                oom |= {t.length for t in remaining if not _fits(t, ctx_used)}
+                hook = None if capture else (lambda s=srv: check_kv(parse_server_log(s.read_log()), kv))
+                try:
+                    run_condition(job.base_url, run_now, combo.id, kv, answers,
+                                  post=_progress_post(label, len(run_now)), after_first=hook)
+                except RunAborted:
+                    if not _is_oom(srv.read_log()[started:]):
+                        raise
+                    done = completed_keys(answers)
+                    remaining = [t for t in run_now if _trial(combo, kv, t) not in done]
+                    ladder = [c for c in ctx_ladder() if c < ctx_used]
+                    _say(f"    llama-server ran out of memory during the run at ctx {ctx_used}; "
+                         "restarting one step smaller for the trials that still fit")
+                    continue
+                remaining = []
+                text = srv.read_log()
+                if capture:
+                    fallback = bool(_fallback_lines(text))
+                else:
+                    check_kv(parse_server_log(text), kv)  # anything logged during the run
+            finally:
+                srv.stop()
+    except KVMismatch as e:
+        status, detail = "kv_mismatch", str(e)
+    except (RunAborted, ServerStartError, LogParseError) as e:
+        status, detail = "error", str(e)
+    finally:
+        if sampler is not None:
+            sampler.stop()
+    after = _other_gpu_processes()
+    rec = {"phase": job.phase, "combo": combo.id, "kv": kv.label, "status": status,
+           "ctx_used": ctx_used, "oom_lengths": sorted(oom), "shared_gpu": bool(before or after),
+           "log": str(logs[-1]) if logs else None, "ts": _now()}
+    if capture:
+        rec["fallback_warning"] = fallback
+    if detail:
+        rec["detail"] = detail
+    _append_jsonl(job.status_path, rec)
+    extra = f", not measured (memory): {sorted(oom)}" if oom else ""
+    _say(f"[{label}] {status}{f': {detail}' if detail else ''} (ctx {ctx_used}{extra}, "
+         f"{(time.monotonic() - t0) / 60:.1f} min)")
+    return status
+
+
+def _status_rows(job: Job, recs: list[dict], capture_kv: KVSpec | None) -> tuple[list[list[str]], int]:
+    """Summary table rows and the number of problems (non-ok status or invalid trial)
+    among the regular (non-capture) conditions."""
+    rows, problems = [], 0
+    for rec in recs:
+        kv = _parse_kv(rec["kv"])
+        is_capture = capture_kv is not None and kv == capture_kv
+        last = _last_records(job.answers_path(kv))
+        keys = [_trial(job.combo, kv, t) for t in job.tasks()]
+        valid = sum(1 for k in keys if last.get(k, {}).get("valid"))
+        invalid = sum(1 for k in keys if k in last and not last[k].get("valid"))
+        seen, fb = "-", "-"
+        log = Path(rec["log"]) if rec.get("log") else None
+        if log is not None and log.exists():
+            text = log.read_text(errors="replace")
+            try:
+                info = parse_server_log(text)
+                seen = f"{info.k_type}/{info.v_type}"
+            except LogParseError:
+                pass
+            fb = "YES" if _fallback_lines(text) else "no"
+        if not is_capture:
+            problems += (rec["status"] != "ok") + invalid
+        rows.append([f"{rec['combo']} {rec['kv']}{' (capture)' if is_capture else ''}",
+                     rec["status"], str(rec.get("ctx_used") or "-"), f"{valid}/{len(keys)}",
+                     str(invalid), seen, fb, ",".join(map(str, rec.get("oom_lengths") or [])) or "-",
+                     str(log or "-")])
+    return rows, problems
+
+
+def _print_table(header: list[str], rows: list[list[str]]) -> None:
+    widths = [max(len(r[i]) for r in [header, *rows]) for i in range(len(header))]
+    for r in [header, *rows]:
+        _say("  " + "  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
+
+
+def _run_job(job: Job, kvs: Sequence[KVSpec], capture_kv: KVSpec | None = None,
+             strict: bool = False) -> int:
+    """Run the conditions in order; print a summary. Exit code 1 if a regular condition is
+    not "ok" (or, with `strict`, has invalid trials)."""
+    first_new = len(_read_jsonl(job.status_path))
+    statuses = [_run_one_condition(job.combo, kv, job) for kv in kvs]
+    if capture_kv is not None:
+        _run_one_condition(job.combo, capture_kv, job, capture=True)
+    recs = _read_jsonl(job.status_path)[first_new:]
+    rows, problems = _status_rows(job, recs, capture_kv) if recs else ([], 0)
+    if rows:
+        _say(f"\nsummary ({job.out_dir}):")
+        _print_table(["condition", "status", "ctx", "valid", "invalid", "K/V in log",
+                      "fallback", "oom_lengths", "log"], rows)
+    for rec in recs:
+        if capture_kv is not None and rec["kv"] == capture_kv.label:
+            _report_capture(rec)
+    failed = any(s != "ok" for s in statuses) or (strict and problems > 0)
+    return 1 if failed else 0
+
+
+def _report_capture(rec: dict) -> None:
+    log = Path(rec["log"]) if rec.get("log") else None
+    lines = _fallback_lines(log.read_text(errors="replace")) if log and log.exists() else []
+    _say(f"\n--capture-fallback ({rec['combo']} {rec['kv']}): status {rec['status']}, log {log}")
+    if lines:
+        _say("  fallback warning lines (send this log home; FALLBACK_RE is narrowed to them):")
+        for ln in lines:
+            _say(f"    {ln}")
+    else:
+        _say("  no line matched FALLBACK_RE (a CPU build, a build that has this K/V kernel, "
+             "or a changed warning text): send this log home")
+
+
+# ---------------------------------------------------------------- copy check
+def copy_check_table(tasks: Sequence[Task], records: dict[str, dict], combo_id: str,
+                     kv: KVSpec) -> dict[Scenario, tuple[int, int]]:
+    """scenario -> (correct, trials). A missing or invalid record counts as not correct."""
+    table: dict[Scenario, tuple[int, int]] = {}
+    for t in tasks:
+        rec = records.get(trial_key(combo_id, kv.label, t.scenario, t.length, t.depth_idx, t.rep))
+        ok = bool(rec and rec.get("valid")
+                  and score(t.scenario, t.answer, rec.get("output") or "", t.distractors).correct)
+        correct, n = table.get(t.scenario, (0, 0))
+        table[t.scenario] = (correct + ok, n + 1)
+    return table
+
+
+def copy_check_verdict(table: dict[Scenario, tuple[int, int]]) -> tuple[bool, list[str]]:
+    failed = [sc for sc, (correct, _) in table.items() if correct < COPY_CHECK_MIN_CORRECT]
+    if not failed:
+        return True, []
+    messages = [f"copy check FAILED for {', '.join(sc.value for sc in failed)} "
+                f"(fewer than {COPY_CHECK_MIN_CORRECT} of 25 correct)"]
+    if Scenario.S3 in failed:
+        messages.append("S3 (32-char hash) failed: stop here. The hash length must be re-decided "
+                        "before the main experiment (design 6-5); send the results home")
+    else:
+        messages.append("stop here and send the results home before the main experiment")
+    return False, messages
+
+
+# ---------------------------------------------------------------- commands
+def cmd_dry_run(args: argparse.Namespace) -> int:
+    combo = COMBOS["C1"]
+    kvs = args.kvs or _combo_kvs(combo.id)
+    cells = _cells(BASIC, DRY_RUN_LENGTHS, (DRY_RUN_DEPTH_IDX,), (0,))
+    job = _make_job(args, "dry_run", "dry_run", combo, BASIC, cells)
+    _say(f"dry-run: {combo.id} x {', '.join(kv.label for kv in kvs)} x S1-S3 x {DRY_RUN_LENGTHS} "
+         f"tokens, depth {DEPTHS[DRY_RUN_DEPTH_IDX]}, rep 0 ({len(cells) * len(kvs)} trials)")
+    return _run_job(job, kvs, capture_kv=CAPTURE_KV if args.capture_fallback else None,
+                    strict=True)
+
+
+def cmd_copy_check(args: argparse.Namespace) -> int:
+    combo = COMBOS["C1"]
+    cells = _cells(COPY_CHECK_SCENARIOS, (COPY_CHECK_LENGTH,), range(len(DEPTHS)), range(REPS))
+    job = _make_job(args, "copy_check", "copy_check", combo, COPY_CHECK_SCENARIOS, cells)
+    status = _run_one_condition(combo, F16, job)
+    table = copy_check_table(job.tasks(), _last_records(job.answers_path(F16)), combo.id, F16)
+    _say(f"\ncopy check ({combo.id} {F16.label}, {COPY_CHECK_LENGTH} tokens; "
+         f"pass = at least {COPY_CHECK_MIN_CORRECT} of 25 correct per scenario):")
+    for sc, (correct, n) in table.items():
+        mark = "pass" if correct >= COPY_CHECK_MIN_CORRECT else "FAIL"
+        _say(f"  {sc.value:<4} {correct:>3}/{n}  {mark}")
+    passed, messages = copy_check_verdict(table)
+    if status != "ok":
+        passed = False
+        messages.insert(0, f"the condition ended with status {status!r} (see {job.status_path})")
+    if passed:
+        _say("copy check PASSED")
+        return 0
+    for m in messages:
+        _err(m)
+    return 1
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    if not _require_prereg():
+        return 2
+    phase = next(p for p in PHASES if p.number == args.phase)
+    combo = COMBOS[phase.combo_id]
+    cells = _cells(phase.scenarios, LENGTHS, range(len(DEPTHS)), range(REPS))
+    job = _make_job(args, f"phase{phase.number}", phase.number, combo, phase.scenarios, cells)
+    _say(f"phase {phase.number}: {combo.id} ({combo.model.id}) x "
+         f"{', '.join(kv.label for kv in phase.kvs)} x {', '.join(s.value for s in phase.scenarios)}")
+    return _run_job(job, phase.kvs)
+
+
+def cmd_rerun_subset(args: argparse.Namespace) -> int:
+    if not _require_prereg():
+        return 2
+    combo = COMBOS["C1"]
+    cells = _cells(BASIC, LENGTHS, range(len(DEPTHS)), (0,))
+    job = _make_job(args, "rerun", "rerun", combo, BASIC, cells)
+    _say(f"rerun-subset: {combo.id} x {', '.join(kv.label for kv in RERUN_KVS)} x S1-S3 x rep 0 "
+         f"({len(cells) * len(RERUN_KVS)} trials)")
+    return _run_job(job, RERUN_KVS)
+
+
+def cmd_memory_curve(args: argparse.Namespace) -> int:
+    if not _require_prereg():
+        return 2
+    combo = COMBOS[args.combo]
+    has_gpu = memory.nvidia_smi_available()
+    if not has_gpu and not args.allow_no_gpu:
+        _err("memory-curve needs nvidia-smi (an NVIDIA GPU). --allow-no-gpu runs it with "
+             "every GPU reading 0, for a sanity run at home only")
+        return 2
+    others = _other_gpu_processes()
+    if others and not args.allow_shared:
+        _err(f"other processes are using the GPU: {_describe_procs(others)}. The memory curve "
+             "must run alone (stop them, or pass --allow-shared)")
+        return 2
+    out = Path(args.results_dir) / args.run_id / "memory" / f"{combo.id}.jsonl"
+    if out.exists():
+        _err(f"{out} exists; move it away to measure this combo again")
+        return 2
+    binary = Path(args.binary).expanduser()
+    _require_binary(binary)
+    model = _model_path(args, combo)
+    _require_file(model, "model file")
+    feats = _probe(binary)
+    if not _port_free(args.port):
+        raise SetupError(_port_busy_message(args.port))
+    kvs = _combo_kvs(combo.id)
+    _say(f"memory-curve: {combo.id} x {', '.join(kv.label for kv in kvs)} x ctx "
+         f"{', '.join(map(str, MEMORY_CURVE_CTXS))} -> {out}")
+    points = measure_memory_curve(binary, combo.id, model, kvs, MEMORY_CURVE_CTXS, out,
+                                  feats=feats, port=args.port, log_dir=out.parent / "logs" / combo.id,
+                                  used_mib=None if has_gpu else (lambda: 0))
+    rows = [[p.kv, str(p.ctx), p.status, str(p.idle_mib), str(p.loaded_mib),
+             f"{p.kv_mib:.0f}", f"{p.compute_mib:.0f}"] for p in points]
+    if rows:
+        _print_table(["kv", "ctx", "status", "idle MiB", "loaded MiB", "KV MiB", "compute MiB"], rows)
+    bad = [p for p in points if p.status in ("error", "kv_mismatch")]
+    return 1 if bad else 0
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    run_dir = Path(args.results_dir) / args.run_id
+    if not run_dir.is_dir():
+        _err(f"{run_dir} not found")
+        return 2
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"memcliff_{args.run_id}.tar.gz"
+    tasks_dir = Path(args.tasks_dir)
+    manifests = sorted(tasks_dir.glob(f"*/{MANIFEST}"))
+    task_files = sorted(tasks_dir.glob("*/*.jsonl")) if args.with_tasks else []
+    with tarfile.open(out, "w:gz") as tar:
+        tar.add(run_dir, arcname=f"results/{args.run_id}")
+        for f in manifests + task_files:
+            tar.add(f, arcname=f"tasks/{f.parent.name}/{f.name}")
+    _say(f"wrote {out} ({out.stat().st_size / 2**20:.1f} MiB, {len(manifests)} task manifests"
+         f"{f', {len(task_files)} task files' if task_files else ''})")
+    _say(f"sha256 {_sha256_file(out)}  (compare with `sha256sum {out.name}` after copying)")
+    return 0
+
+
+def cmd_gen_tasks(args: argparse.Namespace) -> int:
+    combo = next(c for c in COMBOS.values() if c.model.id == args.model_id)
+    scenarios = args.scenarios or _model_scenarios(args.model_id)
+    lengths = args.lengths or LENGTHS
+    if not 1 <= args.reps <= REPS:
+        _err(f"--reps must be 1..{REPS}")
+        return 2
+    model_dir = Path(args.tasks_dir) / args.model_id
+    todo = [sc for sc in scenarios
+            if args.force or not (model_dir / f"{sc.value}.jsonl").exists()]
+    for sc in scenarios:
+        if sc not in todo:
+            _say(f"{model_dir / f'{sc.value}.jsonl'} exists; kept (--force rebuilds it)")
+    if todo:
+        log_lines = None
+        if Scenario.S6 in todo:
+            log_path = Path(args.logs)
+            if not log_path.is_file():
+                raise SetupError(f"S6 needs a log file: {log_path} not found (run "
+                                 "scripts/fetch_data.sh logs, pass --logs PATH, or leave S6 "
+                                 "out with --scenarios)")
+            log_lines = load_log_lines(log_path, args.log_lines)
+            if not log_lines:
+                raise SetupError(f"{log_path} has no lines")
+        essays = load_corpus(Path(args.essays))   # S6 documents need none, build_tasks does
+        if not essays:
+            raise SetupError(f"no essays (*.txt) in {args.essays}: run scripts/fetch_data.sh essays")
+        binary = Path(args.binary).expanduser()
+        _require_binary(binary)
+        model = _model_path(args, combo)
+        _require_file(model, "model file")
+        feats = _probe(binary)
+        if not _port_free(args.port):
+            raise SetupError(_port_busy_message(args.port))
+        model_dir.mkdir(parents=True, exist_ok=True)
+        cmd = server_command(binary, model, F16, GEN_TASKS_CTX, args.port, feats)
+        with LlamaServer(cmd, model_dir / "gen_tasks_server.log", args.port) as srv:
+            _say(f"starting llama-server with {model} (tokenizer only)")
+            srv.start()
+            tok = ServerTokenizer(f"http://127.0.0.1:{args.port}")
+            for sc in todo:
+                t0 = time.monotonic()
+                _say(f"building {sc.value}: lengths {', '.join(map(str, lengths))}, "
+                     f"{len(DEPTHS)} depths, {args.reps} reps")
+                tasks = build_tasks(args.model_id, (sc,), essays, tok, lengths=lengths,
+                                    reps=args.reps, log_lines=log_lines)
+                path = model_dir / f"{sc.value}.jsonl"
+                part = path.with_name(path.name + ".part")
+                sha = write_tasks(tasks, part)
+                os.replace(part, path)   # never leave a half-written file under the final name
+                _say(f"  {path}: {len(tasks)} tasks, sha256 {sha[:16]}, "
+                     f"{time.monotonic() - t0:.0f} s")
+    manifest = _write_manifest(model_dir) if model_dir.is_dir() else {}
+    _say(f"{model_dir / MANIFEST}: {len(manifest)} files")
+    return 0
+
+
+# ---------------------------------------------------------------- check / env.json
+def _cmd_output(cmd: list[str]) -> str | None:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = (r.stdout + r.stderr).strip()
+    return out if r.returncode == 0 and out else None
+
+
+def _gpu_info() -> list[dict] | None:
+    if not memory.nvidia_smi_available():
+        return None
+    out = _cmd_output([memory.SMI, "--query-gpu=index,name,memory.total,driver_version",
+                       "--format=csv,noheader,nounits"])
+    if out is None:
+        return None
+    gpus = []
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) == 4:
+            gpus.append({"index": parts[0], "name": parts[1], "memory_total_mib": parts[2],
+                         "driver_version": parts[3]})
+    return gpus
+
+
+def _build_options(build_dir: Path) -> dict | None:
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.is_file():
+        return None
+    found: dict[str, str] = {}
+    for line in cache.read_text(errors="replace").splitlines():
+        if line.startswith(("#", "//")) or "=" not in line or ":" not in line.split("=", 1)[0]:
+            continue
+        name_type, value = line.split("=", 1)
+        name = name_type.split(":", 1)[0]
+        if name in BUILD_OPTIONS:
+            found[name] = value
+    return {name: found.get(name) for name in BUILD_OPTIONS}
+
+
+def _llama_source(src_dir: Path) -> dict | None:
+    if not (src_dir / ".git").exists():
+        return None
+    return {"dir": str(src_dir), "commit": _git_out("rev-parse", "HEAD", cwd=src_dir),
+            "describe": _git_out("describe", "--tags", "--always", cwd=src_dir)}
+
+
+def _model_files(args: argparse.Namespace) -> dict[str, Path]:
+    if args.model_path:
+        p = Path(args.model_path).expanduser()
+        return {p.name: p}
+    models = Path(args.models).expanduser()
+    return {c.model.gguf_file: models / c.model.gguf_file for c in COMBOS.values()}
+
+
+def _essays_digest(essay_dir: Path) -> dict:
+    """Same digest as scripts/fetch_data.sh: sha256 of `sha256sum *.txt` (C-locale order)."""
+    files = sorted(essay_dir.glob("*.txt"), key=lambda p: p.name.encode())
+    listing = "".join(f"{_sha256_file(p)}  {p.name}\n" for p in files)
+    return {"dir": str(essay_dir), "files": len(files),
+            "sha256": hashlib.sha256(listing.encode()).hexdigest()}
+
+
+def _disk_free_gib(path: Path) -> float | None:
+    p = path.resolve()
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    try:
+        return round(shutil.disk_usage(p).free / 2**30, 1)
+    except OSError:
+        return None
+
+
+def _missing_inputs(args: argparse.Namespace) -> list[str]:
+    problems = []
+    binary = Path(args.binary).expanduser()
+    if not (binary.is_file() and os.access(binary, os.X_OK)):
+        problems.append(f"llama-server not found or not executable: {binary}")
+    for path in _model_files(args).values():
+        if not path.is_file():
+            problems.append(f"model file missing: {path}")
+    if not any(Path(args.essays).glob("*.txt")):
+        problems.append(f"no essays (*.txt) in {args.essays}: run scripts/fetch_data.sh essays")
+    return problems
+
+
+def _collect_env(args: argparse.Namespace) -> dict:
+    """Best-effort environment record; a value that cannot be read is null."""
+    binary = Path(args.binary).expanduser()
+    build_dir = (Path(args.llama_build_dir).expanduser() if args.llama_build_dir
+                 else binary.resolve().parent.parent)
+    try:
+        feats = asdict(probe_features(binary))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        feats = None
+    models = {}
+    for name, path in _model_files(args).items():
+        if path.is_file():
+            _say(f"hashing {path} ...")
+            models[name] = {"path": str(path), "bytes": path.stat().st_size,
+                            "sha256": _sha256_file(path)}
+    packages = {}
+    for name in PACKAGES:
+        try:
+            packages[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            packages[name] = None
+    status = _git_out("status", "--porcelain")
+    return {
+        "created": _now(),
+        "run_id": args.run_id,
+        "gpu": _gpu_info(),
+        "llama_server_version": _cmd_output([str(binary), "--version"]),
+        "llama_cpp_version": LLAMA_CPP_VERSION_FILE.read_text().strip(),
+        "llama_cpp_source": _llama_source(build_dir.parent),
+        "build_dir": str(build_dir),
+        "build_options": _build_options(build_dir),
+        "server_features": feats,
+        "binary": str(binary),
+        "models": models,
+        "essays": _essays_digest(Path(args.essays)),
+        "python": sys.version,
+        "packages": packages,
+        "platform": platform.platform(),
+        "repo": {"commit": _git_out("rev-parse", "HEAD"),
+                 "dirty": None if status is None else bool(status)},
+        "disk_free_gib": _disk_free_gib(Path(args.results_dir)),
+    }
+
+
+def _cmake_on(value) -> bool:
+    return str(value).strip().upper() in {"ON", "1", "TRUE", "YES", "Y"}
+
+
+def _env_problems(env: dict) -> list[str]:
+    problems = []
+    if not env.get("llama_server_version"):
+        problems.append("`llama-server --version` failed")
+    if env.get("server_features") is None:
+        problems.append("could not read `llama-server --help` (or it lacks `--flash-attn on|off`)")
+    opts = env.get("build_options")
+    if opts is None:
+        problems.append(f"no CMakeCache.txt in {env.get('build_dir')}: cannot verify the "
+                        "llama.cpp build options (pass --llama-build-dir)")
+    elif _cmake_on(opts.get("GGML_CUDA")):
+        have = {q.strip().lower() for q in (opts.get("GGML_CUDA_FA_QUANTS") or "").split(";")}
+        missing = [] if "all" in have else [q for q in REQUIRED_FA_QUANTS if q not in have]
+        if missing:
+            problems.append(f"the CUDA build lacks the FlashAttention K/V combinations "
+                            f"{', '.join(missing)} (GGML_CUDA_FA_QUANTS="
+                            f"{opts.get('GGML_CUDA_FA_QUANTS')}); llama.cpp would silently "
+                            "convert them to f16. Rebuild with scripts/build_llamacpp.sh")
+    src, pinned = env.get("llama_cpp_source"), env.get("llama_cpp_version")
+    if src and src.get("describe") and pinned and src["describe"] != pinned:
+        problems.append(f"llama.cpp source {src.get('dir')} is at {src['describe']}, expected "
+                        f"{pinned} (memcliff/LLAMA_CPP_VERSION); rebuild with "
+                        "scripts/build_llamacpp.sh")
+    return problems
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    problems = list(_missing_inputs(args))
+    env = _collect_env(args)
+    problems += _env_problems(env)
+    procs: list[tuple[int, str, int]] = []
+    if memory.nvidia_smi_available():
+        try:
+            procs = memory.other_gpu_processes(own_pids={os.getpid()})
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            problems.append(f"could not list GPU processes with nvidia-smi: {e}")
+    env["gpu_processes"] = [{"pid": pid, "name": name, "used_mib": mib} for pid, name, mib in procs]
+    env["shared_gpu"] = bool(procs)
+    if procs and not args.allow_shared:
+        problems.append(f"other processes are using the GPU: {_describe_procs(procs)}. The GPU "
+                        "must be used alone during measurements (stop them, or pass "
+                        "--allow-shared to go on anyway; conditions record shared_gpu)")
+    if len(env.get("gpu") or []) > 1:
+        _warn("more than one GPU: run every command with CUDA_DEVICE_ORDER=PCI_BUS_ID "
+              "CUDA_VISIBLE_DEVICES=0 so llama-server and the memory readings (GPU 0) agree")
+    env["problems"] = problems
+    out = Path(args.results_dir) / args.run_id / "env.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(env, indent=2, ensure_ascii=False) + "\n")
+    _say(f"wrote {out}")
+    if problems:
+        for p in problems:
+            _err(p)
+        _err("check FAILED")
+        return 1
+    _say("check OK")
+    return 0
+
+
+# ---------------------------------------------------------------- argument parsing
+def _parse_kv(label: str) -> KVSpec:
+    parts = label.strip().split("-")
+    if len(parts) != 2 or not all(p in KV_TYPES for p in parts):
+        raise argparse.ArgumentTypeError(
+            f"bad KV condition {label!r}: expected K-V with types from {', '.join(sorted(KV_TYPES))}")
+    return KVSpec(*parts)
+
+
+def _kv_list(text: str) -> tuple[KVSpec, ...]:
+    kvs = tuple(_parse_kv(x) for x in text.split(",") if x.strip())
+    if not kvs:
+        raise argparse.ArgumentTypeError("no KV condition given")
+    return kvs
+
+
+def _length_list(text: str) -> tuple[int, ...]:
+    try:
+        values = tuple(int(x) for x in text.split(",") if x.strip())
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"bad length list {text!r}") from None
+    if not values or any(n not in LENGTHS for n in values):
+        raise argparse.ArgumentTypeError(f"lengths must be from {', '.join(map(str, LENGTHS))}")
+    return values
+
+
+def _scenario_list(text: str) -> tuple[Scenario, ...]:
+    try:
+        return tuple(Scenario(x.strip()) for x in text.split(",") if x.strip())
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"scenarios must be from {', '.join(s.value for s in Scenario)}") from None
+
+
+def _parser() -> argparse.ArgumentParser:
+    paths = argparse.ArgumentParser(add_help=False)
+    paths.add_argument("--results-dir", default="results", help="default: results")
+    paths.add_argument("--run-id", default="run1", help="results/<run-id>/ (default: run1)")
+    paths.add_argument("--tasks-dir", default="tasks", help="default: tasks")
+    server = argparse.ArgumentParser(add_help=False)
+    server.add_argument("--binary", default=DEFAULT_BINARY,
+                        help=f"llama-server (default: {DEFAULT_BINARY})")
+    server.add_argument("--models", default=DEFAULT_MODELS,
+                        help=f"folder with the GGUF files of config.COMBOS (default: {DEFAULT_MODELS})")
+    server.add_argument("--model-path", default=None,
+                        help="use this GGUF instead of the combo's file (home smoke run)")
+    server.add_argument("--port", type=int, default=DEFAULT_PORT,
+                        help=f"llama-server port (default: {DEFAULT_PORT})")
+
+    p = argparse.ArgumentParser(prog="python -m memcliff",
+                                description="Memory Cliff experiment commands (docs/runbook.md)")
+    sub = p.add_subparsers(dest="command", required=True, metavar="command")
+
+    c = sub.add_parser("check", parents=[paths, server], help="record env.json, check inputs")
+    c.add_argument("--allow-shared", action="store_true", help="pass despite other GPU processes")
+    c.add_argument("--llama-build-dir", default=None,
+                   help="llama.cpp build folder with CMakeCache.txt (default: <binary>/../..)")
+    c.add_argument("--essays", default="data/essays")
+    c.set_defaults(func=cmd_check)
+
+    g = sub.add_parser("gen-tasks", parents=[paths, server], help="build the task files of a model")
+    g.add_argument("--model-id", required=True,
+                   choices=sorted({c.model.id for c in COMBOS.values()}))
+    g.add_argument("--lengths", type=_length_list, default=None,
+                   help="comma list (default: all); fewer only for a home check")
+    g.add_argument("--reps", type=int, default=REPS, help=f"default {REPS}; fewer only for a home check")
+    g.add_argument("--scenarios", type=_scenario_list, default=None,
+                   help="comma list (default: every scenario the model's phases use)")
+    g.add_argument("--essays", default="data/essays")
+    g.add_argument("--logs", default="data/logs/openssh.log", help="log file for S6")
+    g.add_argument("--log-lines", type=int, default=DEFAULT_LOG_LINES,
+                   help=f"use the first N lines of the log (default: {DEFAULT_LOG_LINES})")
+    g.add_argument("--force", action="store_true", help="rebuild existing scenario files")
+    g.set_defaults(func=cmd_gen_tasks)
+
+    d = sub.add_parser("dry-run", parents=[paths, server], help="short end-to-end run")
+    d.add_argument("--kvs", type=_kv_list, default=None,
+                   help="comma list of K-V conditions (default: the 6 of C1)")
+    d.add_argument("--capture-fallback", action="store_true",
+                   help=f"add {CAPTURE_KV.label} to capture the FlashAttention fallback warning")
+    d.set_defaults(func=cmd_dry_run)
+
+    cc = sub.add_parser("copy-check", parents=[paths, server], help="design 6-5 copy ability check")
+    cc.set_defaults(func=cmd_copy_check)
+
+    r = sub.add_parser("run", parents=[paths, server], help="run one phase")
+    r.add_argument("--phase", type=int, required=True, choices=[ph.number for ph in PHASES])
+    r.set_defaults(func=cmd_run)
+
+    rr = sub.add_parser("rerun-subset", parents=[paths, server], help="240-trial reproducibility run")
+    rr.set_defaults(func=cmd_rerun_subset)
+
+    m = sub.add_parser("memory-curve", parents=[paths, server], help="memory curve of one combo")
+    m.add_argument("--combo", required=True, choices=sorted(COMBOS))
+    m.add_argument("--allow-shared", action="store_true", help="measure despite other GPU processes")
+    m.add_argument("--allow-no-gpu", action="store_true",
+                   help="run without nvidia-smi, every reading 0 (home sanity run only)")
+    m.set_defaults(func=cmd_memory_curve)
+
+    b = sub.add_parser("bundle", parents=[paths], help="pack results/<run-id> for the trip home")
+    b.add_argument("--out", default=".", help="folder for memcliff_<run-id>.tar.gz (default: .)")
+    b.add_argument("--with-tasks", action="store_true",
+                   help="also pack tasks/*/*.jsonl (needed once at home for scoring)")
+    b.set_defaults(func=cmd_bundle)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _parser()
+    try:
+        args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    except SystemExit as e:  # --help, or a usage error already printed by argparse
+        return e.code if isinstance(e.code, int) else 2
+    try:
+        return args.func(args)
+    except (SetupError, ServerStartError, LogParseError) as e:
+        _err(str(e))
+        return 2
+    except KeyboardInterrupt:
+        _err("interrupted; run the same command again to resume (recorded trials are skipped)")
+        return 130

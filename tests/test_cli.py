@@ -1,0 +1,815 @@
+"""Tests for the command line (memcliff.cli). No real llama-server or GPU is used."""
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from memcliff import cli, memory
+from memcliff.cli import main
+from memcliff.config import (
+    COMBOS, LENGTHS, MEMORY_CURVE_CTXS, KVSpec, Scenario, ctx_ladder, trial_key,
+)
+from memcliff.runner import RunAborted, RunSummary
+from memcliff.server import ServerFeatures, ServerOOM, ServerStartError, parse_server_log
+from memcliff.tasks import Task, read_tasks, write_tasks
+
+FIXTURES = Path(__file__).parent / "fixtures"
+C1 = COMBOS["C1"]
+F16 = KVSpec("f16", "f16")
+NO_FEATS = ServerFeatures(False, None)
+S1, S2, S3, S3C = Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S3C
+
+
+# ---------------------------------------------------------------- brief tests
+def test_run_refuses_without_committed_preregistration(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: False)
+    assert main(["run", "--phase", "1"]) != 0
+    assert "preregistration" in capsys.readouterr().err
+
+
+def test_check_fails_on_shared_gpu(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    # every other check passes, so only the shared GPU can fail it
+    monkeypatch.setattr(cli, "_missing_inputs", lambda args: [])
+    monkeypatch.setattr(cli, "_collect_env", lambda args: {})
+    monkeypatch.setattr(cli, "_env_problems", lambda env: [])
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: [(42, "python", 3000)])
+    assert main(["check", "--binary", "x", "--models", "y"]) != 0
+    err = capsys.readouterr().err
+    assert "python" in err and "pid 42" in err
+
+
+def test_phase_iterates_conditions_in_order(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    seen = []
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(cli, "_run_one_condition", lambda combo, kv, *a, **k: seen.append(kv.label) or "ok")
+    main(["run", "--phase", "2"])
+    assert seen == ["q4_0-f16", "f16-q4_0", "q8_0-q4_0"]
+
+
+def test_oom_falls_back_to_smaller_ctx():
+    tried = []
+
+    def fake_start(ctx):
+        tried.append(ctx)
+        if ctx > 100352:
+            raise ServerOOM("out of memory")
+
+    status = cli._start_with_ladder(fake_start)
+    assert tried == [131072, 100352] and status["ctx_used"] == 100352 and status["oom_lengths"] == [129024]
+
+
+# ---------------------------------------------------------------- ladder
+def test_ladder_every_step_oom():
+    tried = []
+
+    def fake_start(ctx):
+        tried.append(ctx)
+        raise ServerOOM("out of memory")
+
+    status = cli._start_with_ladder(fake_start)
+    assert tried == list(ctx_ladder())
+    assert status["status"] == "oom" and status["ctx_used"] is None
+    assert status["oom_lengths"] == list(LENGTHS) and status["server"] is None
+
+
+def test_ladder_other_start_error_propagates():
+    def fake_start(ctx):
+        raise ServerStartError("bad model file")
+
+    with pytest.raises(ServerStartError):
+        cli._start_with_ladder(fake_start)
+
+
+def test_ladder_returns_server():
+    status = cli._start_with_ladder(lambda ctx: ("srv", ctx))
+    assert status == {"status": "ok", "ctx_used": 131072, "oom_lengths": [], "server": ("srv", 131072)}
+
+
+# ---------------------------------------------------------------- preregistration
+def test_preregistration_committed_requires_clean_committed_file(monkeypatch, tmp_path):
+    def git(*args):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t",
+                        "-c", "user.email=t@example.invalid", *args],
+                       check=True, capture_output=True)
+
+    git("init", "-q")
+    monkeypatch.setattr(cli, "REPO_ROOT", tmp_path)
+    prereg = tmp_path / "docs" / "preregistration.md"
+    prereg.parent.mkdir()
+    prereg.write_text("v1\n")
+    assert not cli._preregistration_committed()      # untracked
+    git("add", "docs/preregistration.md")
+    assert not cli._preregistration_committed()      # staged, not committed
+    git("commit", "-q", "-m", "prereg")
+    assert cli._preregistration_committed()
+    prereg.write_text("v2\n")
+    assert not cli._preregistration_committed()      # changed after the commit
+
+
+# ---------------------------------------------------------------- one condition
+KV_LINE = ("I llama_kv_cache: size =   48.00 MiB (  4096 cells,  24 layers,  1/1 seqs), "
+           "K ({k}):   24.00 MiB, V ({v}):   24.00 MiB\n")
+CUDA_FALLBACK = ("W no FlashAttention vector kernel compiled for K/V types q4_0-f16, "
+                 "converting K and V to f16 instead (slow)\n")
+
+
+class World:
+    """Fake llama-server processes and a fake runner sharing one state."""
+
+    def __init__(self, max_ctx: int = 131072, log_kv: tuple[str, str] | None = None,
+                 crash_at: int | None = None, after_first_log: str = "", crash_log: str =
+                 "CUDA error: out of memory\n"):
+        self.max_ctx = max_ctx
+        self.log_kv = log_kv
+        self.crash_at = crash_at
+        self.after_first_log = after_first_log
+        self.crash_log = crash_log
+        self.servers: list = []
+        self.tried: list[int] = []
+        self.calls: list[list[int]] = []
+        world = self
+
+        class FakeServer:
+            def __init__(self, cmd, log_path, port):
+                self.cmd, self.log_path, self.port = cmd, Path(log_path), port
+                self.ctx = int(cmd[cmd.index("-c") + 1])
+                k, v = world.log_kv or (cmd[cmd.index("-ctk") + 1], cmd[cmd.index("-ctv") + 1])
+                self.log = KV_LINE.format(k=k, v=v)
+                self.stopped = False
+                world.servers.append(self)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.stop()
+
+            def start(self, timeout_s=600):
+                world.tried.append(self.ctx)
+                if self.ctx > world.max_ctx:
+                    raise ServerOOM("cudaMalloc failed: out of memory")
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                self.log_path.write_text(self.log)
+                return parse_server_log(self.log)
+
+            def read_log(self):
+                return self.log
+
+            def stop(self):
+                self.stopped = True
+
+        self.server_cls = FakeServer
+
+    def run_condition(self, base_url, tasks, combo_id, kv, out_path, post=None, timeout_s=1800.0,
+                      after_first=None):
+        self.calls.append([t.length for t in tasks])
+        srv = self.servers[-1]
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        with open(out_path, "a") as f:
+            for i, t in enumerate(tasks):
+                if i == 0:  # the server logs this at its first kernel call, hook or not
+                    srv.log += self.after_first_log
+                    if after_first is not None:
+                        after_first()
+                if t.length == self.crash_at and len(self.calls) == 1:
+                    srv.log += self.crash_log
+                    raise RunAborted("3 request failures in a row")
+                key = trial_key(combo_id, kv.label, t.scenario, t.length, t.depth_idx, t.rep)
+                f.write(json.dumps({"trial": key, "valid": True, "failure": None,
+                                    "output": t.answer}) + "\n")
+        return RunSummary(len(tasks), 0, 0)
+
+
+@pytest.fixture
+def world(monkeypatch):
+    def make(**kw):
+        w = World(**kw)
+        monkeypatch.setattr(cli, "LlamaServer", w.server_cls)
+        monkeypatch.setattr(cli, "run_condition", w.run_condition)
+        monkeypatch.setattr(cli, "_port_free", lambda port: True)
+        monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+        return w
+    return make
+
+
+def _task(sc: Scenario, length: int, d: int = 0, r: int = 0, answer: str = "ans",
+          model_id: str = C1.model.id) -> Task:
+    return Task(f"{model_id}|{sc.value}|{length}|{d}|{r}", model_id, sc, length, d, r,
+                f"prompt {sc.value} {length} {d} {r}", length, answer)
+
+
+def _job(tmp_path: Path, tasks: list[Task], name: str = "phase1", phase=1) -> cli.Job:
+    binary = tmp_path / "llama-server"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+    return cli.Job(name=name, phase=phase, combo=C1,
+                   scenarios=tuple(dict.fromkeys(t.scenario for t in tasks)),
+                   cells=frozenset(cli._cell(t) for t in tasks),
+                   out_dir=tmp_path / "results" / "run1" / name, tasks_dir=tmp_path / "tasks",
+                   binary=binary, model_path=model, port=8090, _tasks=list(tasks), _feats=NO_FEATS)
+
+
+def _status_lines(job: cli.Job) -> list[dict]:
+    return [json.loads(line) for line in job.status_path.read_text().splitlines()]
+
+
+def test_condition_ok_writes_status_line(world, tmp_path):
+    w = world()
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 8192)])
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    [rec] = _status_lines(job)
+    assert set(rec) == {"phase", "combo", "kv", "status", "ctx_used", "oom_lengths",
+                        "shared_gpu", "log", "ts"}
+    assert rec["phase"] == 1 and rec["combo"] == "C1" and rec["kv"] == "f16-f16"
+    assert rec["status"] == "ok" and rec["ctx_used"] == 131072 and rec["oom_lengths"] == []
+    assert rec["shared_gpu"] is False
+    assert Path(rec["log"]) == job.out_dir / "server_logs" / "C1_f16-f16_ctx131072.log"
+    assert w.calls == [[2048, 8192]] and all(s.stopped for s in w.servers)
+    cmd = w.servers[0].cmd
+    assert cmd[cmd.index("-ctk") + 1] == "f16" and cmd[cmd.index("--port") + 1] == "8090"
+
+
+def test_condition_start_oom_steps_down_and_records_oom_lengths(world, tmp_path):
+    w = world(max_ctx=100352)
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 129024)])
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    [rec] = _status_lines(job)
+    assert w.tried == [131072, 100352] and w.calls == [[2048]]
+    assert rec["ctx_used"] == 100352 and rec["oom_lengths"] == [129024]
+
+
+def test_condition_every_ctx_oom(world, tmp_path):
+    w = world(max_ctx=0)
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 8192)])
+    assert cli._run_one_condition(C1, F16, job) == "oom"
+    [rec] = _status_lines(job)
+    assert rec["status"] == "oom" and rec["ctx_used"] is None and rec["oom_lengths"] == [2048, 8192]
+    assert w.calls == [] and rec["log"] is not None  # the last attempt's log
+
+
+def test_mid_run_oom_restarts_one_step_smaller(world, tmp_path):
+    # server dies out of memory at 98304 tokens: restart at 100352 for what still fits
+    w = world(crash_at=98304)
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 98304), _task(S1, 129024)])
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    [rec] = _status_lines(job)
+    assert w.tried == [131072, 100352]
+    assert w.calls == [[2048, 98304, 129024], [98304]]
+    assert rec["status"] == "ok" and rec["ctx_used"] == 100352 and rec["oom_lengths"] == [129024]
+    assert Path(rec["log"]).name == "C1_f16-f16_ctx100352.log"
+
+
+def test_mid_run_oom_at_longest_length_marks_it(world, tmp_path):
+    w = world(crash_at=129024)
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 129024)])
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    [rec] = _status_lines(job)
+    assert w.tried == [131072] and w.calls == [[2048, 129024]]
+    assert rec["ctx_used"] == 131072 and rec["oom_lengths"] == [129024]
+
+
+def test_run_aborted_without_oom_is_error(world, tmp_path):
+    w = world(crash_at=8192, crash_log="E connection reset\n")
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 8192)])
+    assert cli._run_one_condition(C1, F16, job) == "error"
+    [rec] = _status_lines(job)
+    assert rec["status"] == "error" and "request failures" in rec["detail"]
+    assert Path(rec["log"]) == w.servers[0].log_path and w.servers[0].stopped
+    assert len(w.servers) == 1  # no restart
+
+
+def test_fallback_after_first_answer_is_kv_mismatch(world, tmp_path):
+    # the CUDA substitution warning appears only at the first kernel call, after /health
+    w = world(after_first_log=CUDA_FALLBACK)
+    kv = KVSpec("q4_0", "f16")
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 8192)])
+    assert cli._run_one_condition(C1, kv, job) == "kv_mismatch"
+    [rec] = _status_lines(job)
+    assert rec["status"] == "kv_mismatch" and "fallback" in rec["detail"]
+    assert w.servers[0].stopped
+    assert not job.answers_path(kv).exists() or job.answers_path(kv).read_text() == ""
+
+
+def test_kv_mismatch_at_start_runs_nothing(world, tmp_path):
+    w = world(log_kv=("f16", "f16"))
+    job = _job(tmp_path, [_task(S1, 2048)])
+    assert cli._run_one_condition(C1, KVSpec("q4_0", "f16"), job) == "kv_mismatch"
+    assert w.calls == [] and w.servers[0].stopped
+
+
+def test_fallback_at_end_of_run_is_kv_mismatch(world, tmp_path, monkeypatch):
+    w = world()
+    orig = w.run_condition
+
+    def run_then_warn(*a, **k):
+        out = orig(*a, **k)
+        w.servers[-1].log += CUDA_FALLBACK
+        return out
+
+    monkeypatch.setattr(cli, "run_condition", run_then_warn)
+    job = _job(tmp_path, [_task(S1, 2048)])
+    assert cli._run_one_condition(C1, F16, job) == "kv_mismatch"
+
+
+def test_capture_condition_ignores_fallback(world, tmp_path):
+    w = world(after_first_log=CUDA_FALLBACK)
+    job = _job(tmp_path, [_task(S1, 2048)], name="dry_run", phase="dry_run")
+    assert cli._run_one_condition(C1, cli.CAPTURE_KV, job, capture=True) == "ok"
+    [rec] = _status_lines(job)
+    assert rec["phase"] == "dry_run" and rec["fallback_warning"] is True
+    assert w.calls == [[2048]]
+
+
+def test_condition_already_complete_is_skipped(world, tmp_path):
+    w = world()
+    job = _job(tmp_path, [_task(S1, 2048)])
+    cli._run_one_condition(C1, F16, job)
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    assert len(w.servers) == 1 and len(_status_lines(job)) == 1
+
+
+def test_no_nvidia_smi_means_no_sampler_and_not_shared(world, tmp_path, monkeypatch):
+    world()
+
+    def no_sampler(*a, **k):
+        raise AssertionError("GpuSampler must not be used without nvidia-smi")
+
+    monkeypatch.setattr(cli, "GpuSampler", no_sampler)
+    monkeypatch.setattr(memory, "other_gpu_processes", no_sampler)
+    job = _job(tmp_path, [_task(S1, 2048)])
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    assert _status_lines(job)[0]["shared_gpu"] is False
+
+
+def test_with_nvidia_smi_samples_gpu_and_records_sharing(world, tmp_path, monkeypatch):
+    world()
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: [(7, "blender", 900)])
+    samplers = []
+
+    class FakeSampler:
+        def __init__(self, out_csv):
+            self.out_csv, self.started, self.stopped = Path(out_csv), False, False
+            samplers.append(self)
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.stopped = True
+
+    monkeypatch.setattr(cli, "GpuSampler", FakeSampler)
+    job = _job(tmp_path, [_task(S1, 2048)])
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    assert _status_lines(job)[0]["shared_gpu"] is True
+    [s] = samplers
+    assert s.started and s.stopped and s.out_csv == job.out_dir / "gpu" / "C1_f16-f16.csv"
+
+
+def test_run_job_moves_on_after_mismatch(world, tmp_path):
+    world(log_kv=("f16", "f16"))  # every server shows f16 caches
+    job = _job(tmp_path, [_task(S1, 2048)])
+    assert cli._run_job(job, (KVSpec("q4_0", "f16"), F16)) != 0
+    assert [(r["kv"], r["status"]) for r in _status_lines(job)] == [
+        ("q4_0-f16", "kv_mismatch"), ("f16-f16", "ok")]
+
+
+# ---------------------------------------------------------------- tasks on disk
+def _write_task_files(tasks_dir: Path, tasks: list[Task]) -> Path:
+    model_dir = tasks_dir / tasks[0].model_id
+    for sc in dict.fromkeys(t.scenario for t in tasks):
+        write_tasks([t for t in tasks if t.scenario is sc], model_dir / f"{sc.value}.jsonl")
+    cli._write_manifest(model_dir)
+    return model_dir
+
+
+def _grid(scenarios, lengths, depths=range(5), reps=range(5)) -> list[Task]:
+    return [_task(sc, n, d, r) for sc in scenarios for n in lengths for d in depths for r in reps]
+
+
+def test_job_loads_and_orders_its_cells(tmp_path):
+    _write_task_files(tmp_path / "tasks", _grid((S1, S2), (2048, 8192), reps=range(2)))
+    job = _job(tmp_path, [_task(S1, 2048)])
+    job._tasks = None
+    job.scenarios = (S1, S2)
+    job.cells = cli._cells((S1, S2), (2048, 8192), (2,), (0,))
+    tasks = job.tasks()
+    assert [(t.length, t.scenario) for t in tasks] == [
+        (2048, S1), (2048, S2), (8192, S1), (8192, S2)]
+
+
+def test_job_missing_cells_is_setup_error(tmp_path):
+    _write_task_files(tmp_path / "tasks", _grid((S1,), (2048,), reps=range(1)))
+    job = _job(tmp_path, [_task(S1, 2048)])
+    job._tasks = None
+    job.cells = cli._cells((S1,), (2048,), range(5), range(5))
+    with pytest.raises(cli.SetupError, match="gen-tasks"):
+        job.tasks()
+
+
+def test_job_manifest_mismatch_is_setup_error(tmp_path):
+    model_dir = _write_task_files(tmp_path / "tasks", _grid((S1,), (2048,)))
+    with open(model_dir / "S1.jsonl", "a") as f:
+        f.write("\n")
+    job = _job(tmp_path, [_task(S1, 2048)])
+    job._tasks = None
+    with pytest.raises(cli.SetupError, match="sha256"):
+        job.tasks()
+
+
+# ---------------------------------------------------------------- dry-run, rerun
+def _capture_conditions(monkeypatch):
+    seen = []
+    monkeypatch.setattr(cli, "_run_one_condition",
+                        lambda combo, kv, job, capture=False: seen.append((combo.id, kv.label, capture, job)) or "ok")
+    return seen
+
+
+def test_dry_run_default_is_36_trials_plus_capture(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["dry-run", "--capture-fallback"]) == 0
+    assert [(c, kv, cap) for c, kv, cap, _ in seen] == [
+        ("C1", "f16-f16", False), ("C1", "q8_0-q8_0", False), ("C1", "q4_0-q4_0", False),
+        ("C1", "q4_0-f16", False), ("C1", "f16-q4_0", False), ("C1", "q8_0-q4_0", False),
+        ("C1", "q5_1-q5_1", True)]
+    job = seen[0][3]
+    assert sum(len(j.cells) for _, _, cap, j in seen if not cap) == 36
+    assert job.cells == cli._cells((S1, S2, S3), (2048, 8192), (2,), (0,))
+    assert job.out_dir == Path("results") / "run1" / "dry_run"
+
+
+def test_dry_run_kvs_override(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["dry-run", "--kvs", "f16-f16,q8_0-q8_0,q4_0-q4_0"]) == 0
+    assert [kv for _, kv, _, _ in seen] == ["f16-f16", "q8_0-q8_0", "q4_0-q4_0"]
+    assert sum(len(j.cells) for *_, j in seen) == 18
+
+
+@pytest.mark.parametrize("bad", ["f16-q9_9", "f16", "f16-f16-f16"])
+def test_bad_kv_label_rejected(monkeypatch, tmp_path, bad):
+    monkeypatch.chdir(tmp_path)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["dry-run", "--kvs", bad]) != 0 and seen == []
+
+
+def test_rerun_subset_is_240_trials(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["rerun-subset", "--run-id", "r7"]) == 0
+    assert [(c, kv) for c, kv, _, _ in seen] == [("C1", "f16-f16"), ("C1", "q4_0-q4_0")]
+    assert sum(len(j.cells) for *_, j in seen) == 240
+    job = seen[0][3]
+    assert {c[0] for c in job.cells} == {S1, S2, S3} and {c[3] for c in job.cells} == {0}
+    assert {c[1] for c in job.cells} == set(LENGTHS) and {c[2] for c in job.cells} == set(range(5))
+    assert job.out_dir == Path("results") / "r7" / "rerun"
+
+
+def test_rerun_subset_needs_preregistration(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: False)
+    assert main(["rerun-subset"]) != 0
+    assert "preregistration" in capsys.readouterr().err
+
+
+def test_run_phase_uses_full_grid(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["run", "--phase", "1"]) == 0
+    job = seen[0][3]
+    assert job.out_dir == Path("results") / "run1" / "phase1" and job.phase == 1
+    assert len(job.cells) == 4 * len(LENGTHS) * 5 * 5   # S1, S2, S3, S3c
+
+
+# ---------------------------------------------------------------- copy-check
+CC_ANSWERS = {S1: "smoked paprika", S2: "4817305", S3: "0123456789abcdef0123456789abcdef",
+              S3C: "the quiet river runs past the old stone bridge"}
+
+
+def _cc_tasks() -> list[Task]:
+    return [_task(sc, 2048, d, r, answer=CC_ANSWERS[sc])
+            for sc in (S1, S2, S3, S3C) for d in range(5) for r in range(5)]
+
+
+def _cc_records(tasks, wrong=(), invalid=()) -> dict[str, dict]:
+    recs = {}
+    for t in tasks:
+        key = trial_key("C1", "f16-f16", t.scenario, t.length, t.depth_idx, t.rep)
+        slot = (t.scenario, t.depth_idx * 5 + t.rep)
+        out = "I don't know." if slot in wrong else f"The answer is {t.answer}."
+        recs[key] = {"trial": key, "valid": slot not in invalid, "output": out}
+    return recs
+
+
+def test_copy_check_all_correct_passes():
+    tasks = _cc_tasks()
+    table = cli.copy_check_table(tasks, _cc_records(tasks), "C1", F16)
+    assert table == {S1: (25, 25), S2: (25, 25), S3: (25, 25), S3C: (25, 25)}
+    assert cli.copy_check_verdict(table) == (True, [])
+
+
+def test_copy_check_24_of_25_passes_23_fails():
+    tasks = _cc_tasks()
+    table = cli.copy_check_table(tasks, _cc_records(tasks, wrong={(S2, 3), (S1, 0), (S1, 9)}),
+                                 "C1", F16)
+    assert table[S2] == (24, 25) and table[S1] == (23, 25)
+    ok, messages = cli.copy_check_verdict(table)
+    assert not ok and "S1" in messages[0] and "S2" not in messages[0]
+
+
+def test_copy_check_invalid_and_missing_are_not_correct():
+    tasks = _cc_tasks()
+    recs = _cc_records(tasks, invalid={(S2, 0), (S2, 1)})
+    del recs[trial_key("C1", "f16-f16", S3C, 2048, 0, 0)]
+    table = cli.copy_check_table(tasks, recs, "C1", F16)
+    assert table[S2] == (23, 25) and table[S3C] == (24, 25)
+
+
+def test_copy_check_s3_failure_says_hash_length():
+    tasks = _cc_tasks()
+    table = cli.copy_check_table(tasks, _cc_records(tasks, wrong={(S3, i) for i in range(5)}),
+                                 "C1", F16)
+    ok, messages = cli.copy_check_verdict(table)
+    assert not ok and any("hash length" in m for m in messages)
+
+
+def test_copy_check_command_end_to_end(monkeypatch, tmp_path, capsys):
+    tasks = _cc_tasks()
+    _write_task_files(tmp_path / "tasks", tasks)
+    job_seen = []
+
+    def fake_condition(combo, kv, job, capture=False):
+        job_seen.append(job)
+        job.answers_path(kv).parent.mkdir(parents=True, exist_ok=True)
+        recs = _cc_records(job.tasks(), wrong={(S3, i) for i in range(3)})
+        # an earlier wrong record for an S1 trial is superseded by the last one
+        first = trial_key("C1", "f16-f16", S1, 2048, 0, 0)
+        lines = [json.dumps({"trial": first, "valid": True, "output": "no idea"})]
+        lines += [json.dumps(r) for r in recs.values()]
+        job.answers_path(kv).write_text("\n".join(lines) + "\n")
+        return "ok"
+
+    monkeypatch.setattr(cli, "_run_one_condition", fake_condition)
+    rc = main(["copy-check", "--tasks-dir", str(tmp_path / "tasks"),
+               "--results-dir", str(tmp_path / "results")])
+    out, err = capsys.readouterr()
+    assert rc != 0 and "hash length" in err
+    assert len(job_seen[0].tasks()) == 100
+    assert "S3" in out and "22/25" in out and "25/25" in out
+
+
+# ---------------------------------------------------------------- gen-tasks
+@pytest.fixture
+def gen_env(monkeypatch, tmp_path, tok, essays):
+    essay_dir = tmp_path / "essays"
+    essay_dir.mkdir()
+    for i, text in enumerate(essays):
+        (essay_dir / f"{i:02d}.txt").write_text(text)
+    binary = tmp_path / "llama-server"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    model = tmp_path / "tiny.gguf"
+    model.write_bytes(b"GGUF")
+    w = World()
+    monkeypatch.setattr(cli, "LlamaServer", w.server_cls)
+    monkeypatch.setattr(cli, "ServerTokenizer", lambda base_url, **k: tok)
+    monkeypatch.setattr(cli, "probe_features", lambda b: NO_FEATS)
+    monkeypatch.setattr(cli, "_port_free", lambda port: True)
+    args = ["gen-tasks", "--model-id", "llama31-8b-q4km", "--binary", str(binary),
+            "--model-path", str(model), "--essays", str(essay_dir),
+            "--tasks-dir", str(tmp_path / "tasks")]
+    return w, args, tmp_path / "tasks" / "llama31-8b-q4km"
+
+
+def test_gen_tasks_writes_tasks_and_manifest(gen_env):
+    w, args, model_dir = gen_env
+    assert main(args + ["--lengths", "2048", "--reps", "1", "--scenarios", "S1,S2"]) == 0
+    manifest = json.loads((model_dir / "manifest.json").read_text())
+    assert set(manifest) == {"S1.jsonl", "S2.jsonl"}
+    for name, sha in manifest.items():
+        assert sha == hashlib.sha256((model_dir / name).read_bytes()).hexdigest()
+    tasks = read_tasks(model_dir / "S1.jsonl")
+    assert len(tasks) == 5 and {t.length for t in tasks} == {2048} and {t.rep for t in tasks} == {0}
+    [srv] = w.servers
+    assert srv.ctx == cli.GEN_TASKS_CTX and srv.stopped
+    assert srv.cmd[srv.cmd.index("-m") + 1].endswith("tiny.gguf")
+
+
+def test_gen_tasks_keeps_existing_files_unless_forced(gen_env):
+    w, args, model_dir = gen_env
+    small = args + ["--lengths", "2048", "--reps", "1", "--scenarios", "S1"]
+    assert main(small) == 0
+    before = (model_dir / "S1.jsonl").read_bytes()
+    assert main(small) == 0
+    assert len(w.servers) == 1  # nothing to build, no server
+    assert main(small + ["--force"]) == 0
+    assert len(w.servers) == 2 and (model_dir / "S1.jsonl").read_bytes() == before
+
+
+def test_gen_tasks_s6_needs_log_file(gen_env, tmp_path, capsys):
+    w, args, _ = gen_env
+    rc = main(args + ["--lengths", "2048", "--reps", "1", "--logs", str(tmp_path / "none.log")])
+    assert rc != 0 and "S6" in capsys.readouterr().err and w.servers == []
+
+
+def test_model_scenarios_follow_phases():
+    assert cli._model_scenarios("llama31-8b-q4km") == (S1, S2, S3, S3C, Scenario.S4, Scenario.S6)
+    assert cli._model_scenarios("llama31-8b-q8") == (S1, S2, S3)
+    assert cli._model_scenarios("gemma3-12b-q4km") == (S1, S2, S3)
+
+
+def test_load_log_lines(tmp_path):
+    p = tmp_path / "a.log"
+    p.write_text("one\n\n  \ntwo\r\nthree\n")
+    assert cli.load_log_lines(p) == ["one", "two", "three"]
+    assert cli.load_log_lines(p, max_lines=2) == ["one", "two"]
+
+
+# ---------------------------------------------------------------- memory-curve
+def test_memory_curve_needs_nvidia_smi(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    called = []
+    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: called.append(a) or [])
+    assert main(["memory-curve", "--combo", "C1"]) != 0
+    assert "nvidia-smi" in capsys.readouterr().err and called == []
+
+
+@pytest.mark.parametrize("combo, n_kvs", [("C1", 6), ("C2", 3), ("C3", 3)])
+def test_memory_curve_kvs_and_ctxs(monkeypatch, tmp_path, combo, n_kvs):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    monkeypatch.setattr(cli, "probe_features", lambda b: NO_FEATS)
+    monkeypatch.setattr(cli, "_port_free", lambda port: True)
+    calls = []
+    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: calls.append((a, k)) or [])
+    job = _job(tmp_path, [_task(S1, 2048)])
+    assert main(["memory-curve", "--combo", combo, "--allow-no-gpu", "--binary", str(job.binary),
+                 "--model-path", str(job.model_path)]) == 0
+    [(a, k)] = calls
+    binary, combo_id, model, kvs, ctxs, out = a
+    assert combo_id == combo and len(kvs) == n_kvs and tuple(ctxs) == MEMORY_CURVE_CTXS
+    assert out == Path("results") / "run1" / "memory" / f"{combo}.jsonl"
+    assert k["used_mib"]() == 0
+
+
+def test_memory_curve_refuses_shared_gpu(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: [(5, "jupyter", 2000)])
+    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: [])
+    assert main(["memory-curve", "--combo", "C2"]) != 0
+    assert "jupyter" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- bundle
+def test_bundle_has_results_and_manifests_only(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    phase = tmp_path / "results" / "run1" / "phase1"
+    phase.mkdir(parents=True)
+    (phase / "status.jsonl").write_text("{}\n")
+    (tmp_path / "results" / "run1" / "env.json").write_text("{}\n")
+    (tmp_path / "results" / "other").mkdir()
+    (tmp_path / "results" / "other" / "x.txt").write_text("x")
+    model_dir = tmp_path / "tasks" / "llama31-8b-q4km"
+    model_dir.mkdir(parents=True)
+    (model_dir / "manifest.json").write_text("{}\n")
+    (model_dir / "S1.jsonl").write_text("{}\n")
+    assert main(["bundle"]) == 0
+    with tarfile.open(tmp_path / "memcliff_run1.tar.gz") as tar:
+        names = set(tar.getnames())
+    assert {"results/run1/env.json", "results/run1/phase1/status.jsonl",
+            "tasks/llama31-8b-q4km/manifest.json"} <= names
+    assert not any("other" in n or n.endswith("S1.jsonl") for n in names)
+
+
+def test_bundle_with_tasks(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "results" / "run1").mkdir(parents=True)
+    model_dir = tmp_path / "tasks" / "gemma3-12b-q4km"
+    model_dir.mkdir(parents=True)
+    (model_dir / "manifest.json").write_text("{}\n")
+    (model_dir / "S1.jsonl").write_text("{}\n")
+    assert main(["bundle", "--with-tasks", "--out", "out"]) == 0
+    with tarfile.open(tmp_path / "out" / "memcliff_run1.tar.gz") as tar:
+        names = set(tar.getnames())
+    assert {"tasks/gemma3-12b-q4km/manifest.json", "tasks/gemma3-12b-q4km/S1.jsonl"} <= names
+
+
+def test_bundle_missing_run_dir(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    assert main(["bundle", "--run-id", "nope"]) != 0
+
+
+# ---------------------------------------------------------------- check / env.json
+@pytest.fixture
+def lab(tmp_path):
+    """A fake llama.cpp build dir, models dir and essays dir."""
+    build = tmp_path / "llama.cpp" / "build"
+    (build / "bin").mkdir(parents=True)
+    binary = build / "bin" / "llama-server"
+    binary.write_text("#!/bin/sh\n"
+                      'if [ "$1" = "--version" ]; then echo "version: 9 (abc1234)" >&2; exit 0; fi\n'
+                      f'cat "{FIXTURES / "llama_server_help.txt"}"\n')
+    binary.chmod(0o755)
+    (build / "CMakeCache.txt").write_text(
+        "# comment\nCMAKE_BUILD_TYPE:STRING=Release\nGGML_CUDA:BOOL=OFF\n"
+        "GGML_CUDA_FA_QUANTS:STRING=q4_0-q4_0;q8_0-q8_0;f16-f16\n")
+    models = tmp_path / "models"
+    models.mkdir()
+    for combo in COMBOS.values():
+        (models / combo.model.gguf_file).write_bytes(combo.id.encode())
+    essays = tmp_path / "essays"
+    essays.mkdir()
+    (essays / "a.txt").write_text("An essay.")
+    return {"binary": binary, "models": models, "essays": essays, "results": tmp_path / "results"}
+
+
+def _check_args(lab, *extra):
+    return ["check", "--binary", str(lab["binary"]), "--models", str(lab["models"]),
+            "--essays", str(lab["essays"]), "--results-dir", str(lab["results"]), *extra]
+
+
+def test_check_writes_env_json_without_gpu(monkeypatch, lab):
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    assert main(_check_args(lab)) == 0
+    env = json.loads((lab["results"] / "run1" / "env.json").read_text())
+    assert {"gpu", "gpu_processes", "shared_gpu", "llama_server_version", "llama_cpp_version",
+            "build_options", "server_features", "models", "essays", "python", "packages",
+            "repo", "disk_free_gib", "problems"} <= set(env)
+    assert env["gpu"] is None and env["shared_gpu"] is False and env["problems"] == []
+    assert "version: 9" in env["llama_server_version"]
+    assert env["llama_cpp_version"] == (Path(cli.__file__).parent / "LLAMA_CPP_VERSION").read_text().strip()
+    assert env["build_options"]["GGML_CUDA_FA_QUANTS"] == "q4_0-q4_0;q8_0-q8_0;f16-f16"
+    assert env["build_options"]["GGML_CUDA"] == "OFF"
+    assert env["build_options"]["CMAKE_BUILD_TYPE"] == "Release"
+    for combo in COMBOS.values():
+        m = env["models"][combo.model.gguf_file]
+        assert m["sha256"] == hashlib.sha256(combo.id.encode()).hexdigest()
+    assert env["essays"]["files"] == 1
+    assert "requests" in env["packages"]
+    assert len(env["repo"]["commit"]) == 40 and isinstance(env["repo"]["dirty"], bool)
+
+
+def test_check_fails_on_missing_inputs(monkeypatch, lab, capsys):
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    (lab["models"] / COMBOS["C3"].model.gguf_file).unlink()
+    assert main(_check_args(lab)) != 0
+    assert COMBOS["C3"].model.gguf_file in capsys.readouterr().err
+
+
+def test_check_model_path_override(monkeypatch, lab, tmp_path):
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    tiny = tmp_path / "tiny.gguf"
+    tiny.write_bytes(b"tiny")
+    assert main(_check_args(lab, "--models", str(tmp_path / "nowhere"), "--model-path", str(tiny))) == 0
+    env = json.loads((lab["results"] / "run1" / "env.json").read_text())
+    assert set(env["models"]) == {"tiny.gguf"}
+
+
+def test_check_allow_shared(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_missing_inputs", lambda args: [])
+    monkeypatch.setattr(cli, "_collect_env", lambda args: {})
+    monkeypatch.setattr(cli, "_env_problems", lambda env: [])
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: [(42, "python", 3000)])
+    assert main(["check", "--allow-shared"]) == 0
+    env = json.loads((tmp_path / "results" / "run1" / "env.json").read_text())
+    assert env["shared_gpu"] is True and env["gpu_processes"][0]["name"] == "python"
+
+
+def test_env_problems_cuda_build_without_mixed_fa_quants():
+    env = {"llama_server_version": "v", "server_features": {}, "llama_cpp_version": "b1",
+           "build_options": {"GGML_CUDA": "ON",
+                             "GGML_CUDA_FA_QUANTS": "q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16"}}
+    [problem] = cli._env_problems(env)
+    assert "q4_0-f16" in problem and "f16-q4_0" in problem and "q8_0-q4_0" in problem
+    assert "build_llamacpp.sh" in problem
+    env["build_options"]["GGML_CUDA_FA_QUANTS"] = ";".join(cli.REQUIRED_FA_QUANTS)
+    assert cli._env_problems(env) == []
+    env["build_options"]["GGML_CUDA_FA_QUANTS"] = "all"
+    assert cli._env_problems(env) == []
+
+
+def test_env_problems_wrong_llama_cpp_tag():
+    env = {"llama_server_version": "v", "server_features": {}, "llama_cpp_version": "b12342",
+           "build_options": {"GGML_CUDA": "OFF"},
+           "llama_cpp_source": {"commit": "x", "describe": "b12000"}}
+    [problem] = cli._env_problems(env)
+    assert "b12000" in problem and "b12342" in problem
