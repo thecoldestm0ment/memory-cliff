@@ -564,6 +564,23 @@ def test_kv_mismatch_is_not_rerun_in_the_same_run(world, tmp_path, capsys):
     assert "--run-id" in capsys.readouterr().err
 
 
+def test_warns_about_kv_mismatch_in_another_job_folder(world, tmp_path, capsys):
+    w = world()
+    run_dir = tmp_path / "results" / "run1"
+    for folder, kv in (("phase2", "q4_0-f16"), ("dry_run.old", "f16-f16")):
+        (run_dir / folder).mkdir(parents=True)
+        (run_dir / folder / "status.jsonl").write_text(json.dumps(
+            {"phase": folder, "combo": "C1", "kv": kv, "status": "kv_mismatch"}) + "\n")
+    job = _job(tmp_path, [_task(S1, 2048)], name="rerun", phase="rerun")
+    assert cli._run_one_condition(C1, KVSpec("q4_0", "f16"), job) == "ok"   # warn only
+    err = capsys.readouterr().err
+    assert "warning" in err and str(run_dir / "phase2" / "status.jsonl") in err
+    assert len(w.calls) == 1
+    # a folder moved aside (dry_run.old) is not a job folder: no warning
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    assert "kv_mismatch" not in capsys.readouterr().err
+
+
 def test_run_job_says_stop_after_kv_mismatch(world, tmp_path, capsys):
     world(log_kv=("f16", "f16"))
     job = _job(tmp_path, [_task(S1, 2048)])

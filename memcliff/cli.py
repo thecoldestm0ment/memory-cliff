@@ -45,7 +45,9 @@ Re-running a command resumes it: recorded trials are skipped, request failures a
 retried, and the lengths in the condition's most recent "ok" line's "oom_lengths" are
 not tried again unless --retry-oom is given (their earlier result stands). A condition
 with nothing left to run is reported complete without a new line. A condition with a
-kv_mismatch line is not run again under the same --run-id (re-measure in a new one).
+kv_mismatch line in a job folder is not run again in that folder (re-measure it in a new
+--run-id); a kv_mismatch line for it in another job folder of the run only prints a
+warning before it runs (analysis excludes per job folder).
 
 Every job folder gets job_meta.json at its first start (task file sha256s, repo commit
 and dirty flag, `llama-server --version`, build options, model file, and the names and
@@ -69,6 +71,7 @@ import importlib.metadata
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -138,6 +141,8 @@ BUILD_OPTIONS = ("GGML_CUDA", "GGML_CUDA_FA", "GGML_CUDA_FA_ALL_QUANTS", "GGML_C
                  "LLAMA_CURL")
 
 Cell = tuple  # (Scenario, length, depth_idx, rep)
+# job folder names under results/<run_id>/ (a folder moved aside, e.g. dry_run.old, is not one)
+JOB_NAME_RE = re.compile(r"phase\d+|rerun|copy_check|dry_run(?:_C\d+)?")
 
 
 class SetupError(RuntimeError):
@@ -571,6 +576,23 @@ def _fallback_lines(text: str) -> list[str]:
     return [ln for ln in text.splitlines() if FALLBACK_RE.search(ln)]
 
 
+def _mismatch_elsewhere(job: Job, combo: Combo, kv: KVSpec) -> list[Path]:
+    """status.jsonl files of the run's OTHER job folders (JOB_NAME_RE; folders moved aside
+    such as dry_run.old do not count) with a kv_mismatch line for (combo, kv)."""
+    run_dir = job.out_dir.parent
+    if not run_dir.is_dir():
+        return []
+    found = []
+    for d in sorted(run_dir.iterdir()):
+        if d == job.out_dir or not d.is_dir() or not JOB_NAME_RE.fullmatch(d.name):
+            continue
+        path = d / "status.jsonl"
+        if any(r.get("status") == "kv_mismatch" and r.get("combo") == combo.id
+               and r.get("kv") == kv.label for r in _read_jsonl(path)):
+            found.append(path)
+    return found
+
+
 def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False) -> str:
     """Run the job's not-yet-recorded trials for one KV condition, append its status line
     (module docstring) and return the status.
@@ -605,6 +627,11 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
         return "ok"
     feats = job.feats()
     _say(f"[{label}] {len(pending)} of {len(tasks)} trials to run")
+    elsewhere = [] if capture else _mismatch_elsewhere(job, combo, kv)
+    if elsewhere:
+        _warn(f"[{label}] another job folder of this --run-id has a kv_mismatch line for this "
+              f"condition: {', '.join(map(str, elsewhere))}. This job runs it anyway (analysis "
+              "excludes only that folder's data for it); mention it when sending the results home")
     before = _other_gpu_processes()
     if before:
         _warn(f"other processes on the GPU: {_describe_procs(before)} (recorded as shared_gpu)")
@@ -958,13 +985,18 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     _say(f"  trials: {data['n_valid']} valid, {data['n_invalid']} invalid; "
          f"{data['n_oom_cells']} out-of-memory cells; {data['n_reduced_ctx']} at reduced ctx")
     for row in summary["data"]["kv_mismatch"]:
-        _say(f"  kv_mismatch: {row['combo']} {row['kv']} excluded from {row['run_id']}"
-             f"{', taken from ' + row['replaced_by'] if row['replaced_by'] else ' (no re-measure)'}")
+        where = f"{row['run_id']}/{row['job']}"
+        _say(f"  kv_mismatch: {row['combo']} {row['kv']} excluded from {where}"
+             f"{', taken from ' + row['replaced_by'] + '/' + row['job'] if row['replaced_by'] else ' (no re-measure)'}")
     for flag in summary["versions"]["flags"]:
         _warn(flag)
-    _say("confirmatory tests (C1, paired exact McNemar, Holm over 3, alpha 0.05):")
-    for t in summary["confirmatory"]["tests"]:
-        verdict = "supported" if t["supported"] else "not supported"
+    conf = summary["confirmatory"]
+    _say(f"confirmatory tests (C1, paired exact McNemar, Holm over the {conf['n_evaluable']} "
+         f"evaluable of {conf['n_tests']}, alpha 0.05):")
+    verdicts = {"supported": "supported", "not supported": "not supported",
+                "not evaluable": "평가 불가 / not evaluable"}
+    for t in conf["tests"]:
+        verdict = verdicts[t["verdict"]]
         _say(f"  {t['hypothesis']} {t['cond_a']} vs {t['cond_b']}: pairs {t['n_pairs']}/"
              f"{t['n_expected']} ({t['dropped_oom']} out of memory, "
              f"{t['dropped_invalid_or_missing']} invalid/missing), b {t['b']} c {t['c']}, "
@@ -1358,7 +1390,8 @@ def _parser() -> argparse.ArgumentParser:
                        help="score a run and write summary.json and tables (at home)")
     a.add_argument("--remeasure-run-id", action="append", default=[], metavar="ID",
                    help="a later run that re-measured kv_mismatch conditions (repeatable, "
-                        "oldest first); only those conditions are taken from it")
+                        "oldest first); only the primary run's kv_mismatch (condition, job "
+                        "folder) units and memory curves are taken from it")
     a.add_argument("--out", default=None, help="output folder (default: analysis/<run-id>)")
     a.set_defaults(func=cmd_analyze)
     return p
