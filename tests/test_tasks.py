@@ -55,10 +55,9 @@ def test_make_prompt(tok):
     assert make_prompt("DOC", "Q?", tok) == "<user>DOC\n\nQ? Answer with the exact value only.</user>"
 
 
-def test_unsupported_scenarios_raise(essays, tok):
-    for sc in (Scenario.S4, Scenario.S6):
-        with pytest.raises(ValueError):
-            build_tasks("m", (sc,), essays, tok, **SHORT)
+def test_s6_without_log_lines_raises(essays, tok):
+    with pytest.raises(ValueError):
+        build_tasks("m", (Scenario.S6,), essays, tok, **SHORT)
 
 
 class ChunkTokenizer(WhitespaceTokenizer):

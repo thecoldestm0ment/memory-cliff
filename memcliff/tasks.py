@@ -15,11 +15,11 @@ from pathlib import Path
 from memcliff.config import DEPTHS, LENGTHS, REPS, Scenario
 from memcliff.haystack import Haystack
 from memcliff.needles import Needle, make_needle, make_phrase_needle
+from memcliff.special_docs import lookalike_distractors, make_log_needle, make_lookalike_needle
 from memcliff.tokenizer import Tokenizer
 
 PROMPT_TOLERANCE = 16
 ANSWER_INSTRUCTION = "Answer with the exact value only."
-_SUPPORTED = (Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S3C)
 
 
 @dataclass(frozen=True)
@@ -44,41 +44,53 @@ def make_prompt(document: str, question: str, tok: Tokenizer) -> str:
     return tok.apply_template(f"{document}\n\n{question} {ANSWER_INSTRUCTION}")
 
 
-def _needle(scenario: Scenario, depth_idx: int, rep: int, tok: Tokenizer) -> Needle:
+def _needle(scenario: Scenario, depth_idx: int, rep: int, tok: Tokenizer,
+            log_lines: list[str] | None) -> Needle:
     if scenario is Scenario.S3C:
         # control for S3: phrase with as many tokens as the S3 hash of the same slot
         target = len(tok.tokenize(make_needle(Scenario.S3, depth_idx, rep).value))
         return make_phrase_needle(target, tok, depth_idx, rep)
+    if scenario is Scenario.S4:
+        return make_lookalike_needle(depth_idx, rep)
+    if scenario is Scenario.S6:
+        return make_log_needle(depth_idx, rep, log_lines=log_lines)
     return make_needle(scenario, depth_idx, rep)
 
 
 def build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str],
                 tok: Tokenizer, lengths: tuple[int, ...] = LENGTHS,
-                reps: int = REPS) -> list[Task]:
+                reps: int = REPS, log_lines: list[str] | None = None) -> list[Task]:
     """Tasks for every (scenario, length, depth, rep); each prompt has `length`
-    tokens within ±PROMPT_TOLERANCE."""
+    tokens within ±PROMPT_TOLERANCE.
+
+    S4 documents are essays with look-alike distractors (their values go to
+    `Task.distractors`); S6 documents are built from `log_lines`, required then."""
     scenarios = tuple(Scenario(s) for s in scenarios)
-    for s in scenarios:
-        if s not in _SUPPORTED:
-            raise ValueError(f"build_tasks does not support {s.value} yet")
-    hay = Haystack(essays, tok)
+    if Scenario.S6 in scenarios and log_lines is None:
+        raise ValueError("S6 tasks need log_lines")
+    essay_hay = Haystack(essays, tok)
     tasks: list[Task] = []
     for sc in scenarios:
-        needles = {(d, r): _needle(sc, d, r, tok)
+        hay = Haystack.from_lines(log_lines, tok) if sc is Scenario.S6 else essay_hay
+        needles = {(d, r): _needle(sc, d, r, tok, log_lines)
                    for d in range(len(DEPTHS)) for r in range(reps)}
         for length in lengths:
             for d, depth in enumerate(DEPTHS):
                 for r in range(reps):
                     n = needles[d, r]
+                    extra, distractors = (lookalike_distractors(n, length)
+                                          if sc is Scenario.S4 else ((), ()))
                     prompt, n_tokens = hay.build(
                         n.sentence, length, depth, r,
-                        wrap=lambda doc, q=n.question: make_prompt(doc, q, tok))
+                        wrap=lambda doc, q=n.question: make_prompt(doc, q, tok),
+                        extra=extra)
                     if abs(n_tokens - length) > PROMPT_TOLERANCE:
                         raise ValueError(
                             f"prompt for {task_key(model_id, sc, length, d, r)} has "
                             f"{n_tokens} tokens, outside {length}±{PROMPT_TOLERANCE}")
                     tasks.append(Task(task_key(model_id, sc, length, d, r), model_id, sc,
-                                      length, d, r, prompt, n_tokens, n.value))
+                                      length, d, r, prompt, n_tokens, n.value,
+                                      distractors))
     return tasks
 
 

@@ -55,3 +55,50 @@ def essays() -> list[str]:
     """Four short English essays of two paragraphs each (ordinary sentences)."""
     p = _ESSAY_PARAGRAPHS
     return [f"{p[i]}\n\n{p[(i + 1) % len(p)]}" for i in range(len(p))]
+
+
+_LOG_LINES = (
+    "Dec 10 06:55:46 LabSZ sshd[24200]: reverse mapping checking getaddrinfo for host-77-41.example failed - POSSIBLE BREAK-IN ATTEMPT!",
+    "Dec 10 06:55:46 LabSZ sshd[24200]: Invalid user webmaster from 173.234.31.186",
+    "Dec 10 06:55:46 LabSZ sshd[24200]: input_userauth_request: invalid user webmaster [preauth]",
+    "Dec 10 06:55:46 LabSZ sshd[24200]: pam_unix(sshd:auth): check pass; user unknown",
+    "Dec 10 06:55:48 LabSZ sshd[24200]: Failed password for invalid user webmaster from 173.234.31.186 port 38926 ssh2",
+    "Dec 10 06:55:48 LabSZ sshd[24200]: Connection closed by 173.234.31.186 [preauth]",
+    "Dec 10 07:02:47 LabSZ sshd[24203]: Connection closed by 212.47.254.145 [preauth]",
+    "Dec 10 07:07:38 LabSZ sshd[24206]: Invalid user test9 from 52.80.34.196",
+    "Dec 10 07:07:38 LabSZ sshd[24206]: input_userauth_request: invalid user test9 [preauth]",
+    "Dec 10 07:07:45 LabSZ sshd[24206]: Failed password for invalid user test9 from 52.80.34.196 port 36060 ssh2",
+    "Dec 10 07:07:45 LabSZ sshd[24206]: Received disconnect from 52.80.34.196: 11: Bye Bye [preauth]",
+    "Dec 10 07:08:28 LabSZ sshd[24208]: reverse mapping checking getaddrinfo for ns.example-isp.net [103.79.141.133] failed - POSSIBLE BREAK-IN ATTEMPT!",
+    "Dec 10 07:08:28 LabSZ sshd[24208]: Invalid user deploy-bot from 103.79.141.133",
+    "Dec 10 07:08:30 LabSZ sshd[24208]: Failed password for invalid user deploy-bot from 103.79.141.133 port 52115 ssh2",
+    "Dec 10 07:11:42 LabSZ sshd[24224]: Accepted password for fztu from 119.137.62.142 port 49116 ssh2",
+    "Dec 10 07:11:42 LabSZ sshd[24224]: pam_unix(sshd:session): session opened for user fztu by (uid=0)",
+    "Dec 10 07:13:31 LabSZ CRON[24227]: pam_unix(cron:session): session opened for user root by (uid=0)",
+    "Dec 10 07:13:31 LabSZ CRON[24227]: pam_unix(cron:session): session closed for user root",
+    "Dec 10 07:13:43 LabSZ sshd[24229]: Did not receive identification string from 181.214.87.4",
+    "Dec 10 07:21:53 LabSZ sshd[24241]: Invalid user admin from 116.31.116.24",
+    "Dec 10 07:21:53 LabSZ sshd[24241]: input_userauth_request: invalid user admin [preauth]",
+    "Dec 10 07:21:55 LabSZ sshd[24241]: Failed password for invalid user admin from 116.31.116.24 port 29160 ssh2",
+    "Dec 10 07:21:55 LabSZ sshd[24241]: Disconnecting: Too many authentication failures for admin [preauth]",
+    "Dec 10 07:27:50 LabSZ sshd[24245]: Accepted publickey for jenkins from 10.4.17.23 port 51744 ssh2",
+    "Dec 10 07:27:50 LabSZ sshd[24245]: pam_unix(sshd:session): session opened for user jenkins by (uid=0)",
+    "Dec 10 07:28:03 LabSZ sshd[24245]: pam_unix(sshd:session): session closed for user jenkins",
+    "Dec 10 07:32:24 LabSZ sshd[24251]: Received disconnect from 5.188.10.180: 11: disconnected by user",
+    "Dec 10 07:35:15 LabSZ sshd[24254]: Invalid user oracle from 112.95.230.3",
+    "Dec 10 07:35:17 LabSZ sshd[24254]: Failed password for invalid user oracle from 112.95.230.3 port 55386 ssh2",
+    "Dec 10 07:35:17 LabSZ sshd[24254]: Connection closed by 112.95.230.3 [preauth]",
+    "Dec 10 07:42:49 LabSZ sshd[24260]: Invalid user ubnt from 61.177.172.47",
+    "Dec 10 07:42:51 LabSZ sshd[24260]: Failed password for invalid user ubnt from 61.177.172.47 port 1052 ssh2",
+    "Dec 10 07:51:15 LabSZ systemd[1]: Started Session 4182 of user fztu.",
+    "Dec 10 07:58:02 LabSZ sshd[24270]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=183.62.140.253 user=root",
+    "Dec 10 07:58:04 LabSZ sshd[24270]: Failed password for root from 183.62.140.253 port 48244 ssh2",
+    "Dec 10 07:58:04 LabSZ sshd[24270]: Received disconnect from 183.62.140.253: 11: Bye Bye [preauth]",
+)
+
+
+@pytest.fixture
+def log_lines() -> list[str]:
+    """Synthetic sshd/syslog lines (non-documentation IPs). Contains the service
+    account names "jenkins" and "deploy-bot", which are in the S6 user pool."""
+    return list(_LOG_LINES)

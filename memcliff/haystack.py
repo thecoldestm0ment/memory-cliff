@@ -1,16 +1,22 @@
-"""Long "haystack" documents: essay filler with one needle sentence at a depth.
+"""Long "haystack" documents: filler text with a needle at a depth.
+
+The filler is a sequence of text units: essay sentences (`Haystack(essays, tok)`)
+or log lines (`Haystack.from_lines(lines, tok)`). Besides the needle, further
+sentences can be inserted at their own depths (S4 look-alike distractors).
 
 Token budgets are reached without repeatedly tokenizing whole documents: the
-corpus is split into sentences once, each sentence's token count is memoized,
-sentences are assembled by those cached counts (the last one cut at a word
-boundary to close the gap), and the assembled text is then measured with at
-most `_MAX_MEASURES` full tokenize calls, re-targeting after each.
+corpus is split into units once, each unit's token count is memoized, units are
+assembled by those cached counts (the last one cut at a word boundary to close
+the gap), and the assembled text is then measured with at most `_MAX_MEASURES`
+full tokenize calls, re-targeting after each.
 """
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
+from itertools import accumulate
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 from memcliff.tokenizer import Tokenizer
 
@@ -20,7 +26,8 @@ _SENTENCE_GAP = re.compile(r"(?<=[.!?])\s+|(?<=[.!?][\"')\]])\s+")
 _MAX_MEASURES = 3   # full-document tokenize calls per document
 _CLOSE_ENOUGH = 2   # stop re-targeting once within this many tokens
 
-Unit = tuple[str, str]  # (sentence text, separator that follows it)
+Unit = tuple[str, str]      # (unit text, separator that follows it)
+Insert = tuple[str, float]  # (sentence, relative depth) inserted besides the needle
 
 
 def load_corpus(essay_dir: Path) -> list[str]:
@@ -40,14 +47,43 @@ def split_sentences(text: str) -> list[Unit]:
     return units
 
 
+def _boundary(cum: list[int], goal: float) -> int:
+    """Index k minimising |cum[k] - goal| (earliest on ties); `cum` is increasing."""
+    i = bisect_left(cum, goal)
+    if i == len(cum):
+        return i - 1
+    if i > 0 and goal - cum[i - 1] <= cum[i] - goal:
+        return i - 1
+    return i
+
+
 class Haystack:
-    """Essay corpus prepared once for building many documents with one tokenizer."""
+    """Filler corpus prepared once for building many documents with one tokenizer.
+
+    `sources` are lists of units; the filler for repetition `rep` reads sources
+    from index `rep` onward, cycling."""
+
+    needle_sep = " "      # separator written after each inserted sentence
+    fragment_end = "."    # appended to the word-prefix that closes the budget
 
     def __init__(self, essays: list[str], tok: Tokenizer) -> None:
+        self._setup([split_sentences(e) for e in essays], tok)
+
+    @classmethod
+    def from_lines(cls, lines: list[str], tok: Tokenizer) -> Haystack:
+        """Line-based filler (logs): one source per non-blank line, in order, so the
+        filler for `rep` starts at line `rep`; every line and the needle end in '\\n'."""
+        hay = cls.__new__(cls)
+        hay._setup([[(ln.rstrip(), "\n")] for ln in lines if ln.strip()], tok)
+        hay.needle_sep = "\n"
+        hay.fragment_end = ""
+        return hay
+
+    def _setup(self, sources: list[list[Unit]], tok: Tokenizer) -> None:
         self.tok = tok
-        self.essays = [split_sentences(e) for e in essays]
-        if not any(self.essays):
-            raise ValueError("essay corpus contains no sentences")
+        self.sources = sources
+        if not any(self.sources):
+            raise ValueError("filler corpus contains no text units")
         self._counts: dict[str, int] = {}
 
     def count(self, text: str) -> int:
@@ -57,21 +93,22 @@ class Haystack:
         return n
 
     def _fragment(self, text: str, n_tokens: int, gap: int) -> str | None:
-        """A word-prefix of `text` estimated at about `gap` tokens, ended with '.'."""
+        """A word-prefix of `text` estimated at about `gap` tokens, ended with
+        `fragment_end`."""
         words = text.split()
         k = min(round(gap * len(words) / n_tokens), len(words) - 1)
         if k <= 0:
             return None
-        return " ".join(words[:k]).rstrip(",;:-") + "."
+        return " ".join(words[:k]).rstrip(",;:-") + self.fragment_end
 
     def filler(self, rep: int, n_tokens: int) -> tuple[list[Unit], list[int]]:
-        """Sentences from essay `rep` onward (cycling) totalling about `n_tokens`."""
+        """Units from source `rep` onward (cycling) totalling about `n_tokens`."""
         units: list[Unit] = []
         counts: list[int] = []
         total = 0
         i = rep
         while total < n_tokens:
-            for text, sep in self.essays[i % len(self.essays)]:
+            for text, sep in self.sources[i % len(self.sources)]:
                 c = self.count(text)
                 if total + c > n_tokens:
                     frag = self._fragment(text, c, n_tokens - total)
@@ -85,29 +122,36 @@ class Haystack:
             i += 1
         return units, counts
 
-    @staticmethod
-    def render(needle_sentence: str, units: list[Unit], counts: list[int],
-               depth: float) -> str:
-        """Insert the needle at the sentence boundary nearest `depth` of the filler."""
-        goal = depth * sum(counts)
-        best_k, best_err, cum = 0, abs(goal), 0
-        for k, c in enumerate(counts, start=1):
-            cum += c
-            if abs(cum - goal) < best_err:
-                best_k, best_err = k, abs(cum - goal)
-        doc = units[:best_k] + [(needle_sentence, " ")] + units[best_k:]
+    def render(self, needle_sentence: str, units: list[Unit], counts: list[int],
+               depth: float, extra: Sequence[Insert] = ()) -> str:
+        """Insert the needle (and each `extra` sentence) at the unit boundary nearest
+        its depth of the filler; sentences sharing a boundary go in depth order."""
+        cum = [0, *accumulate(counts)]
+        inserts = sorted([(depth, needle_sentence), *((d, s) for s, d in extra)],
+                         key=lambda x: x[0])
+        at: dict[int, list[str]] = {}
+        for d, sent in inserts:
+            at.setdefault(_boundary(cum, d * cum[-1]), []).append(sent)
+        doc: list[Unit] = []
+        for k in range(len(units) + 1):
+            doc += [(sent, self.needle_sep) for sent in at.get(k, ())]
+            if k < len(units):
+                doc.append(units[k])
         return "".join(t + s for t, s in doc).rstrip()
 
     def build(self, needle_sentence: str, target: int, depth: float, rep: int,
-              wrap: Callable[[str], str] = lambda d: d) -> tuple[str, int]:
-        """Document whose wrapped form `wrap(doc)` has about `target` tokens.
+              wrap: Callable[[str], str] = lambda d: d,
+              extra: Sequence[Insert] = ()) -> tuple[str, int]:
+        """Document whose wrapped form `wrap(doc)` has about `target` tokens, with
+        the needle at `depth` and each `extra` (sentence, depth) at its depth.
 
         Returns (wrap(doc), its token count)."""
-        overhead = len(self.tok.tokenize(wrap(""))) + self.count(needle_sentence)
+        overhead = (len(self.tok.tokenize(wrap(""))) + self.count(needle_sentence)
+                    + sum(self.count(s) for s, _ in extra))
         filler_target = target - overhead
         for _ in range(_MAX_MEASURES):
             units, counts = self.filler(rep, max(filler_target, 0))
-            out = wrap(self.render(needle_sentence, units, counts, depth))
+            out = wrap(self.render(needle_sentence, units, counts, depth, extra))
             n = len(self.tok.tokenize(out))
             if abs(target - n) <= _CLOSE_ENOUGH:
                 break
