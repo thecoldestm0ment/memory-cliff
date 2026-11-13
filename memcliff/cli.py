@@ -20,6 +20,8 @@ Commands, in the order docs/runbook.md uses them:
                 (240 trials)
   memory-curve  design 6-4 memory curve for one combo (needs nvidia-smi)
   bundle        memcliff_<run_id>.tar.gz of results/<run_id> and tasks/*/manifest.json
+  analyze       at home: score results/<run_id> (+ --remeasure-run-id runs) against tasks/ and
+                write summary.json and CSV tables to analysis/<run_id>/ (memcliff/analysis.py)
 
 One condition (dry-run, copy-check, run, rerun-subset): note other GPU processes ->
 sample GPU memory (when nvidia-smi exists) -> start llama-server down
@@ -859,6 +861,42 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     return 0
 
 
+def _fmt(value, spec: str = ".3f") -> str:
+    return "-" if value is None else format(value, spec)
+
+
+def cmd_analyze(args: argparse.Namespace) -> int:
+    from memcliff import analysis   # pandas/scipy only for this command
+
+    out = Path(args.out) if args.out else Path("analysis") / args.run_id
+    try:
+        summary = analysis.analyze_run(Path(args.results_dir), args.run_id, Path(args.tasks_dir),
+                                       out, tuple(args.remeasure_run_id))
+    except analysis.AnalysisError as e:
+        _err(str(e))
+        return 2
+    data = summary["data"]["totals"]
+    _say(f"analysis of {args.run_id} -> {out}/summary.json (+ CSV tables)")
+    _say(f"  trials: {data['n_valid']} valid, {data['n_invalid']} invalid; "
+         f"{data['n_oom_cells']} out-of-memory cells; {data['n_reduced_ctx']} at reduced ctx")
+    for row in summary["data"]["kv_mismatch"]:
+        _say(f"  kv_mismatch: {row['combo']} {row['kv']} excluded from {row['run_id']}"
+             f"{', taken from ' + row['replaced_by'] if row['replaced_by'] else ' (no re-measure)'}")
+    for flag in summary["versions"]["flags"]:
+        _warn(flag)
+    _say("confirmatory tests (C1, paired exact McNemar, Holm over 3, alpha 0.05):")
+    for t in summary["confirmatory"]["tests"]:
+        verdict = "supported" if t["supported"] else "not supported"
+        _say(f"  {t['hypothesis']} {t['cond_a']} vs {t['cond_b']}: pairs {t['n_pairs']}/"
+             f"{t['n_expected']} ({t['dropped_oom']} out of memory, "
+             f"{t['dropped_invalid_or_missing']} invalid/missing), b {t['b']} c {t['c']}, "
+             f"diff {_fmt(t['diff'])} [{_fmt(t['diff_ci_low'])}, {_fmt(t['diff_ci_high'])}], "
+             f"p {_fmt(t['p'], '.3g')}, Holm p {_fmt(t['p_holm'], '.3g')} -> {verdict}")
+    h1 = summary["h1"]
+    _say(f"H1 (descriptive): cliff in {h1['n_with_cliff']} of {h1['n_curves']} C1 curves")
+    return 0
+
+
 def cmd_gen_tasks(args: argparse.Namespace) -> int:
     combo = next(c for c in COMBOS.values() if c.model.id == args.model_id)
     scenarios = args.scenarios or _model_scenarios(args.model_id)
@@ -1220,6 +1258,14 @@ def _parser() -> argparse.ArgumentParser:
     b.add_argument("--with-tasks", action="store_true",
                    help="also pack tasks/*/*.jsonl (needed once at home for scoring)")
     b.set_defaults(func=cmd_bundle)
+
+    a = sub.add_parser("analyze", parents=[paths],
+                       help="score a run and write summary.json and tables (at home)")
+    a.add_argument("--remeasure-run-id", action="append", default=[], metavar="ID",
+                   help="a later run that re-measured kv_mismatch conditions (repeatable, "
+                        "oldest first); only those conditions are taken from it")
+    a.add_argument("--out", default=None, help="output folder (default: analysis/<run-id>)")
+    a.set_defaults(func=cmd_analyze)
     return p
 
 

@@ -1,0 +1,1419 @@
+"""Analysis of experiment results (docs/preregistration.md sections 3, 4 and 6).
+
+`analyze_run` reads results/<run_id>/ (and re-measure runs), scores every answer with
+memcliff.scoring against the task files, and writes summary.json plus CSV tables:
+success rates with Wilson intervals, reliable lengths (80/90/95 %), cliffs (H1,
+descriptive), onset lengths, the three confirmatory paired McNemar tests (C1 H2/H3/H4,
+Holm, alpha 0.05) with Agresti-Min intervals, exploratory comparisons, failure shapes
+(H4, H7), fit lengths for small GPUs (H5), H6 memory ratios, speeds, answer-probability
+margins and reproducibility.
+
+Data rules (preregistration section 6):
+- a trial with several records (request failures are retried): the last line counts;
+- records with valid == false are left out of every rate and counted per condition;
+- a (combo, kv) condition with a "kv_mismatch" status line in any experiment job
+  (phase<N> or rerun) of a run is excluded from that whole run. If a later re-measure
+  run holds it without kv_mismatch, that condition's records and status lines come from
+  the latest such run; every other condition comes from the primary run only
+  (re-measure data of other conditions is ignored and listed). dry_run / copy_check
+  folders (and folders moved aside, e.g. dry_run.old) are not experiment jobs;
+- a (combo, kv, length) cell is out of memory iff it has no valid record and the length
+  is in the oom_lengths of any status line of that condition; "error" and "oom" lines
+  never drop a condition (they are listed with their detail);
+- trials answered by a server with ctx < CTX_SIZE are flagged reduced_ctx;
+- each experiment job's job_meta.json task sha256s must equal tasks/<model>/manifest.json,
+  and each task file read must match its manifest entry; otherwise AnalysisError;
+- memory curves: only status == "ok" points enter fits and H6 ratios.
+
+Every number in summary.json sits in an object whose "source" is "measured" (counted or
+read in this experiment) or "computed" (small-GPU conversion: fit lengths, H5 usable
+lengths, H6 ratios), and result objects carry "exploratory" as the preregistration marks
+them. The "parameters" block holds the registered constants.
+"""
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import math
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from enum import Enum
+from fractions import Fraction
+from pathlib import Path
+from typing import Iterable, Mapping, Sequence
+
+import numpy as np
+import pandas as pd
+from scipy.stats import binomtest
+
+from memcliff.config import (
+    CTX_HEADROOM, CTX_SIZE, DEPTHS, GPU_SIZES_GIB, LENGTHS, PHASES, REPS, RESERVE_GIB,
+    RESERVE_RANGE_GIB, Scenario,
+)
+from memcliff.memory import MemPoint
+from memcliff.scoring import normalize_s3c, score
+from memcliff.tasks import read_tasks
+
+# ---------------------------------------------------------------- registered constants
+ALPHA = 0.05
+Z95 = 1.96
+MAIN_THRESHOLD = 0.9
+THRESHOLDS = (0.8, 0.9, 0.95)
+CLIFF_DROP = 0.5
+SILENT_FAILURE_LEVEL = 0.5       # H7: "many silent failures" above this share
+RESERVES_GIB = (RESERVE_RANGE_GIB[0], RESERVE_GIB, RESERVE_RANGE_GIB[1])
+BASELINE_KV = "f16-f16"
+KV_TYPE_RATIO = {"f16": 1.0, "q8_0": 8.5 / 16, "q4_0": 4.5 / 16}
+BASIC_SCENARIOS = ("S1", "S2", "S3")
+H1_SCENARIOS = ("S1", "S2", "S3", "S3c")
+MEASURED, COMPUTED = "measured", "computed"
+
+MANIFEST = "manifest.json"
+JOB_META = "job_meta.json"
+STATUS_FILE = "status.jsonl"
+MEMORY_DIR = "memory"
+JOB_KINDS = {"phase": re.compile(r"phase(\d+)"), "rerun": re.compile(r"rerun")}
+TRIAL_COLS = ("combo", "kv", "scenario", "length", "depth_idx", "rep")
+_EPS = 1e-9
+
+COLUMNS = ("run_id", "job", "trial", "task_key", "combo", "kv", "model_id", "scenario", "length",
+           "depth_idx", "depth", "rep", "ctx", "reduced_ctx", "valid", "invalid_reason",
+           "output", "answer", "correct", "failure", "extracted", "char_match", "char_units",
+           "matched_distractor", "tokens_evaluated", "truncated", "prompt_per_second",
+           "predicted_per_second", "top2", "error", "ts")
+TABLE_COLS = ("combo", "kv", "scenario", "length", "k", "n", "rate", "ci_low", "ci_high",
+              "n_reduced_ctx", "oom")
+DEPTH_COLS = ("combo", "kv", "scenario", "length", "depth_idx", "depth", "k", "n", "rate",
+              "ci_low", "ci_high", "n_reduced_ctx")
+
+Cond = tuple  # (combo, kv)
+Cell = tuple  # (combo, kv, length)
+
+
+class AnalysisError(ValueError):
+    """Result or task files that cannot be analysed as they are."""
+
+
+# ---------------------------------------------------------------- small helpers
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    """Objects of a JSON-lines file. An unreadable last line (a write cut off by an
+    interruption) is ignored; an unreadable earlier line is an error."""
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    out = []
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            if i == len(lines) - 1:
+                break
+            raise AnalysisError(f"{path}: unreadable JSON on line {i + 1}") from None
+        if not isinstance(obj, dict):
+            raise AnalysisError(f"{path}: line {i + 1} is not a JSON object")
+        out.append(obj)
+    return out
+
+
+def _plain(v):
+    return v.value if isinstance(v, Enum) else v
+
+
+def _values(v) -> tuple:
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return tuple(sorted(_plain(x) for x in v))
+    return (_plain(v),)
+
+
+def _missing(x) -> bool:
+    return x is None or (isinstance(x, float) and math.isnan(x))
+
+
+def _job_kind(name: str) -> str | None:
+    for kind, rx in JOB_KINDS.items():
+        if rx.fullmatch(name):
+            return kind
+    return None
+
+
+def _job_order(name: str) -> tuple:
+    m = JOB_KINDS["phase"].fullmatch(name)
+    return (0, int(m.group(1)), name) if m else (1, 0, name)
+
+
+def _char_units(scenario: str, answer: str) -> int | None:
+    """Units behind char_match: characters (S2/S3/S4/S6), answer words (S3c), none (S1)."""
+    if scenario == "S1":
+        return None
+    if scenario == "S3c":
+        return len(normalize_s3c(answer).split())
+    return len(answer.strip())
+
+
+def _exploratory(combo: str, scenario: str) -> bool:
+    """Per-curve descriptions: C1 S1-S3 and S3c belong to H1-H4; the rest is exploratory."""
+    return not (combo == "C1" and scenario in H1_SCENARIOS)
+
+
+def _jsonable(x):
+    if isinstance(x, dict):
+        return {str(k): _jsonable(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_jsonable(v) for v in x]
+    if isinstance(x, (set, frozenset)):
+        return [_jsonable(v) for v in sorted(x)]
+    if isinstance(x, (bool, np.bool_)):
+        return bool(x)
+    if isinstance(x, (int, np.integer)):
+        return int(x)
+    if isinstance(x, (float, np.floating, Fraction)):
+        f = float(x)
+        return f if math.isfinite(f) else None
+    if x is pd.NA:
+        return None
+    return x
+
+
+def _records(df: pd.DataFrame) -> list[dict]:
+    return [_jsonable(r) for r in df.to_dict(orient="records")]
+
+
+# ---------------------------------------------------------------- tasks and runs
+class _Tasks:
+    """Task files of tasks_dir, checked against their manifest; answers looked up by key."""
+
+    def __init__(self, tasks_dir: Path):
+        self.dir = Path(tasks_dir)
+        self._manifests: dict[str, tuple[Path, dict]] = {}
+        self._tasks: dict[tuple[str, str], dict[str, tuple]] = {}
+
+    def manifest(self, model_id: str) -> tuple[Path, dict]:
+        if model_id not in self._manifests:
+            path = self.dir / model_id / MANIFEST
+            if not path.is_file():
+                raise AnalysisError(f"{path} not found: the task files of {model_id} are needed "
+                                    "to score its answers (copy tasks/ from the lab server, or "
+                                    "pass --tasks-dir)")
+            self._manifests[model_id] = (path, json.loads(path.read_text(encoding="utf-8")))
+        return self._manifests[model_id]
+
+    def lookup(self, model_id: str, scenario: str) -> dict[str, tuple]:
+        """task key -> (scenario, length, depth_idx, rep, answer, distractors)."""
+        key = (model_id, scenario)
+        if key not in self._tasks:
+            mpath, manifest = self.manifest(model_id)
+            name = f"{scenario}.jsonl"
+            path = self.dir / model_id / name
+            if not path.is_file():
+                raise AnalysisError(f"{path} not found (listed for {model_id} in the results)")
+            sha = _sha256(path)
+            if manifest.get(name) != sha:
+                raise AnalysisError(f"{path} (sha256 {sha[:12]}) differs from its entry in {mpath} "
+                                    f"({str(manifest.get(name))[:12]}): the file changed after "
+                                    "gen-tasks; restore the file the experiment used")
+            self._tasks[key] = {t.key: (t.scenario.value, t.length, t.depth_idx, t.rep, t.answer,
+                                        t.distractors) for t in read_tasks(path)}
+        return self._tasks[key]
+
+
+@dataclass
+class _Run:
+    run_id: str
+    path: Path
+    jobs: dict[str, Path]       # experiment job folder name -> folder
+    metas: dict[str, dict]      # job name -> job_meta.json
+    status: list[dict]          # status lines of every experiment job (+ run_id, job)
+    mismatch: set               # conditions with a kv_mismatch line in this run
+    memory_metas: dict          # "memory/<combo>" -> memory/job_meta_<combo>.json (versions only)
+
+
+@dataclass
+class Loaded:
+    """One kind of job folders ("phase" or "rerun") of a primary run and its re-measure runs."""
+    df: pd.DataFrame            # valid records only, scored
+    df_all: pd.DataFrame        # last record per trial of the used conditions, invalid included
+    oom: set                    # out-of-memory cells (combo, kv, length)
+    status: list[dict]          # status lines of the used conditions, from their source run
+    sources: dict               # condition -> run_id its records come from
+    scenarios: dict             # condition -> scenarios (records and status-line phases)
+    report: dict                # conditions, kv_mismatch, ignored_remeasure, status_problems
+
+
+class _RunSet:
+    """A primary run folder (results/<run_id>) followed by re-measure run folders."""
+
+    def __init__(self, run_dirs: Sequence[Path], tasks_dir: Path):
+        if not run_dirs:
+            raise AnalysisError("no run folder given")
+        self.tasks = _Tasks(tasks_dir)
+        self.runs = [self._scan(Path(p)) for p in run_dirs]
+        ids = [r.run_id for r in self.runs]
+        if len(set(ids)) != len(ids):
+            raise AnalysisError(f"a run folder is given twice: {ids}")
+
+    # -------------------------------------------------------- scanning
+    def _scan(self, path: Path) -> _Run:
+        if not path.is_dir():
+            raise AnalysisError(f"run folder {path} not found")
+        jobs = {d.name: d for d in sorted(path.iterdir(), key=lambda d: _job_order(d.name))
+                if d.is_dir() and _job_kind(d.name)}
+        metas = {name: self._check_meta(d) for name, d in jobs.items()}
+        status = []
+        for name, d in jobs.items():
+            if (d / STATUS_FILE).exists():
+                status += [{**line, "run_id": path.name, "job": name}
+                           for line in _read_jsonl(d / STATUS_FILE)
+                           if "combo" in line and "kv" in line]
+        mismatch = {(s["combo"], s["kv"]) for s in status if s.get("status") == "kv_mismatch"}
+        memory_metas = {}
+        for f in sorted((path / MEMORY_DIR).glob("job_meta_*.json")):
+            try:
+                memory_metas[f"{MEMORY_DIR}/{f.stem[len('job_meta_'):]}"] = json.loads(f.read_text())
+            except json.JSONDecodeError as e:
+                raise AnalysisError(f"{f} is not valid JSON: {e}") from None
+        return _Run(path.name, path, jobs, metas, status, mismatch, memory_metas)
+
+    def _check_meta(self, job_dir: Path) -> dict:
+        path = job_dir / JOB_META
+        if not path.is_file():
+            raise AnalysisError(f"{path} not found: cannot tell which task files {job_dir} was "
+                                "run with")
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            raise AnalysisError(f"{path} is not valid JSON: {e}") from None
+        tasks = meta.get("tasks") if isinstance(meta, dict) else None
+        model_id = (tasks or {}).get("model_id")
+        files = (tasks or {}).get("files")
+        if not model_id or not isinstance(files, dict) or not files:
+            raise AnalysisError(f"{path} lists no task files (tasks.model_id, tasks.files)")
+        mpath, manifest = self.tasks.manifest(model_id)
+        bad = sorted(name for name, sha in files.items() if manifest.get(name) != sha)
+        if bad:
+            detail = "; ".join(f"{n}: run with {str(files[n])[:12]}, manifest has "
+                               f"{str(manifest.get(n))[:12]}" for n in bad)
+            raise AnalysisError(f"{path}: task file sha256 differ from {mpath} ({detail}). These "
+                                f"results were produced with other task files than {self.tasks.dir} "
+                                "holds; analyse them with the matching tasks (--tasks-dir)")
+        return meta
+
+    def _job_records(self, run: _Run, kind: str) -> tuple[dict, dict, list[dict]]:
+        """(trial -> last record, condition -> superseded record count, status lines) of
+        the jobs of `kind` in `run`."""
+        last: dict[str, dict] = {}
+        owner: dict[str, str] = {}
+        superseded: dict[Cond, int] = {}
+        for name, d in run.jobs.items():
+            if _job_kind(name) != kind:
+                continue
+            tasks_meta = run.metas[name]["tasks"]
+            for path in sorted(d.glob("answers_*.jsonl")):
+                for rec in _read_jsonl(path):
+                    need = [k for k in ("trial", "task_key", "combo", "kv", "model_id", "scenario",
+                                        "length", "depth_idx", "rep", "valid") if k not in rec]
+                    if need:
+                        raise AnalysisError(f"{path}: a record lacks {', '.join(need)}")
+                    if (rec["model_id"] != tasks_meta["model_id"]
+                            or f"{rec['scenario']}.jsonl" not in tasks_meta["files"]):
+                        raise AnalysisError(f"{path}: record {rec['trial']} ({rec['model_id']}, "
+                                            f"{rec['scenario']}) is not covered by the task files "
+                                            f"in {d / JOB_META}")
+                    t = rec["trial"]
+                    if owner.get(t, name) != name:
+                        raise AnalysisError(f"trial {t} is recorded in both {owner[t]} and {name} "
+                                            f"of {run.path}")
+                    if t in last:
+                        cond = (rec["combo"], rec["kv"])
+                        superseded[cond] = superseded.get(cond, 0) + 1
+                    owner[t] = name
+                    last[t] = {**rec, "run_id": run.run_id, "job": name}
+        lines = [s for s in run.status if _job_kind(s["job"]) == kind]
+        return last, superseded, lines
+
+    # -------------------------------------------------------- loading
+    def load(self, kind: str = "phase") -> Loaded:
+        if kind not in JOB_KINDS:
+            raise ValueError(f"kind must be one of {sorted(JOB_KINDS)}")
+        primary, others = self.runs[0], self.runs[1:]
+        per_run = {run.run_id: self._job_records(run, kind) for run in self.runs}
+        present = {rid: {(r["combo"], r["kv"]) for r in recs.values()}
+                   | {(s["combo"], s["kv"]) for s in lines}
+                   for rid, (recs, _, lines) in per_run.items()}
+
+        def n_records(rid: str, cond: Cond) -> int:
+            return sum(1 for r in per_run[rid][0].values() if (r["combo"], r["kv"]) == cond)
+
+        sources = {c: primary.run_id for c in present[primary.run_id] if c not in primary.mismatch}
+        kv_rows = []
+        for cond in sorted(primary.mismatch & present[primary.run_id]):
+            repl = next((r for r in reversed(others)
+                         if cond in present[r.run_id] and cond not in r.mismatch), None)
+            lines = [s for s in primary.status
+                     if (s["combo"], s["kv"]) == cond and s.get("status") == "kv_mismatch"]
+            kv_rows.append({"combo": cond[0], "kv": cond[1], "run_id": primary.run_id,
+                            "jobs": sorted({s["job"] for s in lines}, key=_job_order),
+                            "detail": next((s.get("detail") for s in lines if s.get("detail")), None),
+                            "replaced_by": repl.run_id if repl else None,
+                            "n_records_excluded": n_records(primary.run_id, cond),
+                            "source": MEASURED})
+            if repl is not None:
+                sources[cond] = repl.run_id
+        ignored = []
+        for run in others:
+            for cond in sorted(present[run.run_id]):
+                if sources.get(cond) == run.run_id:
+                    continue
+                if cond not in primary.mismatch:
+                    reason = "not a kv_mismatch condition of the primary run"
+                elif cond in run.mismatch:
+                    reason = "kv_mismatch in this run too"
+                else:
+                    reason = f"replaced by the later run {sources.get(cond)}"
+                ignored.append({"combo": cond[0], "kv": cond[1], "run_id": run.run_id,
+                                "n_records": n_records(run.run_id, cond), "reason": reason,
+                                "source": MEASURED})
+
+        rows = []
+        for rid, (recs, _, _) in per_run.items():
+            rows += [self._row(r) for r in recs.values() if sources.get((r["combo"], r["kv"])) == rid]
+        used_lines = [s for rid, (_, _, lines) in per_run.items() for s in lines
+                      if sources.get((s["combo"], s["kv"])) == rid]
+        df_all = pd.DataFrame(rows, columns=list(COLUMNS))
+        df = _typed(df_all[df_all["valid"].astype(bool)])
+        oom = _oom_from_lines(used_lines, df)
+
+        scenarios: dict[Cond, set] = {c: set() for c in sources}
+        for r in rows:
+            scenarios[(r["combo"], r["kv"])].add(r["scenario"])
+        phases = {p.number: p for p in PHASES}
+        for s in used_lines:
+            ph = phases.get(s.get("phase")) if isinstance(s.get("phase"), int) else None
+            if ph is not None:
+                scenarios[(s["combo"], s["kv"])] |= {sc.value for sc in ph.scenarios}
+
+        conditions = []
+        for cond in sorted(sources):
+            mine = [r for r in rows if (r["combo"], r["kv"]) == cond]
+            lines = [s for s in used_lines if (s["combo"], s["kv"]) == cond]
+            conditions.append({
+                "combo": cond[0], "kv": cond[1], "run_id": sources[cond],
+                "n_trials": len(mine),
+                "n_valid": sum(r["valid"] for r in mine),
+                "n_invalid": sum(not r["valid"] and r["invalid_reason"] != "request" for r in mine),
+                "n_request_failed": sum(r["invalid_reason"] == "request" for r in mine),
+                "n_superseded": per_run[sources[cond]][1].get(cond, 0),
+                "n_reduced_ctx": sum(bool(r["valid"] and r["reduced_ctx"]) for r in mine),
+                "shared_gpu": any(bool(s.get("shared_gpu")) for s in lines),
+                "source": MEASURED})
+        problems = [{"run_id": s["run_id"], "job": s["job"], "phase": s.get("phase"),
+                     "combo": s["combo"], "kv": s["kv"], "status": s.get("status"),
+                     "detail": s.get("detail"), "ctx_used": s.get("ctx_used"),
+                     "oom_lengths": s.get("oom_lengths"), "shared_gpu": s.get("shared_gpu"),
+                     "ts": s.get("ts"), "source": MEASURED}
+                    for s in used_lines if s.get("status") in ("error", "oom")]
+        report = {"conditions": conditions, "kv_mismatch": kv_rows, "ignored_remeasure": ignored,
+                  "status_problems": problems}
+        return Loaded(df, df_all, oom, used_lines, sources, scenarios, report)
+
+    def _row(self, rec: dict) -> dict:
+        valid = bool(rec.get("valid"))
+        reason = None if valid else (rec.get("failure") or "invalid")
+        tasks = self.tasks.lookup(rec["model_id"], rec["scenario"])
+        task = tasks.get(rec["task_key"])
+        if task is None:
+            raise AnalysisError(f"record {rec['trial']} refers to task {rec['task_key']}, which is "
+                                f"not in {self.tasks.dir / rec['model_id'] / (rec['scenario'] + '.jsonl')}")
+        sc, n, d, r, answer, distractors = task
+        if (sc, n, d, r) != (rec["scenario"], rec["length"], rec["depth_idx"], rec["rep"]):
+            raise AnalysisError(f"record {rec['trial']} and its task {rec['task_key']} disagree on "
+                                "scenario/length/depth/rep")
+        ctx = rec.get("ctx")
+        row = {k: rec.get(k) for k in COLUMNS}
+        row.update(run_id=rec["run_id"], job=rec["job"], valid=valid, invalid_reason=reason,
+                   depth=DEPTHS[d] if 0 <= d < len(DEPTHS) else None, ctx=ctx,
+                   reduced_ctx=ctx is not None and ctx < CTX_SIZE, answer=answer,
+                   char_units=_char_units(sc, answer))
+        if valid:
+            s = score(Scenario(sc), answer, rec.get("output") or "", distractors)
+            row.update(correct=s.correct, failure=s.failure, extracted=s.extracted,
+                       char_match=s.char_match, matched_distractor=s.matched_distractor)
+        else:
+            row.update(correct=None, failure=None, extracted=None, char_match=None,
+                       matched_distractor=None)
+        return row
+
+    # -------------------------------------------------------- versions and memory
+    def versions(self) -> dict:
+        """Repository commit of each experiment job and memory curve against the registered
+        commit (the primary run's phase1/job_meta.json); differences are flagged, not errors.
+        (Task files are checked strictly when loading.)"""
+        primary = self.runs[0]
+        registered = ((primary.metas.get("phase1") or {}).get("repo") or {}).get("commit")
+        flags, jobs = [], []
+        if registered is None:
+            flags.append(f"{primary.path / 'phase1' / JOB_META} has no commit: the registered "
+                         "code version is unknown")
+        servers: dict = {}
+        for run in self.runs:
+            for name, meta in {**run.metas, **run.memory_metas}.items():
+                repo = meta.get("repo") or {}
+                commit, dirty = repo.get("commit"), repo.get("dirty")
+                version = meta.get("llama_server_version")
+                jobs.append({"run_id": run.run_id, "job": name, "commit": commit, "dirty": dirty,
+                             "llama_server_version": version,
+                             "model_file": (meta.get("model") or {}).get("file"),
+                             "created": meta.get("created")})
+                if registered is not None and commit != registered:
+                    flags.append(f"{run.run_id}/{name}: commit {commit} differs from the registered "
+                                 f"commit {registered}")
+                if dirty:
+                    flags.append(f"{run.run_id}/{name}: run with uncommitted changes (repo.dirty)")
+                servers.setdefault(version, []).append(f"{run.run_id}/{name}")
+        if len(servers) > 1:
+            flags.append("llama-server --version differs between jobs: " + "; ".join(
+                f"{v!r}: {', '.join(js)}" for v, js in servers.items()))
+        return {"registered_commit": registered, "jobs": jobs, "flags": flags}
+
+    def memory(self) -> tuple[list[MemPoint], list[dict]]:
+        return _select_memory([(run.run_id, _read_memory(run.path)) for run in self.runs])
+
+
+def _select_memory(per_run: list[tuple[str, list[MemPoint]]]) -> tuple[list[MemPoint], list[dict]]:
+    """Memory points per condition from the primary run; a condition with a kv_mismatch
+    point there comes from the latest re-measure run that has "ok" points for it and no
+    kv_mismatch point. Returns (points, replacement rows)."""
+    primary_id, primary = per_run[0]
+    chosen: list[MemPoint] = []
+    replaced = []
+    for cond in sorted({(p.combo_id, p.kv) for p in primary}):
+        mine = [p for p in primary if (p.combo_id, p.kv) == cond]
+        if any(p.status == "kv_mismatch" for p in mine):
+            for rid, pts in reversed(per_run[1:]):
+                theirs = [p for p in pts if (p.combo_id, p.kv) == cond]
+                if (any(p.status == "ok" for p in theirs)
+                        and not any(p.status == "kv_mismatch" for p in theirs)):
+                    replaced.append({"combo": cond[0], "kv": cond[1], "run_id": primary_id,
+                                     "replaced_by": rid})
+                    mine = theirs
+                    break
+        chosen += mine
+    return chosen, replaced
+
+
+def _read_memory(run_dir: Path) -> list[MemPoint]:
+    points = []
+    for f in sorted((run_dir / MEMORY_DIR).glob("*.jsonl")):
+        for d in _read_jsonl(f):
+            try:
+                points.append(MemPoint(**d))
+            except TypeError:
+                raise AnalysisError(f"{f}: not a memory point: {d}") from None
+    return points
+
+
+def _typed(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    for col in ("correct", "matched_distractor", "reduced_ctx", "valid"):
+        df[col] = df[col].astype(bool)
+    for col in ("length", "depth_idx", "rep"):
+        df[col] = df[col].astype(int)
+    for col in ("char_match", "depth"):
+        df[col] = df[col].astype(float)
+    return df.reset_index(drop=True)
+
+
+def _oom_from_lines(lines: Iterable[dict], df: pd.DataFrame | None = None) -> set:
+    cells = {(s["combo"], s["kv"], int(n)) for s in lines for n in (s.get("oom_lengths") or [])}
+    if df is not None and len(df):
+        if "valid" in df.columns:
+            df = df[df["valid"].astype(bool)]
+        cells -= set(zip(df["combo"], df["kv"], (int(n) for n in df["length"])))
+    return cells
+
+
+# ---------------------------------------------------------------- public loading API
+def load_all(run_dirs: Sequence[Path], tasks_dir: Path, kind: str = "phase") -> Loaded:
+    """Load `kind` job folders ("phase" = phase<N>, "rerun") of run_dirs[0] (the primary
+    run, results/<run_id>) and run_dirs[1:] (re-measure runs, in order) under the data
+    rules of the module docstring."""
+    return _RunSet(run_dirs, tasks_dir).load(kind)
+
+
+def load_results(run_dirs: Sequence[Path], tasks_dir: Path, kind: str = "phase") -> pd.DataFrame:
+    """Valid trials, scored: the record fields plus answer, correct, failure (correct |
+    partial | wrong_value | refusal), extracted, char_match, char_units,
+    matched_distractor, depth, run_id, job and reduced_ctx. See load_all."""
+    return load_all(run_dirs, tasks_dir, kind).df
+
+
+def oom_cells(status_files: Iterable[Path], df: pd.DataFrame | None = None) -> set:
+    """(combo, kv, length) cells from the status lines' oom_lengths. With `df` (the valid
+    trials), cells holding any valid record are removed (preregistration section 6)."""
+    lines = [line for p in status_files for line in _read_jsonl(Path(p))
+             if "combo" in line and "kv" in line]
+    return _oom_from_lines(lines, df)
+
+
+def load_memory_points(run_dirs: Sequence[Path]) -> list[MemPoint]:
+    """Memory points of the primary run (kv_mismatch conditions from a re-measure run)."""
+    runs = [Path(p) for p in run_dirs]
+    for p in runs:
+        if not p.is_dir():
+            raise AnalysisError(f"run folder {p} not found")
+    return _select_memory([(p.name, _read_memory(p)) for p in runs])[0]
+
+
+# ---------------------------------------------------------------- rates and curves
+def wilson(k: int, n: int, z: float = Z95) -> tuple[float, float]:
+    """Wilson score interval for k successes in n trials."""
+    if n <= 0:
+        raise ValueError("wilson interval needs n > 0")
+    if not 0 <= k <= n:
+        raise ValueError(f"k = {k} outside 0..{n}")
+    p = k / n
+    z2 = z * z
+    denom = 1 + z2 / n
+    center = (p + z2 / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z2 / (4 * n * n)) / denom
+    lo = 0.0 if k == 0 else max(0.0, center - half)
+    hi = 1.0 if k == n else min(1.0, center + half)
+    return lo, hi
+
+
+def _rate_cols(k: int, n: int) -> tuple[float, float, float]:
+    if n <= 0:
+        return math.nan, math.nan, math.nan
+    lo, hi = wilson(k, n)
+    return k / n, lo, hi
+
+
+def success_table(df: pd.DataFrame, oom: set | None = None,
+                  scenarios: Mapping | None = None) -> pd.DataFrame:
+    """Per (combo, kv, scenario, length): k, n, rate, Wilson ci_low/ci_high, n_reduced_ctx and
+    oom. Out-of-memory cells get a row with n = 0 and an empty rate for each scenario of the
+    condition (from `scenarios`, else from df)."""
+    keys = ["combo", "kv", "scenario", "length"]
+    rows = []
+    if len(df):
+        d = df.assign(_red=df["reduced_ctx"].astype(bool) if "reduced_ctx" in df else False)
+        g = d.groupby(keys, sort=True).agg(k=("correct", "sum"), n=("correct", "size"),
+                                           n_reduced_ctx=("_red", "sum")).reset_index()
+        for r in g.itertuples(index=False):
+            rate, lo, hi = _rate_cols(int(r.k), int(r.n))
+            rows.append({"combo": r.combo, "kv": r.kv, "scenario": r.scenario,
+                         "length": int(r.length), "k": int(r.k), "n": int(r.n), "rate": rate,
+                         "ci_low": lo, "ci_high": hi, "n_reduced_ctx": int(r.n_reduced_ctx),
+                         "oom": False})
+    if oom:
+        have = {(r["combo"], r["kv"], r["scenario"], r["length"]) for r in rows}
+        for combo, kv, n in sorted(oom):
+            if scenarios is not None:
+                scs = scenarios.get((combo, kv), set())
+            else:
+                scs = set(df.loc[(df["combo"] == combo) & (df["kv"] == kv), "scenario"]) if len(df) else set()
+            for sc in sorted(scs):
+                if (combo, kv, sc, n) not in have:
+                    rows.append({"combo": combo, "kv": kv, "scenario": sc, "length": int(n),
+                                 "k": 0, "n": 0, "rate": math.nan, "ci_low": math.nan,
+                                 "ci_high": math.nan, "n_reduced_ctx": 0, "oom": True})
+    out = pd.DataFrame(rows, columns=list(TABLE_COLS))
+    return out.sort_values(keys, kind="stable").reset_index(drop=True)
+
+
+def success_by_depth(df: pd.DataFrame) -> pd.DataFrame:
+    """Per (combo, kv, scenario, length, depth): k, n (5 reps), rate and Wilson interval."""
+    keys = ["combo", "kv", "scenario", "length", "depth_idx"]
+    rows = []
+    if len(df):
+        d = df.assign(_red=df["reduced_ctx"].astype(bool) if "reduced_ctx" in df else False)
+        g = d.groupby(keys, sort=True).agg(k=("correct", "sum"), n=("correct", "size"),
+                                           n_reduced_ctx=("_red", "sum")).reset_index()
+        for r in g.itertuples(index=False):
+            rate, lo, hi = _rate_cols(int(r.k), int(r.n))
+            rows.append({"combo": r.combo, "kv": r.kv, "scenario": r.scenario,
+                         "length": int(r.length), "depth_idx": int(r.depth_idx),
+                         "depth": DEPTHS[int(r.depth_idx)], "k": int(r.k), "n": int(r.n),
+                         "rate": rate, "ci_low": lo, "ci_high": hi,
+                         "n_reduced_ctx": int(r.n_reduced_ctx)})
+    return pd.DataFrame(rows, columns=list(DEPTH_COLS))
+
+
+def curves(table: pd.DataFrame) -> dict[tuple, dict[int, float | None]]:
+    """(combo, kv, scenario) -> {length: rate, or None when unmeasured/out of memory} over LENGTHS."""
+    out: dict[tuple, dict[int, float | None]] = {}
+    for (combo, kv, sc), part in table.groupby(["combo", "kv", "scenario"], sort=True):
+        rates: dict[int, float | None] = {n: None for n in LENGTHS}
+        for r in part[~part["oom"].astype(bool) & (part["n"] > 0)].itertuples(index=False):
+            rates[int(r.length)] = float(r.rate)
+        out[(combo, kv, sc)] = rates
+    return out
+
+
+def reliable_detail(rates: Mapping[int, float | None], threshold: float = MAIN_THRESHOLD,
+                    oom_lengths: Iterable[int] = ()) -> dict:
+    """Walk the lengths from the shortest. length = the last one reached with rate >=
+    threshold at it and every shorter length (None: already below at the shortest).
+    A missing rate (None) stops the walk: censored, stop_reason "oom" when that length is
+    in oom_lengths ("X or more, out of memory from the next length"), else "missing"."""
+    oom_lengths = set(oom_lengths)
+    best = None
+    for n in sorted(rates):
+        r = rates[n]
+        if _missing(r):
+            return {"length": best, "censored": True, "stop_length": n,
+                    "stop_reason": "oom" if n in oom_lengths else "missing"}
+        if r < threshold - _EPS:
+            return {"length": best, "censored": False, "stop_length": n,
+                    "stop_reason": "below_threshold"}
+        best = n
+    return {"length": best, "censored": False, "stop_length": None, "stop_reason": None}
+
+
+def reliable_length(rates: Mapping[int, float | None], threshold: float = MAIN_THRESHOLD) -> int | None:
+    """The last length, walking up from the shortest, at which it and every shorter
+    length have rate >= threshold; None if the shortest is already below."""
+    return reliable_detail(rates, threshold)["length"]
+
+
+def find_cliff(rates: Mapping[int, float | None], drop: float = CLIFF_DROP) -> tuple[int, int] | None:
+    """First pair of neighbouring lengths (shortest first) whose rate falls by >= drop;
+    pairs with a missing (out-of-memory) side are not judged."""
+    ns = sorted(rates)
+    for a, b in zip(ns, ns[1:]):
+        ra, rb = rates[a], rates[b]
+        if _missing(ra) or _missing(rb):
+            continue
+        if ra - rb >= drop - _EPS:
+            return a, b
+    return None
+
+
+# ---------------------------------------------------------------- paired tests
+def mcnemar_exact(b: int, c: int) -> float:
+    """Two-sided exact McNemar: binomtest(b, b + c, 0.5); 1.0 when b + c = 0."""
+    if b < 0 or c < 0:
+        raise ValueError("discordant counts must be >= 0")
+    if b + c == 0:
+        return 1.0
+    return float(min(1.0, binomtest(b, b + c, 0.5).pvalue))
+
+
+def holm(pvalues: Sequence[float]) -> list[float]:
+    """Holm step-down adjusted p-values, in the input order."""
+    m = len(pvalues)
+    order = sorted(range(m), key=lambda i: pvalues[i])
+    adjusted = [0.0] * m
+    running = 0.0
+    for rank, i in enumerate(order):
+        running = max(running, min(1.0, (m - rank) * pvalues[i]))
+        adjusted[i] = running
+    return adjusted
+
+
+def agresti_min_ci(b: int, c: int, n: int, z: float = Z95) -> tuple[float, float]:
+    """Agresti-Min interval for the paired difference rate_a - rate_b: add 0.5 to each of
+    the four cells of the 2x2 table (n + 2 pairs), then the Wald interval."""
+    if n <= 0:
+        return math.nan, math.nan
+    m = n + 2
+    p12, p21 = (b + 0.5) / m, (c + 0.5) / m
+    d = p12 - p21
+    half = z * math.sqrt(max(0.0, ((p12 + p21) - d * d) / m))
+    return max(-1.0, d - half), min(1.0, d + half)
+
+
+@dataclass(frozen=True)
+class PairedResult:
+    b: int                       # pairs where only A succeeded
+    c: int                       # pairs where only B succeeded
+    p: float                     # two-sided exact McNemar
+    diff: float                  # (b - c) / n = rate_a - rate_b
+    diff_ci: tuple[float, float]  # Agresti-Min 95 %
+    n: int = 0                   # pairs
+    rate_a: float = math.nan
+    rate_b: float = math.nan
+
+
+def _pair_key(cond_a: Mapping, cond_b: Mapping) -> list[str]:
+    """Trial columns both sides share: every column the two conditions set differently
+    (e.g. kv for H2/H4, scenario for H3) is left out of the pairing key."""
+    differ = {k for k in set(cond_a) | set(cond_b) if _values(cond_a.get(k)) != _values(cond_b.get(k))}
+    return [c for c in TRIAL_COLS if c not in differ]
+
+
+def _select(df: pd.DataFrame, cond: Mapping) -> pd.DataFrame:
+    mask = np.ones(len(df), dtype=bool)
+    for col, v in cond.items():
+        mask &= df[col].isin(list(_values(v))).to_numpy()
+    return df[mask]
+
+
+def _pairs(df: pd.DataFrame, cond_a: Mapping, cond_b: Mapping,
+           lengths: Sequence[int] | None = None, extra: Sequence[str] = ()) -> tuple[list[str], pd.DataFrame]:
+    key = _pair_key(cond_a, cond_b)
+    cols = key + ["correct", *extra]
+    narrow = df[list(dict.fromkeys([*TRIAL_COLS, *cond_a, *cond_b, "correct", *extra]))]
+    sides = []
+    for cond in (cond_a, cond_b):
+        s = _select(narrow, cond)
+        if lengths is not None:
+            s = s[s["length"].isin(list(lengths))]
+        if s.duplicated(key).any():
+            raise AnalysisError(f"condition {dict(cond)} has several trials per pairing key "
+                                f"{key}: name every column that differs between the two sides")
+        sides.append(s[cols])
+    return key, sides[0].merge(sides[1], on=key, suffixes=("_a", "_b"))
+
+
+def _paired_result(m: pd.DataFrame) -> PairedResult:
+    n = len(m)
+    if n == 0:
+        return PairedResult(0, 0, 1.0, math.nan, (math.nan, math.nan), 0)
+    ca = m["correct_a"].to_numpy(dtype=bool)
+    cb = m["correct_b"].to_numpy(dtype=bool)
+    b, c = int(np.sum(ca & ~cb)), int(np.sum(~ca & cb))
+    return PairedResult(b, c, mcnemar_exact(b, c), (b - c) / n, agresti_min_ci(b, c, n), n,
+                        float(ca.mean()), float(cb.mean()))
+
+
+def paired_compare(df: pd.DataFrame, cond_a: Mapping, cond_b: Mapping,
+                   lengths: Sequence[int] | None = None) -> PairedResult:
+    """Pair the valid trials of condition A with those of B on the same remaining trial
+    coordinates (same document and answer, "same board"); b = only A correct, c = only B
+    correct. A condition is a {column: value or list of values} filter. Pairs missing a
+    side (invalid or out of memory) are dropped by the pairing."""
+    return _paired_result(_pairs(df, cond_a, cond_b, lengths)[1])
+
+
+def _onset(df: pd.DataFrame, cond: Mapping, baseline: Mapping, alpha: float) -> tuple[int | None, list[int]]:
+    judged = []
+    _, pairs = _pairs(df, cond, baseline, LENGTHS)
+    by_length = dict(tuple(pairs.groupby("length")))
+    for n in LENGTHS:
+        r = _paired_result(by_length.get(n, pairs.iloc[0:0]))
+        if r.n == 0:      # out of memory (or no valid trial) on a side: not judged
+            continue
+        judged.append(n)
+        if r.p < alpha and r.b < r.c:
+            return n, judged
+    return None, judged
+
+
+def onset_length(df: pd.DataFrame, cond: Mapping, baseline: Mapping,
+                 alpha: float = ALPHA) -> int | None:
+    """Shortest length where the paired McNemar test against the baseline (25 pairs) has
+    p < alpha and the condition succeeds less often; lengths without pairs are skipped."""
+    return _onset(df, cond, baseline, alpha)[0]
+
+
+@dataclass(frozen=True)
+class Comparison:
+    name: str
+    a: Mapping
+    b: Mapping
+    direction: int        # -1: A expected to succeed less often than B; +1: more often
+    description: str
+
+
+def _cond(combo: str, kv: str, scenario) -> dict:
+    return {"combo": combo, "kv": kv, "scenario": scenario}
+
+
+CONFIRMATORY: tuple[Comparison, ...] = (
+    Comparison("H2", _cond("C1", "q4_0-q4_0", BASIC_SCENARIOS), _cond("C1", BASELINE_KV, BASIC_SCENARIOS),
+               -1, "C1 q4_0-q4_0 vs f16-f16, S1+S2+S3 pooled over all lengths, paired by "
+                   "(scenario, length, depth, rep); expected: q4_0-q4_0 succeeds less often"),
+    Comparison("H3", _cond("C1", "q4_0-q4_0", "S3c"), _cond("C1", "q4_0-q4_0", "S3"),
+               +1, "C1 q4_0-q4_0: S3c (length-matched phrase) vs S3 (hash), paired by (length, "
+                   "depth, rep) over all lengths; expected: S3c succeeds more often"),
+    Comparison("H4", _cond("C1", "q4_0-f16", "S3"), _cond("C1", "f16-q4_0", "S3"),
+               -1, "C1 S3: q4_0-f16 (K only) vs f16-q4_0 (V only), paired by (length, depth, rep) "
+                   "over all lengths; expected: K only succeeds less often"),
+)
+
+
+def _label(cond: Mapping) -> str:
+    return " ".join("+".join(map(str, _values(cond[k]))) for k in ("combo", "kv", "scenario") if k in cond)
+
+
+def _expected_keys(cmp: Comparison, lengths: Sequence[int]) -> tuple[list[str], set | None]:
+    key = _pair_key(cmp.a, cmp.b)
+    axes = []
+    for col in key:
+        if col == "length":
+            axes.append(tuple(lengths))
+        elif col == "depth_idx":
+            axes.append(tuple(range(len(DEPTHS))))
+        elif col == "rep":
+            axes.append(tuple(range(REPS)))
+        elif col in cmp.a:
+            axes.append(_values(cmp.a[col]))
+        else:
+            return key, None
+    return key, set(itertools.product(*axes))
+
+
+def run_comparison(df: pd.DataFrame, cmp: Comparison, oom: set | None = None,
+                   lengths: Sequence[int] = LENGTHS) -> dict:
+    """One paired comparison with its grid accounting: n_expected pairs of the design,
+    n_pairs used, and the dropped ones split into out-of-memory cells and the rest
+    (invalid or missing trials)."""
+    oom = oom or set()
+    extra = ("reduced_ctx",) if "reduced_ctx" in df.columns else ()
+    key, m = _pairs(df, cmp.a, cmp.b, lengths, extra)
+    res = _paired_result(m)
+    _, expected = _expected_keys(cmp, lengths)
+    n_expected = n_dropped = dropped_oom = dropped_other = None
+    if expected is not None:
+        paired = set(m[key].itertuples(index=False, name=None))
+        missing = expected - paired
+        li = key.index("length")
+        sides = [(combo, kv) for cond in (cmp.a, cmp.b)
+                 for combo in _values(cond.get("combo")) for kv in _values(cond.get("kv"))]
+        dropped_oom = sum(1 for k in missing if any((c, kv, k[li]) in oom for c, kv in sides))
+        n_expected, n_dropped = len(expected), len(missing)
+        dropped_other = n_dropped - dropped_oom
+    n_reduced = None
+    if extra:
+        n_reduced = int((m["reduced_ctx_a"].astype(bool) | m["reduced_ctx_b"].astype(bool)).sum())
+    direction_ok = bool(res.n > 0 and np.sign(res.b - res.c) == cmp.direction)
+    return {"name": cmp.name, "description": cmp.description, "cond_a": _label(cmp.a),
+            "cond_b": _label(cmp.b),
+            "paired_by": [c for c in key if c not in cmp.a or len(_values(cmp.a[c])) > 1],
+            "n_expected": n_expected, "n_pairs": res.n, "n_dropped": n_dropped,
+            "dropped_oom": dropped_oom, "dropped_invalid_or_missing": dropped_other,
+            "n_reduced_ctx_pairs": n_reduced, "b": res.b, "c": res.c,
+            "rate_a": res.rate_a, "rate_b": res.rate_b, "p": res.p, "diff": res.diff,
+            "diff_ci_low": res.diff_ci[0], "diff_ci_high": res.diff_ci[1],
+            "expected_direction": "a_fewer_successes" if cmp.direction < 0 else "a_more_successes",
+            "direction_ok": direction_ok}
+
+
+def confirmatory_tests(df: pd.DataFrame, oom: set | None = None) -> pd.DataFrame:
+    """The three registered tests (C1 H2, H3, H4): paired exact McNemar, Holm over the
+    three p-values; supported iff Holm p < ALPHA and the difference has the hypothesised
+    sign. Pairs with an invalid or out-of-memory side are dropped and counted."""
+    rows = [{"hypothesis": cmp.name, **run_comparison(df, cmp, oom)} for cmp in CONFIRMATORY]
+    for r, p in zip(rows, holm([r["p"] for r in rows])):
+        r["p_holm"] = p
+        r["supported"] = bool(p < ALPHA and r["direction_ok"])
+    return pd.DataFrame(rows)
+
+
+def exploratory_comparisons(df: pd.DataFrame) -> list[Comparison]:
+    """Uncorrected comparisons of preregistration 4-1/4-2 that have data on both sides:
+    each KV condition vs f16-f16 per scenario and pooled over S1-S3 (H2 per scenario, the
+    8-bit check, C2, C3, S3c, S4, S6), H4 on S1/S2, the H3 order (S3 vs S2, S2 vs S1) and
+    S3c vs S3 under the other basic KV conditions."""
+    have = set(zip(df["combo"], df["kv"], df["scenario"])) if len(df) else set()
+
+    def has(cond: Mapping) -> bool:
+        return any((c, k, s) in have for c in _values(cond["combo"]) for k in _values(cond["kv"])
+                   for s in _values(cond["scenario"]))
+
+    out: list[Comparison] = []
+    combos = sorted({c for c, _, _ in have})
+    for combo in combos:
+        kvs = sorted({k for c, k, _ in have if c == combo and k != BASELINE_KV})
+        scs = sorted({s for c, _, s in have if c == combo})
+        for kv in kvs:
+            for sc in scs:
+                out.append(Comparison(f"{combo} {kv} vs f16-f16 [{sc}]", _cond(combo, kv, sc),
+                                      _cond(combo, BASELINE_KV, sc), -1,
+                                      f"{combo} {sc}: {kv} vs f16-f16 over all lengths"))
+            if not (combo == "C1" and kv == "q4_0-q4_0"):     # that one is H2
+                out.append(Comparison(f"{combo} {kv} vs f16-f16 [S1+S2+S3]",
+                                      _cond(combo, kv, BASIC_SCENARIOS),
+                                      _cond(combo, BASELINE_KV, BASIC_SCENARIOS), -1,
+                                      f"{combo}: {kv} vs f16-f16, S1+S2+S3 pooled over all lengths"))
+    for sc in ("S1", "S2"):
+        out.append(Comparison(f"H4 [{sc}]", _cond("C1", "q4_0-f16", sc), _cond("C1", "f16-q4_0", sc),
+                              -1, f"C1 {sc}: K only vs V only (H4 repeated on another scenario)"))
+    for kv in ("f16-f16", "q8_0-q8_0", "q4_0-q4_0"):
+        out.append(Comparison(f"H3 order [{kv}: S3 vs S2]", _cond("C1", kv, "S3"), _cond("C1", kv, "S2"),
+                              -1, f"C1 {kv}: hash vs number (H3 order)"))
+        out.append(Comparison(f"H3 order [{kv}: S2 vs S1]", _cond("C1", kv, "S2"), _cond("C1", kv, "S1"),
+                              -1, f"C1 {kv}: number vs sentence (H3 order)"))
+        if kv != "q4_0-q4_0":
+            out.append(Comparison(f"H3 [{kv}]", _cond("C1", kv, "S3c"), _cond("C1", kv, "S3"), +1,
+                                  f"C1 {kv}: S3c vs S3 (H3 repeated under another KV condition)"))
+    return [c for c in out if has(c.a) and has(c.b)]
+
+
+def exploratory_tests(df: pd.DataFrame, oom: set | None = None) -> pd.DataFrame:
+    rows = []
+    for cmp in exploratory_comparisons(df):
+        r = run_comparison(df, cmp, oom)
+        r["p_below_alpha_uncorrected"] = bool(r["p"] < ALPHA)
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------- failure shapes, speed, probabilities
+def failure_shapes(df: pd.DataFrame) -> pd.DataFrame:
+    """Per (combo, kv, scenario), among failed trials: refusal / partial / wrong_value counts,
+    refusal, partial and silent (partial + wrong_value, H7) shares with Wilson intervals,
+    matched distractors, mean char_match, and the character-level match rate (matched
+    characters / answer characters over failures with an extracted value; answer words for
+    S3c) with a Wilson interval that treats characters as independent (descriptive)."""
+    rows = []
+    for (combo, kv, sc), part in df.groupby(["combo", "kv", "scenario"], sort=True):
+        fail = part[~part["correct"].astype(bool)]
+        nf = len(fail)
+        counts = {k: int((fail["failure"] == k).sum()) for k in ("refusal", "partial", "wrong_value")}
+        row = {"combo": combo, "kv": kv, "scenario": sc, "n": len(part), "n_fail": nf,
+               "n_refusal": counts["refusal"], "n_partial": counts["partial"],
+               "n_wrong_value": counts["wrong_value"],
+               "n_matched_distractor": int(fail["matched_distractor"].astype(bool).sum())
+               if "matched_distractor" in fail else 0}
+        for name, k in (("refusal", counts["refusal"]), ("partial", counts["partial"]),
+                        ("silent", counts["partial"] + counts["wrong_value"])):
+            rate, lo, hi = _rate_cols(k, nf)
+            row.update({f"{name}_rate": rate, f"{name}_ci_low": lo, f"{name}_ci_high": hi})
+        row["silent_many"] = bool(nf > 0 and row["silent_rate"] > SILENT_FAILURE_LEVEL)
+        cm = pd.to_numeric(fail["char_match"], errors="coerce")
+        units = pd.to_numeric(fail["char_units"], errors="coerce") if "char_units" in fail else cm * np.nan
+        ok = cm.notna() & units.notna()
+        matched = int(sum(round(a * u) for a, u in zip(cm[ok], units[ok])))
+        total = int(units[ok].sum())
+        row["char_match_mean"] = float(cm.mean()) if cm.notna().any() else math.nan
+        row["char_units_matched"], row["char_units_total"] = matched, total
+        rate, lo, hi = _rate_cols(matched, total)
+        row.update({"char_rate": rate, "char_ci_low": lo, "char_ci_high": hi})
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def speed_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Median prompt / generation speed per (combo, kv, length), with f16-f16 alongside."""
+    if not len(df):
+        return pd.DataFrame()
+    g = df.groupby(["combo", "kv", "length"], sort=True).agg(
+        n=("correct", "size"), prompt_per_second=("prompt_per_second", "median"),
+        predicted_per_second=("predicted_per_second", "median")).reset_index()
+    base = g[g["kv"] == BASELINE_KV][["combo", "length", "prompt_per_second", "predicted_per_second"]]
+    base = base.rename(columns={"prompt_per_second": "f16_prompt_per_second",
+                                "predicted_per_second": "f16_predicted_per_second"})
+    return g.merge(base, on=["combo", "length"], how="left")
+
+
+def _speed_overall(df: pd.DataFrame) -> list[dict]:
+    """Median speeds per condition over the lengths it shares with f16-f16 of its combo."""
+    rows = []
+    if not len(df):
+        return rows
+    for (combo, kv), part in df.groupby(["combo", "kv"], sort=True):
+        base = df[(df["combo"] == combo) & (df["kv"] == BASELINE_KV)]
+        common = sorted(set(part["length"]) & set(base["length"]))
+        if not common:
+            continue
+        p, b = part[part["length"].isin(common)], base[base["length"].isin(common)]
+        rows.append({"combo": combo, "kv": kv, "lengths": [int(n) for n in common], "n": len(p),
+                     "prompt_per_second": float(p["prompt_per_second"].median()),
+                     "predicted_per_second": float(p["predicted_per_second"].median()),
+                     "f16_prompt_per_second": float(b["prompt_per_second"].median()),
+                     "f16_predicted_per_second": float(b["predicted_per_second"].median())})
+    return rows
+
+
+def _margins(top2) -> tuple[float, float, float] | None:
+    """(first-token top-1 prob, first-token top1 - top2 margin, mean margin over tokens)."""
+    steps = [s for s in (top2 or []) if s]
+    if not steps:
+        return None
+    m = [s[0][1] - (s[1][1] if len(s) > 1 else 0.0) for s in steps]
+    return steps[0][0][1], m[0], sum(m) / len(m)
+
+
+def answer_confidence(df: pd.DataFrame) -> pd.DataFrame:
+    """Exploratory early-warning table (preregistration 4-2): per (combo, kv, scenario,
+    length), means over trials of the first generated token's top-1 probability and
+    top-1 minus top-2 margin, and of the per-trial mean margin over generated tokens."""
+    rows = []
+    for (combo, kv, sc, n), part in df.groupby(["combo", "kv", "scenario", "length"], sort=True):
+        vals = [v for v in (_margins(t) for t in part["top2"]) if v is not None]
+        mean = (lambda i: float(np.mean([v[i] for v in vals])) if vals else math.nan)
+        rows.append({"combo": combo, "kv": kv, "scenario": sc, "length": int(n), "n": len(part),
+                     "n_with_probs": len(vals), "first_top1_mean": mean(0),
+                     "first_margin_mean": mean(1), "mean_margin_mean": mean(2)})
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------- memory (H5, H6)
+def _ok(points: Iterable[MemPoint]) -> list[MemPoint]:
+    return [p for p in points if p.status == "ok"]
+
+
+def fit_line(points: Sequence[MemPoint]) -> tuple[Fraction, Fraction]:
+    """Exact least-squares line used_mib = intercept + slope * ctx through the status "ok"
+    points of one (combo, kv) condition, with used_mib = loaded_mib - idle_mib."""
+    ok = _ok(points)
+    conds = {(p.combo_id, p.kv) for p in ok}
+    if len(conds) > 1:
+        raise ValueError(f"points of several conditions: {sorted(conds)}")
+    if len({p.ctx for p in ok}) < 2:
+        raise ValueError("a line needs status-ok points at two or more ctx sizes")
+    xs = [Fraction(p.ctx) for p in ok]
+    ys = [Fraction(p.loaded_mib) - Fraction(p.idle_mib) for p in ok]
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
+    return slope, my - slope * mx
+
+
+def fit_length(points: Sequence[MemPoint], gpu_gib: float, reserve_gib: float) -> int:
+    """Server ctx at which the fitted line reaches (gpu_gib - reserve_gib) x 1024 MiB,
+    rounded down to a multiple of 1024 and clipped to 0..CTX_SIZE (preregistration 3-5)."""
+    slope, intercept = fit_line(points)
+    if slope <= 0:
+        raise ValueError(f"memory does not grow with ctx (slope {float(slope):.6f} MiB/token)")
+    target = (Fraction(gpu_gib) - Fraction(reserve_gib)) * 1024
+    ctx = math.floor((target - intercept) / slope / 1024) * 1024
+    return int(min(max(ctx, 0), CTX_SIZE))
+
+
+def fit_doc_length(ctx: int) -> int:
+    """Document length that fits a server of `ctx`: ctx - CTX_HEADROOM (question and answer)."""
+    return max(0, int(ctx) - CTX_HEADROOM)
+
+
+def theory_ratio(kv_label: str) -> float:
+    """Theoretical KV-cache size relative to f16: mean of the K and V type ratios."""
+    try:
+        k, v = kv_label.split("-")
+        return (KV_TYPE_RATIO[k] + KV_TYPE_RATIO[v]) / 2
+    except (ValueError, KeyError):
+        raise ValueError(f"no theoretical ratio for KV condition {kv_label!r}") from None
+
+
+def _h6_parts(points: Sequence[MemPoint], kv_label: str, ctx: int) -> tuple[float, float]:
+    ok = [p for p in _ok(points) if p.ctx == ctx]
+    base = [p for p in ok if p.kv == BASELINE_KV]
+    cond = [p for p in ok if p.kv == kv_label]
+    if not base or not cond:
+        raise ValueError(f"no status-ok point for f16-f16 and {kv_label} at ctx {ctx}")
+    combos = {p.combo_id for p in base + cond}
+    if len(combos) > 1:
+        raise ValueError(f"points of several combos: {sorted(combos)}")
+    used = lambda pts: float(np.mean([p.loaded_mib - p.idle_mib for p in pts]))
+    actual = used(base) - used(cond)
+    theory = float(np.mean([p.kv_mib for p in base])) * (1 - theory_ratio(kv_label))
+    if theory <= 0:
+        raise ValueError(f"no theoretical KV saving for {kv_label}")
+    return actual, theory
+
+
+def h6_ratio(points: Sequence[MemPoint], kv_label: str, ctx: int) -> float:
+    """(Actual GPU memory saved vs f16-f16) / (theoretical KV-cache saving) at one ctx of one
+    combo: actual = used(f16) - used(kv), theory = kv_mib(f16) x (1 - theory_ratio(kv))."""
+    actual, theory = _h6_parts(points, kv_label, ctx)
+    return actual / theory
+
+
+# ---------------------------------------------------------------- reproducibility
+def _reproducibility_detail(original: pd.DataFrame, rerun: pd.DataFrame) -> dict:
+    cols = ["trial", "output"] + (["correct"] if "correct" in original and "correct" in rerun else [])
+    m = original[cols].merge(rerun[cols], on="trial", suffixes=("_o", "_r"))
+    out_o = m["output_o"].fillna("").astype(str)
+    out_r = m["output_r"].fillna("").astype(str)
+    same = int((out_o == out_r).sum())
+    detail = {"n": len(m), "same": same, "rate": same / len(m) if len(m) else math.nan}
+    if "correct_o" in m:
+        agree = int((m["correct_o"].astype(bool) == m["correct_r"].astype(bool)).sum())
+        detail["correct_agreement"] = agree / len(m) if len(m) else math.nan
+    return detail
+
+
+def reproducibility(original: pd.DataFrame, rerun: pd.DataFrame) -> float:
+    """Share of trials (same trial key, valid in both) whose outputs are identical."""
+    d = _reproducibility_detail(original, rerun)
+    if d["n"] == 0:
+        raise ValueError("no trial is in both frames")
+    return d["rate"]
+
+
+# ---------------------------------------------------------------- whole run
+def _cliff_rows(curve_map: dict) -> list[dict]:
+    rows = []
+    for (combo, kv, sc), rates in curve_map.items():
+        cl = find_cliff(rates)
+        row = {"combo": combo, "kv": kv, "scenario": sc, "cliff": cl is not None,
+               "from_length": None, "to_length": None, "length_ratio": None, "rate_from": None,
+               "rate_to": None, "drop": None,
+               "not_judged_pairs": [[a, b] for a, b in zip(LENGTHS, LENGTHS[1:])
+                                    if _missing(rates.get(a)) or _missing(rates.get(b))],
+               "source": MEASURED, "exploratory": _exploratory(combo, sc)}
+        if cl is not None:
+            a, b = cl
+            row.update(from_length=a, to_length=b, length_ratio=b / a, rate_from=rates[a],
+                       rate_to=rates[b], drop=rates[a] - rates[b])
+        rows.append(row)
+    return rows
+
+
+def _with_worst_depth(table: pd.DataFrame, by_depth: pd.DataFrame) -> pd.DataFrame:
+    """Add worst_depth_idx / worst_depth_rate (lowest per-depth rate of the length, first
+    depth on ties): a descriptive aid for "only one depth collapses" (preregistration 3-1
+    registers no threshold for it, so nothing is flagged automatically)."""
+    keys = ["combo", "kv", "scenario", "length"]
+    if not len(by_depth):
+        return table.assign(worst_depth_idx=pd.array([pd.NA] * len(table), dtype="Int64"),
+                            worst_depth_rate=np.nan)
+    worst = (by_depth.sort_values(["rate", "depth_idx"], kind="stable")
+             .groupby(keys, sort=False).first().reset_index()[keys + ["depth_idx", "rate"]]
+             .rename(columns={"depth_idx": "worst_depth_idx", "rate": "worst_depth_rate"}))
+    out = table.merge(worst, on=keys, how="left")
+    out["worst_depth_idx"] = out["worst_depth_idx"].astype("Int64")
+    return out
+
+
+def _oom_lengths(oom: set, combo: str, kv: str) -> set:
+    return {n for c, k, n in oom if (c, k) == (combo, kv)}
+
+
+def _curve_sections(df: pd.DataFrame, table: pd.DataFrame, oom: set) -> dict:
+    """Reliable lengths (80/90/95 %), their f16 ratios, cliffs and H1, onset lengths, H8."""
+    curve_map = curves(table)
+    reliable, details = [], {}
+    for (combo, kv, sc), rates in curve_map.items():
+        for th in THRESHOLDS:
+            d = reliable_detail(rates, th, _oom_lengths(oom, combo, kv))
+            details[(combo, kv, sc, th)] = d
+            reliable.append({"combo": combo, "kv": kv, "scenario": sc, "threshold": th, **d,
+                             "source": MEASURED, "exploratory": _exploratory(combo, sc)})
+    ratios = []
+    for (combo, kv, sc) in curve_map:
+        base = details.get((combo, BASELINE_KV, sc, MAIN_THRESHOLD))
+        if kv == BASELINE_KV or base is None:
+            continue
+        mine = details[(combo, kv, sc, MAIN_THRESHOLD)]
+        ratio = (base["length"] / mine["length"]
+                 if base["length"] is not None and mine["length"] else None)
+        ratios.append({"combo": combo, "kv": kv, "scenario": sc, "threshold": MAIN_THRESHOLD,
+                       "reliable_f16": base["length"], "reliable_kv": mine["length"],
+                       "ratio_f16_over_kv": ratio,
+                       "censored": bool(base["censored"] or mine["censored"]),
+                       "source": MEASURED, "exploratory": _exploratory(combo, sc)})
+    cliffs = _cliff_rows(curve_map)
+    h1_rows = [c for c in cliffs if c["combo"] == "C1" and c["scenario"] in H1_SCENARIOS]
+    onsets = []
+    for (combo, kv, sc) in curve_map:
+        if kv == BASELINE_KV or (combo, BASELINE_KV, sc) not in curve_map:
+            continue
+        onset, judged = _onset(df, _cond(combo, kv, sc), _cond(combo, BASELINE_KV, sc), ALPHA)
+        onsets.append({"combo": combo, "kv": kv, "scenario": sc, "baseline": BASELINE_KV,
+                       "onset_length": onset, "lengths_judged": judged,
+                       "source": MEASURED, "exploratory": True})
+    onset_of = {(o["combo"], o["kv"], o["scenario"]): o["onset_length"] for o in onsets}
+    ratio_of = {(r["combo"], r["kv"], r["scenario"]): r for r in ratios}
+    h8 = [{"combo": combo, "kv": kv, "scenario": sc,
+           "reliable_f16": ratio_of[(combo, kv, sc)]["reliable_f16"],
+           "reliable_kv": ratio_of[(combo, kv, sc)]["reliable_kv"],
+           "reliable_ratio": ratio_of[(combo, kv, sc)]["ratio_f16_over_kv"],
+           "onset_length": onset_of.get((combo, kv, sc)), "source": MEASURED, "exploratory": True}
+          for kv in ("q8_0-q8_0", "q4_0-q4_0") for sc in BASIC_SCENARIOS for combo in ("C1", "C3")
+          if (combo, kv, sc) in ratio_of]
+    h1 = {"cliff_observed": any(c["cliff"] for c in h1_rows), "n_curves": len(h1_rows),
+          "n_with_cliff": sum(c["cliff"] for c in h1_rows), "curves": h1_rows,
+          "source": MEASURED, "exploratory": False}
+    return {"curve_map": curve_map, "details": details, "reliable_lengths": reliable,
+            "reliable_ratios": ratios, "cliffs": cliffs, "h1": h1, "onset_lengths": onsets,
+            "h8": h8}
+
+
+def _failure_sections(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict], list[dict]]:
+    """Failure shapes per condition (H4 rows marked) and H7 silent failures per combo."""
+    shapes = failure_shapes(df)
+    h4_kvs = {"q4_0-f16", "f16-q4_0"}
+    shape_rows = [{**r, "h4_description": r["combo"] == "C1" and r["kv"] in h4_kvs,
+                   "source": MEASURED, "exploratory": True} for r in _records(shapes)]
+    h7 = []
+    for combo, part in (df.groupby("combo", sort=True) if len(df) else []):
+        fail = part[~part["correct"]]
+        k = int(fail["failure"].isin(["partial", "wrong_value"]).sum())
+        rate, lo, hi = _rate_cols(k, len(fail))
+        h7.append({"combo": combo, "n_fail": len(fail), "n_silent": k, "silent_rate": rate,
+                   "ci_low": lo, "ci_high": hi,
+                   "silent_many": bool(len(fail) and rate > SILENT_FAILURE_LEVEL),
+                   "source": MEASURED, "exploratory": True})
+    return shapes, shape_rows, h7
+
+
+def _memory_sections(mem: list[MemPoint], curve_map: dict, details: dict) -> dict:
+    """Fit lengths for GPU_SIZES_GIB x RESERVES_GIB, the H5 table and H6 ratios."""
+    by_cond: dict[Cond, list[MemPoint]] = {}
+    for p in mem:
+        by_cond.setdefault((p.combo_id, p.kv), []).append(p)
+    fits, unavailable = [], []
+    for (combo, kv), pts in sorted(by_cond.items()):
+        try:
+            slope, intercept = fit_line(pts)
+            if slope <= 0:
+                raise ValueError(f"memory does not grow with ctx (slope {float(slope):.6f})")
+        except ValueError as e:
+            unavailable.append({"combo": combo, "kv": kv, "reason": str(e)})
+            continue
+        for g in GPU_SIZES_GIB:
+            for r in RESERVES_GIB:
+                ctx = fit_length(pts, g, r)
+                fits.append({"combo": combo, "kv": kv, "gpu_gib": g, "reserve_gib": r, "ctx": ctx,
+                             "doc_length": fit_doc_length(ctx), "n_points": len(_ok(pts)),
+                             "slope_mib_per_token": slope, "intercept_mib": intercept,
+                             "source": COMPUTED, "exploratory": True})
+    fit_of = {(f["combo"], f["kv"], f["gpu_gib"], f["reserve_gib"]): f for f in fits}
+    h5 = []
+    for (combo, kv, sc) in curve_map:
+        d = details[(combo, kv, sc, MAIN_THRESHOLD)]
+        for g in GPU_SIZES_GIB:
+            for r in RESERVES_GIB:
+                f = fit_of.get((combo, kv, g, r))
+                if f is None:
+                    continue
+                rel = d["length"]
+                h5.append({"combo": combo, "scenario": sc, "kv": kv, "gpu_gib": g, "reserve_gib": r,
+                           "fit_ctx": f["ctx"], "fit_doc_length": f["doc_length"],
+                           "reliable_length": {"value": rel, "censored": d["censored"],
+                                               "source": MEASURED},
+                           "usable_length": min(f["doc_length"], rel or 0),
+                           "usable_censored": bool(d["censored"] and f["doc_length"] > (rel or 0)),
+                           "verdict_vs_f16": None, "source": COMPUTED, "exploratory": True})
+    h5_base = {(h["combo"], h["scenario"], h["gpu_gib"], h["reserve_gib"]): h
+               for h in h5 if h["kv"] == BASELINE_KV}
+    for h in h5:
+        base = h5_base.get((h["combo"], h["scenario"], h["gpu_gib"], h["reserve_gib"]))
+        if h["kv"] == BASELINE_KV or base is None:
+            continue
+        a, b = h["usable_length"], base["usable_length"]
+        h["verdict_vs_f16"] = "gain" if a > b else "no_gain" if a == b else "net_loss"
+        h["verdict_uncertain"] = bool(h["usable_censored"] or base["usable_censored"])
+    h6_rows, h6_judge = [], []
+    ok_mem = _ok(mem)
+    for combo in sorted({p.combo_id for p in ok_mem}):
+        pts = [p for p in ok_mem if p.combo_id == combo]
+        base_ctx = {p.ctx for p in pts if p.kv == BASELINE_KV}
+        for kv in sorted({p.kv for p in pts} - {BASELINE_KV}):
+            ctxs = sorted({p.ctx for p in pts if p.kv == kv} & base_ctx)
+            per_ctx = {}
+            for ctx in ctxs:
+                actual, theory = _h6_parts(pts, kv, ctx)
+                per_ctx[ctx] = actual / theory
+                h6_rows.append({"combo": combo, "kv": kv, "ctx": ctx, "actual_saving_mib": actual,
+                                "theoretical_saving_mib": theory, "ratio": actual / theory,
+                                "source": COMPUTED, "exploratory": True})
+            if ctxs:      # judged at the largest ctx where both are "ok"
+                top = max(ctxs)
+                h6_judge.append({"combo": combo, "kv": kv, "ctx": top, "ratio": per_ctx[top],
+                                 "below_one": per_ctx[top] < 1, "source": COMPUTED,
+                                 "exploratory": True})
+    return {"fit_lengths": fits, "fit_unavailable": unavailable, "h5": h5,
+            "h6": {"ratios": h6_rows, "judgement": h6_judge}}
+
+
+def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
+                remeasure_run_ids: tuple[str, ...] = ()) -> dict:
+    """Analyse results/<run_id> (plus re-measure runs, oldest first) and write summary.json,
+    success_by_length.csv, success_by_depth.csv, failure_shapes.csv and
+    answer_confidence.csv into out_dir. Returns the summary as written."""
+    results_dir, out_dir = Path(results_dir), Path(out_dir)
+    runs = _RunSet([results_dir / r for r in (run_id, *remeasure_run_ids)], tasks_dir)
+    if not any(_job_kind(j) == "phase" for j in runs.runs[0].jobs):
+        raise AnalysisError(f"no phase<N> result folder in {runs.runs[0].path}")
+    main = runs.load("phase")
+    rerun = runs.load("rerun")
+    df, oom = main.df, main.oom
+    shared = {(c["combo"], c["kv"]): c["shared_gpu"] for c in main.report["conditions"]}
+    full_n = len(DEPTHS) * REPS
+
+    table = success_table(df, oom, main.scenarios)
+    table["shared_gpu"] = [shared.get((c, k), False) for c, k in zip(table["combo"], table["kv"])]
+    by_depth = success_by_depth(df)
+    table = _with_worst_depth(table, by_depth)
+    cs = _curve_sections(df, table, oom)
+    conf_rows = [{**r, "source": MEASURED, "exploratory": False}
+                 for r in _records(confirmatory_tests(df, oom))]
+    expl_rows = [{**r, "source": MEASURED, "exploratory": True}
+                 for r in _records(exploratory_tests(df, oom))]
+    shapes, shape_rows, h7 = _failure_sections(df)
+    mem, mem_replaced = runs.memory()
+    ms = _memory_sections(mem, cs["curve_map"], cs["details"])
+    flag_shared = lambda rows: [{**r, "shared_gpu": shared.get((r["combo"], r["kv"]), False),
+                                 "source": MEASURED, "exploratory": True} for r in rows]
+    repro = None
+    if len(rerun.df_all) or rerun.status:
+        repro = {**_reproducibility_detail(df, rerun.df), "n_rerun_valid": len(rerun.df),
+                 "n_rerun_invalid": int((~rerun.df_all["valid"].astype(bool)).sum()),
+                 "kv_mismatch": rerun.report["kv_mismatch"], "source": MEASURED,
+                 "exploratory": True}
+
+    summary = {
+        "run_id": run_id,
+        "remeasure_run_ids": list(remeasure_run_ids),
+        "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "preregistration": "docs/preregistration.md",
+        "parameters": {"alpha": ALPHA, "correction": "holm", "z": Z95, "thresholds": THRESHOLDS,
+                       "main_threshold": MAIN_THRESHOLD, "cliff_drop": CLIFF_DROP,
+                       "silent_failure_level": SILENT_FAILURE_LEVEL, "gpu_sizes_gib": GPU_SIZES_GIB,
+                       "reserves_gib": RESERVES_GIB, "ctx_size": CTX_SIZE,
+                       "ctx_headroom": CTX_HEADROOM, "lengths": LENGTHS, "depths": DEPTHS,
+                       "reps": REPS},
+        "tables": {"success_by_length": "success_by_length.csv",
+                   "success_by_depth": "success_by_depth.csv",
+                   "failure_shapes": "failure_shapes.csv",
+                   "answer_confidence": "answer_confidence.csv"},
+        "versions": runs.versions(),
+        "data": {
+            "conditions": main.report["conditions"],
+            "totals": {"n_trials": len(main.df_all), "n_valid": len(df),
+                       "n_invalid": len(main.df_all) - len(df),
+                       "n_reduced_ctx": int(df["reduced_ctx"].sum()) if len(df) else 0,
+                       "n_oom_cells": len(oom),
+                       "n_cells_below_full_n": int(((table["n"] > 0) & (table["n"] < full_n)).sum()),
+                       "source": MEASURED},
+            "kv_mismatch": main.report["kv_mismatch"],
+            "ignored_remeasure": main.report["ignored_remeasure"],
+            "status_problems": main.report["status_problems"],
+            "oom_cells": [{"combo": c, "kv": k, "length": n, "shared_gpu": shared.get((c, k), False),
+                           "source": MEASURED} for c, k, n in sorted(oom)],
+            "incomplete_cells": [{"combo": r["combo"], "kv": r["kv"], "scenario": r["scenario"],
+                                  "length": r["length"], "n": r["n"], "source": MEASURED}
+                                 for r in _records(table) if 0 < r["n"] < full_n],
+        },
+        "confirmatory": {"correction": "holm over H2, H3, H4", "tests": conf_rows},
+        "h1": cs["h1"],
+        "exploratory_tests": expl_rows,
+        "reliable_lengths": cs["reliable_lengths"],
+        "reliable_ratios": cs["reliable_ratios"],
+        "cliffs": cs["cliffs"],
+        "onset_lengths": cs["onset_lengths"],
+        "fit_lengths": ms["fit_lengths"],
+        "h5": ms["h5"],
+        "h6": ms["h6"],
+        "memory": {"replaced": mem_replaced, "fit_unavailable": ms["fit_unavailable"],
+                   "excluded_points": [{"combo": p.combo_id, "kv": p.kv, "ctx": p.ctx,
+                                        "status": p.status, "source": MEASURED}
+                                       for p in mem if p.status != "ok"]},
+        "speed": {"overall": flag_shared(_speed_overall(df)),
+                  "by_length": flag_shared(_records(speed_table(df)))},
+        "failure_shapes": shape_rows,
+        "h7": h7,
+        "h8": cs["h8"],
+        "reproducibility": repro,
+    }
+    summary = _jsonable(summary)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    table.to_csv(out_dir / "success_by_length.csv", index=False)
+    by_depth.to_csv(out_dir / "success_by_depth.csv", index=False)
+    shapes.to_csv(out_dir / "failure_shapes.csv", index=False)
+    answer_confidence(df).to_csv(out_dir / "answer_confidence.csv", index=False)
+    (out_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+    return summary

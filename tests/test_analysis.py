@@ -1,0 +1,796 @@
+"""Tests for memcliff.analysis: synthetic result folders built in tmp_path, no server."""
+from __future__ import annotations
+
+import csv
+import json
+import math
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from memcliff import analysis
+from memcliff.analysis import (
+    AnalysisError, agresti_min_ci, analyze_run, confirmatory_tests, failure_shapes,
+    find_cliff, fit_doc_length, fit_length, h6_ratio, holm, load_all, load_results,
+    mcnemar_exact, onset_length, oom_cells, paired_compare, reliable_detail, reliable_length,
+    reproducibility, success_by_depth, success_table, wilson,
+)
+from memcliff.cli import main
+from memcliff.config import COMBOS, DEPTHS, LENGTHS, REPS, Scenario, trial_key
+from memcliff.memory import MemPoint
+from memcliff.tasks import Task, task_key, write_tasks
+
+MODEL = COMBOS["C1"].model.id
+HASH = "0123456789abcdef0123456789abcdef"
+PARTIAL_HASH = HASH[:-1] + "0"            # one character wrong: char_match 31/32
+ANSWERS = {"S1": "smoked paprika", "S2": "4817305", "S3": HASH,
+           "S3c": "bright lanterns guide the quiet harbor"}
+WRONG = {"S1": "I don't know.", "S2": "1234567", "S3": "fedcba9876543210fedcba9876543210",
+         "S3c": "no idea"}
+F16, Q8, Q4 = "f16-f16", "q8_0-q8_0", "q4_0-q4_0"
+KONLY, VONLY, K8V4 = "q4_0-f16", "f16-q4_0", "q8_0-q4_0"
+BASIC = ("S1", "S2", "S3")
+ALL_CELLS = [(n, d, r) for n in LENGTHS for d in range(len(DEPTHS)) for r in range(REPS)]
+
+
+# ---------------------------------------------------------------- brief tests
+def test_wilson_25_of_25():
+    lo, hi = wilson(25, 25); assert lo == pytest.approx(0.8668, abs=1e-4) and hi == 1.0
+
+
+def test_reliable_length_requires_all_shorter():
+    r = {2048: 1.0, 4096: 0.84, 8192: 0.96, 16384: 0.4}
+    assert reliable_length(r) == 2048 and reliable_length(r, threshold=0.8) == 8192
+
+
+def test_find_cliff():
+    assert find_cliff({2048: 1.0, 4096: 0.92, 8192: 0.36, 16384: 0.0}) == (4096, 8192)
+    assert find_cliff({2048: 1.0, 4096: 0.8, 8192: 0.6, 16384: 0.4}) is None
+
+
+def test_mcnemar_exact():
+    assert mcnemar_exact(8, 0) == pytest.approx(0.0078125)
+
+
+def test_fit_length_linear():
+    # used by this run (loaded - idle): 10 GiB at 32K, 14 GiB at 64K -> 4 GiB per 32K
+    pts = [MemPoint("C1", "f16-f16", 32768, 500, 10 * 1024 + 500, 0, 0, "ok"),
+           MemPoint("C1", "f16-f16", 65536, 500, 14 * 1024 + 500, 0, 0, "ok")]
+    assert fit_length(pts, gpu_gib=12, reserve_gib=1.0) == 40960   # up to 11 GiB -> 32768 + 32768/4
+
+
+def test_oom_cells_marked(tmp_path):
+    line = {"combo": "C2", "kv": "f16-f16", "status": "ok", "ctx_used": 100352, "oom_lengths": [129024]}
+    (tmp_path / "status.jsonl").write_text(json.dumps(line) + "\n")
+    assert ("C2", "f16-f16", 129024) in oom_cells([tmp_path / "status.jsonl"])
+
+
+# ---------------------------------------------------------------- statistics
+def test_wilson_zero_and_half():
+    lo, hi = wilson(0, 25)
+    assert lo == 0.0 and hi == pytest.approx(1 - 0.8668, abs=1e-4)
+    lo, hi = wilson(10, 20)
+    assert (lo, hi) == (pytest.approx(0.2993, abs=1e-4), pytest.approx(0.7007, abs=1e-4))
+    with pytest.raises(ValueError):
+        wilson(0, 0)
+
+
+def test_mcnemar_no_discordant_pairs_and_power_note():
+    assert mcnemar_exact(0, 0) == 1.0
+    # preregistration 3-4: 6:0 -> p = 0.031, 5:0 -> p = 0.0625
+    assert mcnemar_exact(6, 0) == pytest.approx(0.03125)
+    assert mcnemar_exact(0, 5) == pytest.approx(0.0625)
+
+
+def test_holm_over_three():
+    assert holm([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
+    assert holm([0.5, 0.01, 0.6]) == pytest.approx([1.0, 0.03, 1.0])
+
+
+def test_agresti_min_interval():
+    # four cells + 0.5: n* = 102, p12 = 10.5/102, p21 = 2.5/102, Wald interval
+    lo, hi = agresti_min_ci(10, 2, 100)
+    assert lo == pytest.approx(0.010841, abs=1e-6) and hi == pytest.approx(0.146022, abs=1e-6)
+
+
+def test_reliable_length_none_when_shortest_fails():
+    assert reliable_length({2048: 0.88, 4096: 1.0}) is None
+
+
+def test_reliable_length_stops_at_oom_cell():
+    rates = {2048: 1.0, 4096: 0.96, 8192: None, 16384: 1.0}
+    assert reliable_length(rates) == 4096
+    d = reliable_detail(rates, oom_lengths={8192})
+    assert d == {"length": 4096, "censored": True, "stop_length": 8192, "stop_reason": "oom"}
+    d = reliable_detail({2048: 1.0, 4096: 0.6}, threshold=0.9)
+    assert d == {"length": 2048, "censored": False, "stop_length": 4096,
+                 "stop_reason": "below_threshold"}
+    assert reliable_detail({2048: 1.0, 4096: 1.0})["stop_reason"] is None
+
+
+def test_find_cliff_threshold_and_oom_pairs():
+    # 25 trials: 22 -> 9 successes is a 13-success (52 %p) drop, 22 -> 10 only 48 %p
+    assert find_cliff({2048: 0.88, 4096: 0.36}) == (2048, 4096)
+    assert find_cliff({2048: 0.88, 4096: 0.40}) is None
+    # a pair with an out-of-memory side is not judged
+    assert find_cliff({2048: 1.0, 4096: None, 8192: 0.0}) is None
+
+
+# ---------------------------------------------------------------- in-memory frames
+def frame(conds, wrong=lambda *k: False, skip=lambda *k: False, reduced=lambda *k: False):
+    """Valid-trial frame for (combo, kv, scenario) conditions over the full grid;
+    `wrong`/`skip`/`reduced` take (combo, kv, scenario, length, depth_idx, rep)."""
+    rows = []
+    for combo, kv, sc in conds:
+        for n, d, r in ALL_CELLS:
+            key = (combo, kv, sc, n, d, r)
+            if skip(*key):
+                continue
+            rows.append({"combo": combo, "kv": kv, "scenario": sc, "length": n, "depth_idx": d,
+                         "rep": r, "correct": not wrong(*key), "reduced_ctx": reduced(*key)})
+    return pd.DataFrame(rows)
+
+
+def test_paired_compare_pairs_same_cell():
+    def wrong(combo, kv, sc, n, d, r):
+        if n != 2048:
+            return False
+        return (kv == Q4 and (d, r) in {(0, 0), (1, 1), (2, 2)}) or (kv == F16 and (d, r) == (3, 3))
+    df = frame([("C1", Q4, "S1"), ("C1", F16, "S1")], wrong)
+    res = paired_compare(df, {"combo": "C1", "kv": Q4, "scenario": "S1"},
+                         {"combo": "C1", "kv": F16, "scenario": "S1"}, lengths=(2048,))
+    assert (res.b, res.c, res.n) == (1, 3, 25)
+    assert res.diff == pytest.approx(-2 / 25)
+    assert res.rate_a == pytest.approx(22 / 25) and res.rate_b == pytest.approx(24 / 25)
+    assert res.p == pytest.approx(mcnemar_exact(1, 3))
+    assert res.diff_ci == pytest.approx(agresti_min_ci(1, 3, 25))
+
+
+def confirmatory_world():
+    """C1 frame with hand-countable discordant pairs (see each test)."""
+    def wrong(combo, kv, sc, n, d, r):
+        if kv == F16:
+            return (sc, n, d, r) == ("S2", 2048, 0, 0)
+        if kv == Q4:
+            if sc == "S1":
+                return n >= 98304
+            if sc == "S3":
+                return n >= 65536
+            if sc == "S3c":
+                return (n == 129024 and d == 0) or (n, d, r) == (2048, 4, 0)
+            return False
+        if kv == KONLY:
+            return d == 2 and n >= 32768
+        if kv == VONLY:
+            return (n, d, r) in {(129024, 2, 0), (2048, 0, 0)}
+        return False
+
+    def skip(combo, kv, sc, n, d, r):
+        return (kv == F16 and n == 129024) or (kv, sc, n, d, r) == (Q4, "S3", 2048, 1, 1)
+
+    conds = ([("C1", F16, sc) for sc in BASIC] + [("C1", Q4, sc) for sc in BASIC + ("S3c",)]
+             + [("C1", KONLY, "S3"), ("C1", VONLY, "S3")])
+    return frame(conds, wrong, skip), {("C1", F16, 129024)}
+
+
+def test_confirmatory_h2_pairs_pooled_over_s1_s3():
+    df, oom = confirmatory_world()
+    t = confirmatory_tests(df, oom).set_index("hypothesis")
+    h2 = t.loc["H2"]
+    # 600 expected; f16 at 129024 is out of memory (3 x 25 pairs), q4 S3 2048/1/1 invalid
+    assert (h2.n_expected, h2.n_pairs, h2.n_dropped) == (600, 524, 76)
+    assert (h2.dropped_oom, h2.dropped_invalid_or_missing) == (75, 1)
+    # b: q4 only right = S2 2048/0/0; c: f16 only right = q4 S1 at 98304 (25) + S3 at 65536, 98304 (50)
+    assert (h2.b, h2.c) == (1, 75)
+    assert h2["diff"] == pytest.approx(-74 / 524)
+    assert h2.p == pytest.approx(mcnemar_exact(1, 75))
+    assert h2.direction_ok and h2.supported
+
+
+def test_confirmatory_h3_pairs_s3c_with_s3_of_same_slot():
+    df, oom = confirmatory_world()
+    h3 = confirmatory_tests(df, oom).set_index("hypothesis").loc["H3"]
+    assert (h3.n_expected, h3.n_pairs, h3.dropped_invalid_or_missing) == (200, 199, 1)
+    # b: S3c right, S3 wrong = 75 S3 failures at >= 65536 minus 5 S3c failures at 129024 depth 0
+    # c: S3 right, S3c wrong = 2048/4/0
+    assert (h3.b, h3.c) == (70, 1)
+    assert h3["diff"] == pytest.approx(69 / 199)
+    assert h3.direction_ok and h3.supported
+
+
+def test_confirmatory_h4_k_only_vs_v_only_on_s3():
+    df, oom = confirmatory_world()
+    h4 = confirmatory_tests(df, oom).set_index("hypothesis").loc["H4"]
+    assert (h4.n_expected, h4.n_pairs, h4.n_dropped) == (200, 200, 0)
+    # b: K right, V wrong = 2048/0/0; c: V right, K wrong = 20 K failures minus 129024/2/0
+    assert (h4.b, h4.c) == (1, 19)
+    assert h4.p == pytest.approx(42 / 2 ** 20)
+    assert h4["diff"] == pytest.approx(-18 / 200)
+    assert h4.supported
+
+
+def test_confirmatory_holm_over_the_three_tests():
+    df, oom = confirmatory_world()
+    t = confirmatory_tests(df, oom)
+    assert list(t.hypothesis) == ["H2", "H3", "H4"]
+    assert list(t.paired_by) == [["scenario", "length", "depth_idx", "rep"],
+                                 ["length", "depth_idx", "rep"], ["length", "depth_idx", "rep"]]
+    assert list(t.p_holm) == pytest.approx(holm(list(t.p)))
+    assert t.p_holm.iloc[2] == pytest.approx(42 / 2 ** 20)   # largest p, multiplied by 1
+
+
+def test_confirmatory_wrong_direction_is_not_supported():
+    # V only fails 20 times, K only never: significant, but K only is better (against H4)
+    def wrong(combo, kv, sc, n, d, r):
+        return kv == VONLY and d == 2 and n >= 32768
+    df = frame([("C1", KONLY, "S3"), ("C1", VONLY, "S3")], wrong)
+    h4 = confirmatory_tests(df).set_index("hypothesis").loc["H4"]
+    assert (h4.b, h4.c) == (20, 0)
+    assert h4.p_holm < 0.05
+    assert not h4.direction_ok and not h4.supported
+    # no data for H2/H3: no pairs, p = 1, not supported
+    h2 = confirmatory_tests(df).set_index("hypothesis").loc["H2"]
+    assert h2.n_pairs == 0 and h2.p == 1.0 and not h2.supported
+
+
+def test_confirmatory_reduced_ctx_pairs_counted():
+    df = frame([("C1", KONLY, "S3"), ("C1", VONLY, "S3")],
+               reduced=lambda combo, kv, sc, n, d, r: kv == KONLY and n == 98304)
+    h4 = confirmatory_tests(df).set_index("hypothesis").loc["H4"]
+    assert h4.n_reduced_ctx_pairs == 25
+
+
+def test_onset_length_first_significant_lower_length():
+    def wrong(combo, kv, sc, n, d, r):
+        if kv == F16:
+            return n == 8192 and (d == 0 or (d, r) == (1, 0))    # q4 better here: not an onset
+        if n == 16384:
+            return d == 0                                         # 5:0 -> p = 0.0625
+        if n in (32768, 65536):
+            return d == 0 or (d, r) == (1, 0)                     # 6:0 -> p = 0.031
+        return False
+    df = frame([("C1", F16, "S1"), ("C1", Q4, "S1")], wrong)
+    cond, base = {"combo": "C1", "kv": Q4, "scenario": "S1"}, {"combo": "C1", "kv": F16, "scenario": "S1"}
+    assert onset_length(df, cond, base) == 32768
+    # 32768 out of memory for the baseline: not judged there, the next length is
+    df2 = df[~((df.kv == F16) & (df.length == 32768))]
+    assert onset_length(df2, cond, base) == 65536
+
+
+def test_success_table_counts_and_oom_rows():
+    df = frame([("C1", Q4, "S1")], wrong=lambda c, k, s, n, d, r: n == 2048 and d == 0 and r < 2,
+               reduced=lambda c, k, s, n, d, r: n == 98304,
+               skip=lambda c, k, s, n, d, r: n == 129024)
+    t = success_table(df, oom={("C1", Q4, 129024)})
+    row = t[(t.length == 2048) & ~t.oom].iloc[0]
+    assert (row.k, row.n) == (23, 25) and row.rate == pytest.approx(0.92)
+    assert (row.ci_low, row.ci_high) == pytest.approx(wilson(23, 25))
+    assert t[t.length == 98304].iloc[0].n_reduced_ctx == 25
+    oom_row = t[t.oom]
+    assert len(oom_row) == 1 and oom_row.iloc[0].length == 129024 and oom_row.iloc[0].n == 0
+    assert math.isnan(oom_row.iloc[0].rate)
+
+
+def test_success_by_depth_five_reps_per_cell():
+    df = frame([("C1", Q4, "S1")], wrong=lambda c, k, s, n, d, r: n == 2048 and d == 0 and r < 2)
+    t = success_by_depth(df)
+    assert len(t) == len(LENGTHS) * len(DEPTHS)
+    row = t[(t.length == 2048) & (t.depth_idx == 0)].iloc[0]
+    assert (row.k, row.n, row.depth) == (3, 5, 0.0)
+
+
+def test_failure_shapes_and_char_rate():
+    rows = [{"combo": "C1", "kv": KONLY, "scenario": "S3", "correct": True, "failure": "correct",
+             "char_match": 1.0, "char_units": 32, "matched_distractor": False}] * 6
+    rows += [{"combo": "C1", "kv": KONLY, "scenario": "S3", "correct": False, "failure": "refusal",
+              "char_match": None, "char_units": 32, "matched_distractor": False}] * 2
+    rows += [{"combo": "C1", "kv": KONLY, "scenario": "S3", "correct": False, "failure": "partial",
+              "char_match": 31 / 32, "char_units": 32, "matched_distractor": False},
+             {"combo": "C1", "kv": KONLY, "scenario": "S3", "correct": False,
+              "failure": "wrong_value", "char_match": 0.25, "char_units": 32,
+              "matched_distractor": False}]
+    f = failure_shapes(pd.DataFrame(rows)).iloc[0]
+    assert (f.n, f.n_fail, f.n_refusal, f.n_partial, f.n_wrong_value) == (10, 4, 2, 1, 1)
+    assert f.refusal_rate == 0.5 and f.partial_rate == 0.25
+    assert (f.refusal_ci_low, f.refusal_ci_high) == pytest.approx(wilson(2, 4))
+    assert f.silent_rate == 0.5 and not f.silent_many          # H7: "many" needs > 50 %
+    assert f.char_match_mean == pytest.approx((31 / 32 + 0.25) / 2)
+    assert (f.char_units_matched, f.char_units_total) == (39, 64)
+    assert (f.char_ci_low, f.char_ci_high) == pytest.approx(wilson(39, 64))
+
+
+# ---------------------------------------------------------------- memory
+def mp(kv, ctx, used, kv_mib=0.0, status="ok", combo="C1", idle=500):
+    return MemPoint(combo, kv, ctx, idle, idle + used, kv_mib, 0.0, status)
+
+
+def test_fit_length_ignores_points_that_are_not_ok():
+    pts = [mp(F16, 32768, 10 * 1024), mp(F16, 65536, 14 * 1024),
+           mp(F16, 131072, 0, status="oom"), mp(F16, 98304, 99999, status="kv_mismatch")]
+    assert fit_length(pts, 12, 1.0) == 40960
+
+
+def test_fit_length_clips_and_rounds_down():
+    pts = [mp(Q4, 32768, 4000), mp(Q4, 65536, 4100)]
+    assert fit_length(pts, 24, 1.0) == 131072                  # never above the server maximum
+    pts = [mp(Q4, 32768, 30000), mp(Q4, 65536, 31000)]
+    assert fit_length(pts, 8, 1.0) == 0                        # model alone does not fit
+    pts = [mp(F16, 32768, 9096), mp(F16, 65536, 13192)]        # 5000 + 0.125 MiB/token
+    assert fit_length(pts, 8, 1.0) == 16384                    # 17344 rounded down to 1024s
+    assert fit_doc_length(16384) == 14336 and fit_doc_length(1024) == 0
+
+
+def test_fit_length_refuses_unusable_points():
+    with pytest.raises(ValueError):
+        fit_length([mp(F16, 32768, 9096)], 8, 1.0)              # one ctx: no line
+    with pytest.raises(ValueError):
+        fit_length([mp(F16, 32768, 9096), mp(Q4, 65536, 7504)], 8, 1.0)   # two conditions
+
+
+def test_h6_ratio():
+    pts = [mp(F16, 32768, 9096, kv_mib=4096), mp(Q4, 32768, 6352, kv_mib=1152),
+           mp(KONLY, 32768, 9096 - 736, kv_mib=2624)]
+    # actual 2744 MiB saved; theory 4096 x (1 - 4.5/16) = 2944
+    assert h6_ratio(pts, Q4, 32768) == pytest.approx(2744 / 2944)
+    # K only: theory ratio (4.5/16 + 1) / 2 -> 4096 x 0.359375 = 1472 saved in theory
+    assert h6_ratio(pts, KONLY, 32768) == pytest.approx(736 / 1472)
+    with pytest.raises(ValueError):
+        h6_ratio([mp(F16, 32768, 9096, kv_mib=4096, status="oom"), mp(Q4, 32768, 6352)], Q4, 32768)
+
+
+def test_reproducibility_identical_output_share():
+    a = pd.DataFrame({"trial": ["t1", "t2", "t3", "t4", "t5"], "output": ["x", "y", "z", "w", "v"]})
+    b = pd.DataFrame({"trial": ["t1", "t2", "t3", "t4", "t9"], "output": ["x", "y", "z", "W", "v"]})
+    assert reproducibility(a, b) == pytest.approx(0.75)
+
+
+# ---------------------------------------------------------------- result folders
+def write_task_files(tasks_dir: Path, scenarios=("S1", "S2", "S3", "S3c")) -> dict[str, str]:
+    model_dir = tasks_dir / MODEL
+    manifest = {}
+    for sc in scenarios:
+        tasks = [Task(task_key(MODEL, Scenario(sc), n, d, r), MODEL, Scenario(sc), n, d, r,
+                      "prompt", n, ANSWERS[sc]) for n, d, r in ALL_CELLS]
+        manifest[f"{sc}.jsonl"] = write_tasks(tasks, model_dir / f"{sc}.jsonl")
+    (model_dir / "manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
+    return manifest
+
+
+def rec(kv, sc, n, d, r, output, *, combo="C1", valid=True, failure=None, ctx=131072):
+    return {"trial": trial_key(combo, kv, Scenario(sc), n, d, r),
+            "task_key": task_key(MODEL, Scenario(sc), n, d, r), "combo": combo, "kv": kv,
+            "model_id": MODEL, "scenario": sc, "length": n, "depth_idx": d, "rep": r,
+            "output": output, "tokens_evaluated": n, "truncated": False,
+            "prompt_per_second": 1000.0 + n / 1024, "predicted_per_second": 50.0,
+            "top2": [[["a", 0.9], ["b", 0.05]], [["c", 0.6], ["d", 0.3]]],
+            "valid": valid, "failure": failure, "error": None, "ts": "2026-11-20T00:00:00+00:00",
+            "ctx": ctx}
+
+
+def grid(kv, scenarios, wrong=lambda sc, n, d, r: False, skip=lambda sc, n, d, r: False,
+         output=None, reps=range(REPS), ctx=lambda n: 131072):
+    out = []
+    for sc in scenarios:
+        for n, d, r in ALL_CELLS:
+            if r not in reps or skip(sc, n, d, r):
+                continue
+            text = output(sc, n, d, r) if output else (WRONG[sc] if wrong(sc, n, d, r) else ANSWERS[sc])
+            out.append(rec(kv, sc, n, d, r, text, ctx=ctx(n)))
+    return out
+
+
+def status(kv, st="ok", oom=(), combo="C1", phase=1, shared=False, detail=None, ctx_used=131072):
+    line = {"phase": phase, "combo": combo, "kv": kv, "status": st, "ctx_used": ctx_used,
+            "oom_lengths": list(oom), "shared_gpu": shared, "log": None, "ts": "t"}
+    if detail:
+        line["detail"] = detail
+    return line
+
+
+def write_job(run_dir: Path, job: str, records, lines, files, commit="c0ffee"):
+    jd = run_dir / job
+    jd.mkdir(parents=True, exist_ok=True)
+    meta = {"repo": {"commit": commit, "dirty": False}, "llama_server_version": "version: b12342",
+            "build_options": None, "model": {"file": "m.gguf", "bytes": 1},
+            "tasks": {"model_id": MODEL, "files": dict(files)}}
+    (jd / "job_meta.json").write_text(json.dumps(meta))
+    by_cond: dict[tuple, list] = {}
+    for r in records:
+        by_cond.setdefault((r["combo"], r["kv"]), []).append(r)
+    for (combo, kv), recs in by_cond.items():
+        with open(jd / f"answers_{combo}_{kv}.jsonl", "a", encoding="utf-8") as f:
+            for r in recs:
+                f.write(json.dumps(r) + "\n")
+    with open(jd / "status.jsonl", "a", encoding="utf-8") as f:
+        for line in lines:
+            f.write(json.dumps(line) + "\n")
+    return jd
+
+
+@pytest.fixture
+def world(tmp_path):
+    tasks_dir = tmp_path / "tasks"
+    files = write_task_files(tasks_dir)
+    return tmp_path / "results", tasks_dir, files
+
+
+def phase1_files(files):
+    return files
+
+
+def phase2_files(files):
+    return {k: v for k, v in files.items() if k != "S3c.jsonl"}
+
+
+def test_load_scores_every_record(world):
+    results, tasks_dir, files = world
+    recs = grid(F16, ["S1"], wrong=lambda sc, n, d, r: n == 2048 and d == 0)
+    recs += [rec(F16, "S3", 2048, 0, 0, f"The checksum is {PARTIAL_HASH}.")]
+    write_job(results / "run1", "phase1", recs, [status(F16)], files)
+    df = load_results([results / "run1"], tasks_dir)
+    s1 = df[df.scenario == "S1"]
+    assert len(s1) == 200 and s1.correct.sum() == 195
+    assert set(s1[~s1.correct].failure) == {"refusal"} and s1.char_match.isna().all()
+    s3 = df[df.scenario == "S3"].iloc[0]
+    assert s3.failure == "partial" and s3.char_match == pytest.approx(31 / 32)
+    assert s3.extracted == PARTIAL_HASH and s3.answer == HASH and s3.char_units == 32
+    assert set(df.run_id) == {"run1"} and not df.reduced_ctx.any()
+
+
+def test_last_record_per_trial_wins(world):
+    results, tasks_dir, files = world
+    recs = [rec(F16, "S1", 2048, 0, 0, None, valid=False, failure="request"),   # retried ...
+            rec(F16, "S1", 2048, 0, 0, ANSWERS["S1"]),                          # ... then answered
+            rec(F16, "S1", 2048, 0, 1, ANSWERS["S1"]),
+            rec(F16, "S1", 2048, 0, 1, WRONG["S1"]),                            # last line counts
+            rec(F16, "S1", 2048, 0, 2, ANSWERS["S1"]),
+            rec(F16, "S1", 2048, 0, 2, "x", valid=False, failure="invalid"),    # last is invalid
+            rec(F16, "S1", 2048, 0, 3, "x", valid=False, failure="invalid")]
+    write_job(results / "run1", "phase1", recs, [status(F16)], files)
+    loaded = load_all([results / "run1"], tasks_dir)
+    df = loaded.df.set_index("rep")
+    assert sorted(df.index) == [0, 1]
+    assert df.loc[0, "correct"] and not df.loc[1, "correct"]
+    cond = next(c for c in loaded.report["conditions"] if c["kv"] == F16)
+    assert (cond["n_trials"], cond["n_valid"], cond["n_invalid"], cond["n_request_failed"],
+            cond["n_superseded"]) == (4, 2, 2, 0, 3)
+
+
+def test_oom_cell_needs_no_valid_record_at_that_length(world):
+    results, tasks_dir, files = world
+    recs = grid(F16, ["S1"], skip=lambda sc, n, d, r: n in (65536, 129024))
+    recs += grid(Q4, ["S1"], skip=lambda sc, n, d, r: n == 129024)          # 98304 measured
+    recs += grid(Q8, ["S1"], skip=lambda sc, n, d, r: n == 129024)
+    recs += [rec(Q8, "S1", 129024, 0, 0, "x", valid=False, failure="invalid")]  # only invalid
+    lines = [status(F16, oom=[129024]), status(Q4, oom=[98304, 129024]),
+             status(Q8, oom=[129024])]
+    write_job(results / "run1", "phase1", recs, lines, files)
+    loaded = load_all([results / "run1"], tasks_dir)
+    assert loaded.oom == {("C1", F16, 129024), ("C1", Q4, 129024), ("C1", Q8, 129024)}
+    # the public helper agrees once it knows the valid records
+    assert oom_cells([results / "run1" / "phase1" / "status.jsonl"], loaded.df) == loaded.oom
+    # a length missing without an oom_lengths entry is not an out-of-memory cell
+    assert ("C1", F16, 65536) not in loaded.oom
+
+
+def test_error_and_oom_lines_do_not_drop_a_condition(world):
+    results, tasks_dir, files = world
+    lines = [status(F16), status(F16, "error", detail="server did not start"),
+             status(F16, "oom", oom=LENGTHS, ctx_used=None)]
+    write_job(results / "run1", "phase1", grid(F16, ["S1"]), lines, files)
+    loaded = load_all([results / "run1"], tasks_dir)
+    assert len(loaded.df) == 200 and loaded.oom == set()
+    problems = loaded.report["status_problems"]
+    assert [p["status"] for p in problems] == ["error", "oom"]
+    assert problems[0]["detail"] == "server did not start"
+
+
+def test_kv_mismatch_condition_excluded_from_its_run(world):
+    results, tasks_dir, files = world
+    recs = grid(KONLY, ["S3"]) + grid(VONLY, ["S3"])
+    lines = [status(KONLY, "kv_mismatch", phase=2, detail="K type f16 in log"),
+             status(VONLY, phase=2)]
+    write_job(results / "run1", "phase2", recs, lines, phase2_files(files))
+    loaded = load_all([results / "run1"], tasks_dir)
+    assert set(loaded.df.kv) == {VONLY}
+    (row,) = loaded.report["kv_mismatch"]
+    assert (row["combo"], row["kv"], row["run_id"], row["replaced_by"],
+            row["n_records_excluded"]) == ("C1", KONLY, "run1", None, 200)
+
+
+def test_kv_mismatch_condition_replaced_by_remeasure_run(world):
+    results, tasks_dir, files = world
+    write_job(results / "run1", "phase2",
+              grid(KONLY, ["S3"], wrong=lambda *k: True) + grid(VONLY, ["S3"]),
+              [status(KONLY, "kv_mismatch", phase=2), status(VONLY, phase=2)], phase2_files(files))
+    # the re-measure run re-ran the whole phase: only the mismatched condition is taken from it
+    write_job(results / "run2", "phase2",
+              grid(KONLY, ["S3"]) + grid(VONLY, ["S3"], wrong=lambda *k: True),
+              [status(KONLY, phase=2, oom=[129024]), status(VONLY, phase=2)], phase2_files(files))
+    loaded = load_all([results / "run1", results / "run2"], tasks_dir)
+    k = loaded.df[loaded.df.kv == KONLY]
+    v = loaded.df[loaded.df.kv == VONLY]
+    assert set(k.run_id) == {"run2"} and k.correct.all() and len(k) == 200
+    assert set(v.run_id) == {"run1"} and v.correct.all() and len(v) == 200
+    assert loaded.report["kv_mismatch"][0]["replaced_by"] == "run2"
+    assert {(r["kv"], r["run_id"]) for r in loaded.report["ignored_remeasure"]} == {(VONLY, "run2")}
+    assert loaded.oom == set()          # 129024 has valid records in the re-measure run
+
+
+def test_kv_mismatch_also_in_remeasure_run_is_not_replaced(world):
+    results, tasks_dir, files = world
+    for run in ("run1", "run2"):
+        write_job(results / run, "phase2", grid(KONLY, ["S3"]),
+                  [status(KONLY, "kv_mismatch", phase=2)], phase2_files(files))
+    loaded = load_all([results / "run1", results / "run2"], tasks_dir)
+    assert loaded.df.empty
+    assert loaded.report["kv_mismatch"][0]["replaced_by"] is None
+
+
+def test_kv_mismatch_scope_is_the_experiment_jobs_of_a_run(world):
+    results, tasks_dir, files = world
+    run = results / "run1"
+    write_job(run, "phase1", grid(Q4, ["S1"]) + grid(F16, ["S1"]), [status(Q4), status(F16)], files)
+    # a mismatch in the rerun job of the same run excludes the condition from the whole run
+    write_job(run, "rerun", [], [status(Q4, "kv_mismatch", phase="rerun")], phase2_files(files))
+    # a dry-run folder moved aside after a rebuild (runbook step 6) does not count
+    write_job(run, "dry_run.old", [], [status(F16, "kv_mismatch", phase="dry_run")], files)
+    df = load_results([run], tasks_dir)
+    assert set(df.kv) == {F16}
+
+
+def test_reduced_ctx_trials_flagged(world):
+    results, tasks_dir, files = world
+    recs = grid(F16, ["S1"], ctx=lambda n: 100352 if n == 98304 else 131072,
+                skip=lambda sc, n, d, r: n == 129024)
+    write_job(results / "run1", "phase1", recs, [status(F16, oom=[129024], ctx_used=100352)], files)
+    loaded = load_all([results / "run1"], tasks_dir)
+    df = loaded.df
+    assert df[df.reduced_ctx].length.unique().tolist() == [98304]
+    assert df.reduced_ctx.sum() == 25
+    t = success_table(df, loaded.oom)
+    assert t[(t.length == 98304)].n_reduced_ctx.iloc[0] == 25
+    assert loaded.report["conditions"][0]["n_reduced_ctx"] == 25
+
+
+def test_job_meta_task_sha_mismatch_is_an_error(world):
+    results, tasks_dir, files = world
+    bad = {**files, "S1.jsonl": "0" * 64}
+    write_job(results / "run1", "phase1", grid(F16, ["S1"]), [status(F16)], bad)
+    with pytest.raises(AnalysisError, match="S1.jsonl"):
+        load_results([results / "run1"], tasks_dir)
+
+
+def test_remeasure_run_with_other_tasks_is_an_error(world):
+    results, tasks_dir, files = world
+    write_job(results / "run1", "phase2", grid(KONLY, ["S3"]),
+              [status(KONLY, "kv_mismatch", phase=2)], phase2_files(files))
+    write_job(results / "run2", "phase2", grid(KONLY, ["S3"]), [status(KONLY, phase=2)],
+              {**phase2_files(files), "S3.jsonl": "f" * 64})
+    with pytest.raises(AnalysisError, match="run2"):
+        load_results([results / "run1", results / "run2"], tasks_dir)
+
+
+def test_task_file_changed_after_manifest_is_an_error(world):
+    results, tasks_dir, files = world
+    write_job(results / "run1", "phase1", grid(F16, ["S1"]), [status(F16)], files)
+    path = tasks_dir / MODEL / "S1.jsonl"
+    path.write_text(path.read_text() + "\n")
+    with pytest.raises(AnalysisError, match="S1.jsonl"):
+        load_results([results / "run1"], tasks_dir)
+
+
+def test_missing_job_meta_is_an_error(world):
+    results, tasks_dir, files = world
+    jd = write_job(results / "run1", "phase1", grid(F16, ["S1"]), [status(F16)], files)
+    (jd / "job_meta.json").unlink()
+    with pytest.raises(AnalysisError, match="job_meta.json"):
+        load_results([results / "run1"], tasks_dir)
+
+
+# ---------------------------------------------------------------- whole run
+def mem_lines():
+    """C1 memory curve: f16 = 5000 + 0.125 MiB/token (OOM at 131072); q4 = 5200 + 0.03515625."""
+    pts = [mp(F16, 32768, 9096, 4096.0), mp(F16, 65536, 13192, 8192.0),
+           mp(F16, 131072, 0, status="oom"),
+           mp(Q4, 32768, 6352, 1152.0), mp(Q4, 65536, 7504, 2304.0), mp(Q4, 131072, 9808, 4608.0),
+           mp(VONLY, 32768, 6000, 2600.0, status="kv_mismatch")]
+    return [json.dumps(p.__dict__) for p in pts]
+
+
+def build_full_run(results: Path, files: dict[str, str]) -> None:
+    """C1 phases 1-2, rerun and memory curve with hand-countable outcomes:
+    f16 out of memory at 129024; q4 S1-S3 wrong from 65536 and S3c from 98304; K only
+    (q4_0-f16) S3 one character wrong from 32768; everything else right."""
+    run = results / "run1"
+    no_129k = lambda sc, n, d, r: n == 129024
+    q4_wrong = lambda sc, n, d, r: n >= (98304 if sc == "S3c" else 65536)
+    p1 = (grid(F16, BASIC + ("S3c",), skip=no_129k) + grid(Q8, BASIC + ("S3c",))
+          + grid(Q4, BASIC + ("S3c",), wrong=q4_wrong))
+    write_job(run, "phase1", p1, [status(F16, oom=[129024], ctx_used=100352), status(Q8), status(Q4)],
+              files)
+    konly = lambda sc, n, d, r: PARTIAL_HASH if sc == "S3" and n >= 32768 else ANSWERS[sc]
+    p2 = grid(KONLY, BASIC, output=konly) + grid(VONLY, BASIC) + grid(K8V4, BASIC)
+    write_job(run, "phase2", p2, [status(k, phase=2) for k in (KONLY, VONLY, K8V4)],
+              phase2_files(files))
+    changed = lambda sc, n, d, r: ("I do not know" if (sc, n, d) == ("S1", 65536, 0)
+                                   else WRONG[sc] if q4_wrong(sc, n, d, r) else ANSWERS[sc])
+    rr = grid(F16, BASIC, reps=(0,), skip=no_129k) + grid(Q4, BASIC, reps=(0,), output=changed)
+    write_job(run, "rerun", rr, [status(F16, oom=[129024], phase="rerun"), status(Q4, phase="rerun")],
+              phase2_files(files))
+    (run / "memory").mkdir(parents=True)
+    (run / "memory" / "C1.jsonl").write_text("\n".join(mem_lines()) + "\n")
+
+
+@pytest.fixture
+def full_run(world):
+    results, tasks_dir, files = world
+    build_full_run(results, files)
+    return results, tasks_dir
+
+
+def numbers_without_source(obj, path="$"):
+    """Paths of dicts that hold a number (directly or in a list) but no measured/computed source."""
+    bad = []
+    if isinstance(obj, dict):
+        direct = [v for k, v in obj.items() if k != "source"]
+        has_number = any(_is_number(v) or (isinstance(v, list) and any(_is_number(x) for x in v))
+                         for v in direct)
+        if has_number and obj.get("source") not in ("measured", "computed"):
+            bad.append(path)
+        for k, v in obj.items():
+            if path == "$" and k == "parameters":
+                continue
+            bad += numbers_without_source(v, f"{path}.{k}")
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            bad += numbers_without_source(v, f"{path}[{i}]")
+    return bad
+
+
+def _is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def test_analyze_run_confirmatory_and_descriptives(full_run, tmp_path):
+    results, tasks_dir = full_run
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    tests = {t["hypothesis"]: t for t in s["confirmatory"]["tests"]}
+    assert (tests["H2"]["n_pairs"], tests["H2"]["dropped_oom"], tests["H2"]["b"],
+            tests["H2"]["c"]) == (525, 75, 0, 150)
+    assert (tests["H3"]["n_pairs"], tests["H3"]["b"], tests["H3"]["c"]) == (200, 25, 0)
+    assert (tests["H4"]["n_pairs"], tests["H4"]["b"], tests["H4"]["c"]) == (200, 0, 100)
+    assert all(t["supported"] and t["exploratory"] is False for t in tests.values())
+    assert all(t["source"] == "measured" for t in tests.values())
+
+    rel = {(r["kv"], r["scenario"], r["threshold"]): r for r in s["reliable_lengths"]}
+    f16 = rel[(F16, "S1", 0.9)]
+    assert (f16["length"], f16["censored"], f16["stop_reason"]) == (98304, True, "oom")
+    assert rel[(Q4, "S1", 0.9)]["length"] == 32768
+    assert {t for (_, _, t) in rel} == {0.8, 0.9, 0.95}
+
+    cliffs = {(c["kv"], c["scenario"]): c for c in s["cliffs"]}
+    q4 = cliffs[(Q4, "S1")]
+    assert (q4["from_length"], q4["to_length"], q4["length_ratio"]) == (32768, 65536, 2.0)
+    assert cliffs[(F16, "S1")]["cliff"] is False
+    assert s["h1"]["cliff_observed"] is True and s["h1"]["exploratory"] is False
+
+    onset = {(o["kv"], o["scenario"]): o for o in s["onset_lengths"]}
+    assert onset[(Q4, "S1")]["onset_length"] == 65536 and onset[(Q4, "S1")]["exploratory"]
+    assert onset[(Q8, "S1")]["onset_length"] is None
+
+
+def test_analyze_run_memory_numbers(full_run, tmp_path):
+    results, tasks_dir = full_run
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    fit = {(f["kv"], f["gpu_gib"], f["reserve_gib"]): f for f in s["fit_lengths"]}
+    assert len(fit) == 2 * 3 * 3                              # f16 and q4; V only has no ok point
+    assert (fit[(F16, 8, 1.0)]["ctx"], fit[(F16, 8, 1.0)]["doc_length"]) == (16384, 14336)
+    assert (fit[(Q4, 8, 1.0)]["ctx"], fit[(Q4, 8, 1.0)]["doc_length"]) == (55296, 53248)
+    assert all(f["source"] == "computed" and f["exploratory"] for f in fit.values())
+    assert {f["reserve_gib"] for f in fit.values()} == {0.5, 1.0, 1.5}
+
+    h5 = {(r["kv"], r["scenario"], r["gpu_gib"], r["reserve_gib"]): r for r in s["h5"]}
+    q4 = h5[(Q4, "S1", 8, 1.0)]
+    assert q4["usable_length"] == 32768 and q4["verdict_vs_f16"] == "gain"
+    assert q4["reliable_length"] == {"value": 32768, "censored": False, "source": "measured"}
+    assert q4["source"] == "computed"
+    assert h5[(F16, "S1", 8, 1.0)]["usable_length"] == 14336
+
+    judge = {(j["kv"]): j for j in s["h6"]["judgement"]}
+    assert judge[Q4]["ctx"] == 65536                          # largest ctx where both are ok
+    assert judge[Q4]["ratio"] == pytest.approx(5688 / 5888) and judge[Q4]["below_one"] is True
+    ratios = {(r["kv"], r["ctx"]): r for r in s["h6"]["ratios"]}
+    assert ratios[(Q4, 32768)]["ratio"] == pytest.approx(2744 / 2944)
+    assert all(r["source"] == "computed" for r in ratios.values())
+
+
+def test_analyze_run_reproducibility_failure_shapes_and_data(full_run, tmp_path):
+    results, tasks_dir = full_run
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    rep = s["reproducibility"]
+    assert (rep["n"], rep["same"]) == (225, 224) and rep["rate"] == pytest.approx(224 / 225)
+
+    shapes = {(f["kv"], f["scenario"]): f for f in s["failure_shapes"]}
+    k = shapes[(KONLY, "S3")]
+    assert (k["n_fail"], k["n_partial"], k["partial_rate"]) == (100, 100, 1.0)
+    assert k["char_rate"] == pytest.approx(31 / 32) and k["h4_description"] is True
+
+    data = s["data"]
+    assert {(c["kv"], c["n_valid"]) for c in data["conditions"]} >= {(F16, 700), (Q4, 800)}
+    assert data["oom_cells"] == [{"combo": "C1", "kv": F16, "length": 129024, "shared_gpu": False,
+                                  "source": "measured"}]
+    assert s["versions"]["registered_commit"] == "c0ffee" and s["versions"]["flags"] == []
+
+
+def test_analyze_run_every_number_has_a_source(full_run, tmp_path):
+    results, tasks_dir = full_run
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    assert numbers_without_source(s) == []
+    on_disk = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert numbers_without_source(on_disk) == []
+    assert on_disk["confirmatory"]["tests"][0]["hypothesis"] == "H2"
+
+
+def test_analyze_run_writes_tables(full_run, tmp_path):
+    results, tasks_dir = full_run
+    analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    with open(tmp_path / "out" / "success_by_length.csv", newline="") as f:
+        rows = list(csv.DictReader(f))
+    oom_rows = [r for r in rows if r["oom"] == "True"]
+    assert {(r["kv"], r["scenario"], r["length"]) for r in oom_rows} == {
+        (F16, sc, "129024") for sc in BASIC + ("S3c",)}
+    q4 = next(r for r in rows if (r["kv"], r["scenario"], r["length"]) == (Q4, "S1", "65536"))
+    assert (q4["k"], q4["n"]) == ("0", "25")
+    f16 = next(r for r in rows if (r["kv"], r["scenario"], r["length"]) == (F16, "S1", "2048"))
+    assert f16["n_reduced_ctx"] == "0"
+    # descriptive worst depth per length (no registered threshold: read with the depth map)
+    assert (f16["worst_depth_idx"], f16["worst_depth_rate"]) == ("0", "1.0")
+    assert all(r["worst_depth_idx"] == "" for r in oom_rows)
+    with open(tmp_path / "out" / "success_by_depth.csv", newline="") as f:
+        depth_rows = list(csv.DictReader(f))
+    assert all(r["n"] == "5" for r in depth_rows)
+    assert (tmp_path / "out" / "failure_shapes.csv").exists()
+    assert (tmp_path / "out" / "answer_confidence.csv").exists()
+
+
+def test_analyze_run_with_remeasure_run(full_run, tmp_path):
+    results, tasks_dir = full_run
+    files = json.loads((tasks_dir / MODEL / "manifest.json").read_text())
+    # mark K only as a kv_mismatch in run1 and re-measure it (all correct) in run2
+    with open(results / "run1" / "phase2" / "status.jsonl", "a") as f:
+        f.write(json.dumps(status(KONLY, "kv_mismatch", phase=2)) + "\n")
+    write_job(results / "run2", "phase2", grid(KONLY, BASIC), [status(KONLY, phase=2)],
+              phase2_files(files))
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out", remeasure_run_ids=("run2",))
+    h4 = next(t for t in s["confirmatory"]["tests"] if t["hypothesis"] == "H4")
+    assert (h4["b"], h4["c"]) == (0, 0) and not h4["supported"]
+    assert s["data"]["kv_mismatch"][0]["replaced_by"] == "run2"
+    assert s["remeasure_run_ids"] == ["run2"]
+
+
+def test_cli_analyze_writes_to_default_folder(full_run, monkeypatch, capsys):
+    results, tasks_dir = full_run
+    monkeypatch.chdir(results.parent)
+    assert main(["analyze", "--run-id", "run1", "--results-dir", str(results),
+                 "--tasks-dir", str(tasks_dir)]) == 0
+    out = results.parent / "analysis" / "run1"
+    assert (out / "summary.json").exists() and (out / "success_by_length.csv").exists()
+    printed = capsys.readouterr().out
+    assert "H2" in printed and "supported" in printed
+
+
+def test_cli_analyze_reports_inconsistent_tasks(world, monkeypatch, capsys, tmp_path):
+    results, tasks_dir, files = world
+    write_job(results / "run1", "phase1", grid(F16, ["S1"]), [status(F16)],
+              {**files, "S1.jsonl": "0" * 64})
+    assert main(["analyze", "--run-id", "run1", "--results-dir", str(results),
+                 "--tasks-dir", str(tasks_dir), "--out", str(tmp_path / "a")]) == 2
+    assert "S1.jsonl" in capsys.readouterr().err
+
+
+def test_cli_analyze_missing_run(tmp_path, capsys):
+    assert main(["analyze", "--run-id", "nope", "--results-dir", str(tmp_path),
+                 "--tasks-dir", str(tmp_path), "--out", str(tmp_path / "a")]) == 2
+    assert "nope" in capsys.readouterr().err
