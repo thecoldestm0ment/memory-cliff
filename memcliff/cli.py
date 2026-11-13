@@ -640,9 +640,10 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
     history = [r for r in _read_jsonl(job.status_path)
                if r.get("combo") == combo.id and r.get("kv") == kv.label]
     if not capture and any(r.get("status") == "kv_mismatch" for r in history):
-        _warn(f"[{label}] a kv_mismatch is recorded for this condition in {job.status_path}: it "
-              "is excluded from this run and not run again here. Send the results home; after "
-              "the build is fixed it is re-measured under a new --run-id (docs/runbook.md)")
+        _warn(f"[{label}] a kv_mismatch is recorded for this condition in {job.status_path}: its "
+              "data in this job folder is excluded and it is not run again here. Send the results "
+              "home; after the build is fixed this step is re-measured under a new --run-id "
+              "(docs/runbook.md)")
         return "kv_mismatch"
     known_oom: set[int] = set()
     if not job.retry_oom:   # an earlier "ok" run already found these lengths do not fit
