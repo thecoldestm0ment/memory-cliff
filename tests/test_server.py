@@ -6,6 +6,7 @@ import pytest
 
 from memcliff.config import KVSpec
 from memcliff.server import (
+    CtxMismatch,
     KVMismatch,
     LlamaServer,
     LogInfo,
@@ -13,10 +14,12 @@ from memcliff.server import (
     ServerFeatures,
     ServerOOM,
     ServerStartError,
+    check_ctx,
     check_kv,
     parse_help,
     parse_server_log,
     server_command,
+    server_env,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -89,8 +92,35 @@ def test_parse_real_cpu_log():
     info = parse_server_log((FIXTURES / "server_log_llama_cpu.txt").read_text())
     assert info.k_type == "f16" and info.v_type == "f16" and info.kv_mib > 0 and not info.fallback_warning
     assert info.kv_mib == pytest.approx(48.00)
-    assert info.compute_mib == pytest.approx(41.27)
+    # "CPU compute buffer" is a host buffer: no device (GPU) compute buffer in a CPU build
+    assert info.compute_mib == 0.0
+    assert info.host_compute_mib == pytest.approx(41.27)
     assert info.n_kv_caches == 1
+    assert (info.n_ctx, info.n_ctx_seq, info.n_ctx_slot) == (4096, 4096, 4096)
+
+
+def test_parse_real_log_with_capped_slot_context():
+    # real b12342 CPU log: -c 65536 for a model trained on 32768 tokens; llama.cpp keeps
+    # n_ctx / n_ctx_seq but caps the server slot ("... exceeds the training context ... capping")
+    info = parse_server_log((FIXTURES / "server_log_cpu_ctx_capped.txt").read_text())
+    assert (info.n_ctx, info.n_ctx_seq, info.n_ctx_slot) == (65536, 65536, 32768)
+    with pytest.raises(CtxMismatch, match="n_ctx mismatch") as e:
+        check_ctx(info, 65536)
+    assert "65536" in str(e.value) and "32768" in str(e.value)
+    assert isinstance(e.value, ServerStartError)
+    check_ctx(info, 32768)
+
+
+def test_check_ctx_on_real_log():
+    info = parse_server_log((FIXTURES / "server_log_llama_cpu.txt").read_text())
+    check_ctx(info, 4096)
+    with pytest.raises(CtxMismatch, match="n_ctx mismatch"):
+        check_ctx(info, 8192)
+
+
+def test_check_ctx_without_slot_line_fails():
+    with pytest.raises(CtxMismatch, match="n_ctx mismatch"):
+        check_ctx(LogInfo("f16", "f16", 1, 1, 1, False), 4096)
 
 
 def test_parse_real_cpu_log_q4_0_f16():
@@ -103,7 +133,9 @@ def test_parse_real_cpu_log_q4_0_f16():
 def test_parse_two_kv_caches_sums():
     info = parse_server_log((FIXTURES / "server_log_iswa.txt").read_text())
     assert info.n_kv_caches == 2 and info.kv_mib == pytest.approx(EXPECTED_ISWA_SUM)
-    assert info.compute_mib == pytest.approx(519.62 + 266.52)
+    assert info.compute_mib == pytest.approx(519.62)          # CUDA0: the device
+    assert info.host_compute_mib == pytest.approx(266.52)     # CUDA_Host: pinned host memory
+    assert (info.n_ctx, info.n_ctx_slot) == (131072, 131072)
     check_kv(info, KVSpec("f16", "f16"))
 
 
@@ -128,7 +160,11 @@ def test_log_without_kv_lines_raises():
 def test_compute_buffer_reprinted_counts_last_value_per_device():
     text = (FIXTURES / "server_log_llama_cpu.txt").read_text()
     text += "0.00.700.000 I sched_reserve:        CPU compute buffer size =    50.00 MiB\n"
-    assert parse_server_log(text).compute_mib == pytest.approx(50.00)
+    assert parse_server_log(text).host_compute_mib == pytest.approx(50.00)
+    text += ("0.00.700.001 I sched_reserve:      CUDA0 compute buffer size =   300.00 MiB\n"
+             "0.00.700.002 I sched_reserve:      CUDA1 compute buffer size =    20.00 MiB\n")
+    info = parse_server_log(text)
+    assert info.compute_mib == pytest.approx(320.00) and info.host_compute_mib == pytest.approx(50.0)
 
 
 @pytest.mark.parametrize("line", [
@@ -193,6 +229,24 @@ def test_start_ready_returns_log_info(tmp_path, requests_mock):
     assert proc.poll() is not None
 
 
+def test_server_runs_without_llama_arg_variables(tmp_path, monkeypatch):
+    # llama-server reads LLAMA_ARG_* as defaults for its options: none may reach it
+    monkeypatch.setenv("LLAMA_ARG_CTX_SIZE", "512")
+    monkeypatch.setenv("LLAMA_ARG_N_GPU_LAYERS", "0")
+    monkeypatch.setenv("LLAMA_CACHE", "/tmp/cache")
+    monkeypatch.setenv("GGML_SOMETHING", "1")
+    seen = tmp_path / "env.txt"
+    fake = _fake(tmp_path, f'env > "{seen}"\n')
+    srv = LlamaServer([str(fake)], tmp_path / "log.txt", 9999)
+    srv._launch()
+    srv.proc.wait(timeout=10)
+    srv.stop()
+    names = {line.split("=", 1)[0] for line in seen.read_text().splitlines() if "=" in line}
+    assert not {n for n in names if n.startswith("LLAMA_ARG_")}
+    assert {"LLAMA_CACHE", "GGML_SOMETHING", "PATH"} <= names
+    assert server_env({"LLAMA_ARG_X": "1", "LLAMA_Y": "2"}) == {"LLAMA_Y": "2"}
+
+
 def test_stop_is_idempotent_and_kills_stubborn_process(tmp_path):
     fake = _fake(tmp_path, "trap '' TERM\nwhile true; do sleep 0.1; done\n")
     srv = LlamaServer([str(fake)], tmp_path / "log.txt", 9999, kill_after_s=1)
@@ -219,4 +273,6 @@ def test_real_server_q4_0_f16(tmp_path):
     with LlamaServer(cmd, tmp_path / "server.log", port) as srv:
         info = srv.start(timeout_s=120)
     check_kv(info, kv)
-    assert info.kv_mib > 0 and info.compute_mib > 0 and info.n_kv_caches == 1
+    check_ctx(info, 4096)
+    assert info.kv_mib > 0 and info.compute_mib + info.host_compute_mib > 0
+    assert info.n_kv_caches == 1

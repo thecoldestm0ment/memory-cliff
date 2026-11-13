@@ -2,7 +2,8 @@
 
 `GpuSampler` logs GPU memory every second while trials run. `measure_memory_curve`
 starts llama-server at several max-context sizes per KV condition and records GPU
-memory before/after loading plus the KV/compute buffer sizes from the server log.
+memory before/after loading plus the KV and compute buffer sizes from the server log
+(device compute buffers in `compute_mib`, host ones in `host_compute_mib`).
 """
 from __future__ import annotations
 
@@ -55,8 +56,9 @@ class MemPoint:
     idle_mib: int      # GPU used before starting the server
     loaded_mib: int    # GPU used after the server is ready (= idle_mib unless status "ok")
     kv_mib: float      # from the server log
-    compute_mib: float
-    status: str        # "ok" | "oom" | "error"
+    compute_mib: float  # device (GPU) compute buffers from the server log
+    status: str        # "ok" | "kv_mismatch" | "oom" | "error"
+    host_compute_mib: float | None = None   # host compute buffers (CUDA_Host, CPU); None: older file
 
 
 def _data_lines(text: str) -> list[str]:
@@ -235,12 +237,12 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
                     info = server.start()
                     loaded, info, status = _warm_and_read(server, info, kv, port, post, sleep,
                                                           read_used)
-                    point = MemPoint(combo, kv.label, ctx, idle, loaded,
-                                     info.kv_mib, info.compute_mib, status)
+                    point = MemPoint(combo, kv.label, ctx, idle, loaded, info.kv_mib,
+                                     info.compute_mib, status, info.host_compute_mib)
                 except ServerOOM:
-                    point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "oom")
+                    point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "oom", 0.0)
                 except (ServerStartError, LogParseError, requests.RequestException):
-                    point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "error")
+                    point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "error", 0.0)
                 finally:
                     server.stop()
                 out.write(json.dumps(asdict(point)) + "\n")

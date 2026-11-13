@@ -117,6 +117,8 @@ def test_preregistration_committed_requires_clean_committed_file(monkeypatch, tm
 # ---------------------------------------------------------------- one condition
 KV_LINE = ("I llama_kv_cache: size =   48.00 MiB (  4096 cells,  24 layers,  1/1 seqs), "
            "K ({k}):   24.00 MiB, V ({v}):   24.00 MiB\n")
+SLOT_LINE = ("I srv    load_model: initializing, n_slots = 1, n_ctx_slot = {n}, "
+             "kv_unified = 'false'\n")
 CUDA_FALLBACK = ("W no FlashAttention vector kernel compiled for K/V types q4_0-f16, "
                  "converting K and V to f16 instead (slow)\n")
 
@@ -126,8 +128,10 @@ class World:
 
     def __init__(self, max_ctx: int = 131072, log_kv: tuple[str, str] | None = None,
                  crash_at: int | None = None, after_first_log: str = "", crash_log: str =
-                 "CUDA error: out of memory\n", request_fail: frozenset = frozenset()):
+                 "CUDA error: out of memory\n", request_fail: frozenset = frozenset(),
+                 slot_cap: int | None = None):
         self.max_ctx = max_ctx
+        self.slot_cap = slot_cap              # llama.cpp caps the slot (e.g. training context)
         self.log_kv = log_kv
         self.crash_at = crash_at
         self.after_first_log = after_first_log
@@ -145,7 +149,8 @@ class World:
                 self.cmd, self.log_path, self.port = cmd, Path(log_path), port
                 self.ctx = int(cmd[cmd.index("-c") + 1])
                 k, v = world.log_kv or (cmd[cmd.index("-ctk") + 1], cmd[cmd.index("-ctv") + 1])
-                self.log = KV_LINE.format(k=k, v=v)
+                slot = self.ctx if world.slot_cap is None else min(self.ctx, world.slot_cap)
+                self.log = KV_LINE.format(k=k, v=v) + SLOT_LINE.format(n=slot)
                 self.stopped = False
                 world.servers.append(self)
 
@@ -314,6 +319,18 @@ def test_fallback_after_first_answer_is_kv_mismatch(world, tmp_path):
     assert rec["status"] == "kv_mismatch" and "fallback" in rec["detail"]
     assert w.servers[0].stopped
     assert not job.answers_path(kv).exists() or job.answers_path(kv).read_text() == ""
+
+
+def test_slot_context_below_requested_ctx_is_error(world, tmp_path):
+    # e.g. a model trained on 32K tokens: llama.cpp caps the slot below -c 131072
+    w = world(slot_cap=32768)
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 129024)])
+    assert cli._run_one_condition(C1, F16, job) == "error"
+    [rec] = _status_lines(job)
+    assert rec["status"] == "error" and rec["detail"].startswith("n_ctx mismatch")
+    assert "131072" in rec["detail"] and "32768" in rec["detail"]
+    assert w.calls == [] and w.tried == [131072] and all(s.stopped for s in w.servers)
+    assert Path(rec["log"]) == w.servers[0].log_path
 
 
 def test_kv_mismatch_at_start_runs_nothing(world, tmp_path):

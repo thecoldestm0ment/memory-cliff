@@ -176,8 +176,8 @@ def test_memory_curve_records_values_and_jsonl(monkeypatch, tmp_path):
     pts = measure_memory_curve(Path("bin"), "C2", Path("m.gguf"), (kv,), (65536, 131072), out,
                                feats=NO_FEATS, port=9001, post=server_cls.post, sleep=sleeps.append)
     assert pts == [
-        MemPoint("C2", "q8_0-q4_0", 65536, 1000, 5000, 8192.0, 300.0, "ok"),
-        MemPoint("C2", "q8_0-q4_0", 131072, 1100, 1100, 0.0, 0.0, "oom"),
+        MemPoint("C2", "q8_0-q4_0", 65536, 1000, 5000, 8192.0, 300.0, "ok", 0.0),
+        MemPoint("C2", "q8_0-q4_0", 131072, 1100, 1100, 0.0, 0.0, "oom", 0.0),
     ]
     assert sleeps == [0.5, 0.5]
     assert server_cls.posts == [("http://127.0.0.1:9001/completion",
@@ -186,9 +186,9 @@ def test_memory_curve_records_values_and_jsonl(monkeypatch, tmp_path):
     lines = [json.loads(line) for line in out.read_text().splitlines()]
     assert lines == [
         {"combo_id": "C2", "kv": "q8_0-q4_0", "ctx": 65536, "idle_mib": 1000, "loaded_mib": 5000,
-         "kv_mib": 8192.0, "compute_mib": 300.0, "status": "ok"},
+         "kv_mib": 8192.0, "compute_mib": 300.0, "status": "ok", "host_compute_mib": 0.0},
         {"combo_id": "C2", "kv": "q8_0-q4_0", "ctx": 131072, "idle_mib": 1100, "loaded_mib": 1100,
-         "kv_mib": 0.0, "compute_mib": 0.0, "status": "oom"},
+         "kv_mib": 0.0, "compute_mib": 0.0, "status": "oom", "host_compute_mib": 0.0},
     ]
     # server command, port, and one log file per kv×ctx in out_path.parent/memory_logs
     cmds = [c for c, _, _ in seen]
@@ -243,7 +243,7 @@ def test_memory_curve_kv_mismatch_at_startup(monkeypatch, tmp_path):
     # llama.cpp substituted f16 for the requested q4_0 cache; measured values are kept
     server_cls = _fake_server_class(log_types=("f16", "f16"))
     pts = _curve(monkeypatch, tmp_path, server_cls)
-    assert pts == [MemPoint("C1", "q4_0-q4_0", 4096, 1000, 2000, 512.0, 300.0, "kv_mismatch")]
+    assert pts == [MemPoint("C1", "q4_0-q4_0", 4096, 1000, 2000, 512.0, 300.0, "kv_mismatch", 0.0)]
     assert len(server_cls.posts) == 1  # still warmed up and measured
 
 
@@ -253,13 +253,20 @@ def test_memory_curve_fallback_only_after_warmup(monkeypatch, tmp_path):
     server_cls = _fake_server_class(
         after_warmup=FALLBACK_LINE + "I sched_reserve: CUDA0 compute buffer size = 350.00 MiB\n")
     pts = _curve(monkeypatch, tmp_path, server_cls)
-    assert pts == [MemPoint("C1", "q4_0-q4_0", 4096, 1000, 2000, 512.0, 350.0, "kv_mismatch")]
+    assert pts == [MemPoint("C1", "q4_0-q4_0", 4096, 1000, 2000, 512.0, 350.0, "kv_mismatch", 0.0)]
+
+
+def test_memory_curve_records_device_and_host_compute(monkeypatch, tmp_path):
+    server_cls = _fake_server_class(
+        after_warmup="I sched_reserve:  CUDA_Host compute buffer size =    20.00 MiB\n")
+    (p,) = _curve(monkeypatch, tmp_path, server_cls)
+    assert (p.compute_mib, p.host_compute_mib, p.status) == (300.0, 20.0, "ok")
 
 
 def test_memory_curve_warmup_failure_is_error(monkeypatch, tmp_path):
     server_cls = _fake_server_class(post_error=requests.ConnectionError("refused"))
     pts = _curve(monkeypatch, tmp_path, server_cls)
-    assert pts == [MemPoint("C1", "q4_0-q4_0", 4096, 1000, 1000, 0.0, 0.0, "error")]
+    assert pts == [MemPoint("C1", "q4_0-q4_0", 4096, 1000, 1000, 0.0, 0.0, "error", 0.0)]
 
 
 def test_memory_curve_loaded_is_max_of_readings(monkeypatch, tmp_path):
@@ -279,7 +286,7 @@ def test_memory_curve_used_mib_override_skips_nvidia_smi(monkeypatch, tmp_path):
     pts = measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (KVSpec("f16", "f16"),), (4096,),
                                tmp_path / "mem.jsonl", feats=NO_FEATS, post=server_cls.post,
                                sleep=NO_SLEEP, used_mib=lambda: 0)
-    assert pts == [MemPoint("C1", "f16-f16", 4096, 0, 0, 512.0, 300.0, "ok")]
+    assert pts == [MemPoint("C1", "f16-f16", 4096, 0, 0, 512.0, 300.0, "ok", 0.0)]
 
 
 def _fake_smi_on_path(tmp_path: Path, monkeypatch) -> Path:

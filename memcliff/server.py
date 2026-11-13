@@ -3,6 +3,14 @@
 Log formats are those of the pinned llama.cpp tag (see LLAMA_CPP_VERSION).
 KV-cache and buffer lines are only printed at log verbosity 4 (`-lv 4`) in that
 version, so `server_command` adds it whenever `--help` lists the flag.
+
+llama-server runs with the caller's environment minus every `LLAMA_ARG_*` variable
+(`server_env`): llama.cpp reads those as defaults for its command-line options, so
+one left in the shell would silently change the configuration.
+
+The effective context is read from the log as well: llama.cpp caps the server slot
+(e.g. at the model's training context) without failing, so `check_ctx` compares the
+slot context with the requested `-c`.
 """
 from __future__ import annotations
 
@@ -13,7 +21,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
+from typing import IO, Mapping
 
 import requests
 
@@ -36,6 +44,10 @@ class LogParseError(ValueError):
     """The startup log lacks the KV-cache lines (e.g. log verbosity too low)."""
 
 
+class CtxMismatch(ServerStartError):
+    """The server's slot context is smaller than the requested ctx (or not in the log)."""
+
+
 # Interim rule (design 6-5). The second alternative is the CUDA warning format string in
 # ggml/src/ggml-cuda/fattn.cu at the pinned tag ("... converting K and V to f16 instead (slow)").
 # Task 9's dry-run on the lab GPU must capture the real line and narrow this pattern.
@@ -49,6 +61,17 @@ LOG_VERBOSITY = 4
 _KV_SIZE_RE = re.compile(
     r"llama_kv_cache: size =\s*([\d.]+) MiB \([^)]*\), K \((\w+)\):\s*[\d.]+ MiB, V \((\w+)\):")
 _COMPUTE_RE = re.compile(r"(\S+) compute buffer size =\s*([\d.]+) MiB")
+# "llama_context: n_ctx                 = 4096" / "llama_context: n_ctx_seq             = 4096"
+_N_CTX_RE = re.compile(r"llama_context: n_ctx\s+=\s*(\d+)")
+_N_CTX_SEQ_RE = re.compile(r"llama_context: n_ctx_seq\s+=\s*(\d+)")
+# server slot: "initializing, n_slots = 1, n_ctx_slot = 4096, ..." and
+# "new slot, n_ctx = 4096" (both after llama.cpp capped it, e.g. at n_ctx_train)
+_SLOT_CTX_RE = re.compile(r"\bn_ctx_slot = (\d+)|\bnew slot, n_ctx = (\d+)")
+
+
+def _is_host_buffer(name: str) -> bool:
+    """Compute buffers in host memory: "CPU" (and CPU_* types) and "<backend>_Host" (pinned)."""
+    return name == "CPU" or name.startswith("CPU_") or name.endswith("_Host")
 
 
 @dataclass(frozen=True)
@@ -65,9 +88,13 @@ class LogInfo:
     k_type: str        # distinct K types across caches, comma-joined if more than one
     v_type: str
     kv_mib: float      # sum over KV caches
-    compute_mib: float  # sum over devices
+    compute_mib: float  # device (GPU) compute buffers, summed over devices
     n_kv_caches: int
     fallback_warning: bool
+    host_compute_mib: float = 0.0   # host compute buffers (CUDA_Host, CPU), summed
+    n_ctx: int | None = None        # llama_context n_ctx (None: not in the log)
+    n_ctx_seq: int | None = None    # llama_context n_ctx_seq
+    n_ctx_slot: int | None = None   # server slot context, smallest one logged
 
 
 def parse_help(text: str) -> ServerFeatures:
@@ -92,8 +119,15 @@ def parse_help(text: str) -> ServerFeatures:
     )
 
 
+def server_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """A copy of `environ` (default: os.environ) without any LLAMA_ARG_* variable."""
+    src = os.environ if environ is None else environ
+    return {k: v for k, v in src.items() if not k.startswith("LLAMA_ARG_")}
+
+
 def probe_features(binary: Path) -> ServerFeatures:
-    out = subprocess.run([str(binary), "--help"], capture_output=True, text=True, timeout=60)
+    out = subprocess.run([str(binary), "--help"], capture_output=True, text=True, timeout=60,
+                         env=server_env())
     return parse_help(out.stdout + out.stderr)
 
 
@@ -135,14 +169,24 @@ def parse_server_log(text: str) -> LogInfo:
     compute: dict[str, float] = {}
     for dev, mib in _COMPUTE_RE.findall(text):
         compute[dev] = float(mib)  # a re-reserve reprints; keep the last value per device
+    slots = [int(a or b) for a, b in _SLOT_CTX_RE.findall(text)]
     return LogInfo(
         k_type=_join_distinct([k for _, k, _ in caches]),
         v_type=_join_distinct([v for _, _, v in caches]),
         kv_mib=sum(float(size) for size, _, _ in caches),
-        compute_mib=sum(compute.values()),
+        compute_mib=sum(mib for dev, mib in compute.items() if not _is_host_buffer(dev)),
         n_kv_caches=len(caches),
         fallback_warning=any(FALLBACK_RE.search(line) for line in text.splitlines()),
+        host_compute_mib=sum(mib for dev, mib in compute.items() if _is_host_buffer(dev)),
+        n_ctx=_last_int(_N_CTX_RE, text),
+        n_ctx_seq=_last_int(_N_CTX_SEQ_RE, text),
+        n_ctx_slot=min(slots) if slots else None,
     )
+
+
+def _last_int(rx: re.Pattern[str], text: str) -> int | None:
+    found = rx.findall(text)
+    return int(found[-1]) if found else None
 
 
 def check_kv(info: LogInfo, kv: KVSpec) -> None:
@@ -150,6 +194,20 @@ def check_kv(info: LogInfo, kv: KVSpec) -> None:
         raise KVMismatch(f"requested K/V {kv.label}, log shows K={info.k_type} V={info.v_type}")
     if info.fallback_warning:
         raise KVMismatch(f"fallback warning in server log for {kv.label}")
+
+
+def check_ctx(info: LogInfo, ctx: int) -> None:
+    """Raise CtxMismatch unless the server slot holds `ctx` tokens (the requested -c).
+    llama.cpp caps the slot (e.g. at the model's training context) with only a warning,
+    and a slot context missing from the log cannot be confirmed either."""
+    if info.n_ctx_slot is None:
+        raise CtxMismatch(f"n_ctx mismatch: requested ctx {ctx}, but the server log has no slot "
+                          "context line ('n_ctx_slot = ...'); cannot confirm the effective context")
+    if info.n_ctx_slot < ctx:
+        raise CtxMismatch(f"n_ctx mismatch: requested ctx {ctx}, the server slot holds only "
+                          f"{info.n_ctx_slot} tokens (log: n_ctx {info.n_ctx}, n_ctx_seq "
+                          f"{info.n_ctx_seq}, n_ctx_slot {info.n_ctx_slot}); llama.cpp capped it, "
+                          "e.g. at the model's training context")
 
 
 def _is_oom(text: str) -> bool:
@@ -178,7 +236,8 @@ class LlamaServer:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log_file = open(self.log_path, "wb")
         self.proc = subprocess.Popen(self.cmd, stdout=self._log_file, stderr=subprocess.STDOUT,
-                                     stdin=subprocess.DEVNULL, start_new_session=True)
+                                     stdin=subprocess.DEVNULL, start_new_session=True,
+                                     env=server_env())
 
     def read_log(self) -> str:
         try:

@@ -25,8 +25,9 @@ Commands, in the order docs/runbook.md uses them:
 
 One condition (dry-run, copy-check, run, rerun-subset): note other GPU processes ->
 sample GPU memory (when nvidia-smi exists) -> start llama-server down
-config.ctx_ladder() while it is out of memory -> check the K/V types in its log ->
-run the pending trials that fit that server, re-checking the log after the first
+config.ctx_ladder() while it is out of memory -> check that its slot context is the
+requested ctx (else status "error", detail "n_ctx mismatch ...") and the K/V types in its
+log -> run the pending trials that fit that server, re-checking the log after the first
 answer (llama.cpp prints the CUDA K/V fallback warning only at the first kernel call)
 and at the end -> stop -> append one line to <job>/status.jsonl:
 
@@ -85,8 +86,9 @@ from memcliff.memory import GpuSampler, measure_memory_curve
 from memcliff.runner import RunAborted, completed_keys, run_condition
 from memcliff.scoring import score
 from memcliff.server import (
-    FALLBACK_RE, KVMismatch, LlamaServer, LogParseError, ServerFeatures, ServerOOM,
-    ServerStartError, _is_oom, check_kv, parse_server_log, probe_features, server_command,
+    FALLBACK_RE, CtxMismatch, KVMismatch, LlamaServer, LogParseError, ServerFeatures, ServerOOM,
+    ServerStartError, _is_oom, check_ctx, check_kv, parse_server_log, probe_features,
+    server_command,
 )
 from memcliff.tasks import Task, build_tasks, read_tasks, write_tasks
 from memcliff.tokenizer import ServerTokenizer
@@ -495,6 +497,11 @@ def _start_server(job: Job, kv: KVSpec, ctx: int, feats: ServerFeatures,
                       log, job.port)
     _say(f"    starting llama-server {kv.label} ctx {ctx}")
     info = srv.start()
+    try:
+        check_ctx(info, ctx)    # llama.cpp may cap the slot below -c (CtxMismatch: "error")
+    except CtxMismatch:
+        srv.stop()
+        raise
     return srv, info
 
 
@@ -836,9 +843,11 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
                                   feats=feats, port=args.port, log_dir=out.parent / "logs" / combo.id,
                                   used_mib=None if has_gpu else (lambda: 0))
     rows = [[p.kv, str(p.ctx), p.status, str(p.idle_mib), str(p.loaded_mib),
-             f"{p.kv_mib:.0f}", f"{p.compute_mib:.0f}"] for p in points]
+             f"{p.kv_mib:.0f}", f"{p.compute_mib:.0f}", f"{p.host_compute_mib or 0:.0f}"]
+            for p in points]
     if rows:
-        _print_table(["kv", "ctx", "status", "idle MiB", "loaded MiB", "KV MiB", "compute MiB"], rows)
+        _print_table(["kv", "ctx", "status", "idle MiB", "loaded MiB", "KV MiB",
+                      "GPU compute MiB", "host compute MiB"], rows)
     bad = [p for p in points if p.status in ("error", "kv_mismatch")]
     return 1 if bad else 0
 
