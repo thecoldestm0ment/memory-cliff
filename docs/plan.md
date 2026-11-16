@@ -633,3 +633,177 @@ def test_oom_cells_appear_as_null(sample_df, sample_mem, tmp_path):
 - 서버의 CUDA 빌드 도구, Python ≥ 3.10, 인터넷, 디스크 여유(모델 약 25 GB + 과제·결과)
 - S6에 쓸 공개 로그 데이터셋과 사용 조건
 - 에세이 원본 위치(기존 찾기 연구 저장소의 Paul Graham 에세이 폴더)와 저장소 커밋 고정
+
+
+---
+
+# 추가 계획 (2026-11-16): GPU 서버(V100 16 GB × 4, POWER) 대응
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 받은 GPU 서버(IBM POWER ppc64le, AlmaLinux 8.10, Tesla V100 16 GB × 4, CUDA 12.4, sudo·git·python3 없음)에서, 모든 조건을 GPU 2장 한 쌍으로 실행하고 두 쌍을 동시에 돌릴 수 있게 한다. 첫 실험 전에 남은 작은 수정 2개도 함께 끝낸다.
+
+**Architecture:** 기존 `memcliff`에 GPU 선택(`--gpus`)을 더한다. 서버는 선택한 GPU만 보이게(`CUDA_VISIBLE_DEVICES`) 띄우고 층 단위로 반씩 나눈다. GPU 확인·메모리 기록은 선택한 GPU 번호만 대상으로 한다. 서버 환경은 conda로 저장소 안 `.venv`에 만들어, 실행 순서서의 `.venv/bin/python` 명령을 그대로 쓴다.
+
+**Tech Stack:** 기존과 같음 + conda-forge(ppc64le), CUDA 12.4 nvcc, conda의 gcc 12
+
+**Spec:** `docs/design.md` 12-A절 (승인 2026-11-16), `docs/preregistration.md`
+
+## Global Constraints (추가분)
+- 모든 실험 조건(dry-run, copy-check, run, rerun-subset)은 **GPU 2장 한 쌍**: 서버 환경 `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `CUDA_VISIBLE_DEVICES=<선택한 번호들>`, 명령에 `-sm layer -ts 1,1`(GPU 수만큼 1)과 `--main-gpu 0`
+- 두 쌍: A = GPU `0,1` · 포트 `8090`, B = GPU `2,3` · 포트 `8091`. A는 단계 1 → 3 → 5, B는 단계 2 → 4 → 6
+- **메모리 곡선은 GPU 한 장**(`--gpu`, 기본 0)
+- GPU가 2장 이상 보이는데 `--gpus`(메모리 곡선은 `--gpu`)를 주지 않으면 실행하지 않는다
+- 서버 설치는 sudo 없이 conda-forge로, 저장소 안 `.venv`에 (`python=3.11`, `git`, `cmake>=3.24`, `make`, `gxx=12`, numpy·pandas·scipy·matplotlib·requests·pytest·requests-mock)
+- llama.cpp 빌드: CUDA 12.4 (`/usr/local/cuda-12.4`), 호스트 컴파일러는 `.venv`의 gcc 12, `CMAKE_CUDA_ARCHITECTURES`는 `nvidia-smi --query-gpu=compute_cap`로 자동(V100 = `70`), 못 찾으면 `86`
+- **커밋 메시지에 Claude 공동 작성자 줄(`Co-Authored-By: Claude ...`)을 넣지 않는다** (사용자 지시, 2026-11-13). 위 원래 계획의 해당 줄은 이것으로 대체된다
+- 기존 Global Constraints(엔진, 모델, KV 조건, 길이, 위치, 반복, 생성 설정, 판정, 서버 AI 에이전트 금지)는 그대로
+
+## Review Focus (추가분)
+1. **같은 run-id에서 두 명령이 동시에**(다른 단계, 다른 GPU 쌍) 돌 때 서로의 파일을 덮어쓰지 않는다 (Task 12 `test_two_pairs_write_separate_job_folders`)
+2. **단계를 다른 GPU 쌍으로 이어서 실행**(0·1에서 시작, 2·3에서 재개): GPU 수와 모델명이 같으면 허용, 수가 다르면 거부 (Task 12 `test_resume_on_other_pair_allowed_same_model`, `test_resume_with_different_gpu_count_refused`)
+3. **다른 GPU의 다른 사용자 프로세스**가 우리 쌍을 "함께 사용"으로 표시하지 않는다 (Task 12 `test_other_processes_filtered_by_selected_gpus`)
+4. **빌드가 시스템 gcc 8.5를 집어 들어** nvcc와 맞지 않는 일 (Task 13 `test_print_config_uses_env_compiler_and_detected_arch`)
+5. **`--gpus` 없이 4장 서버에서 실행**하면 4장에 몰래 퍼지지 않고 분명한 오류 (Task 12 `test_multi_gpu_without_gpus_option_refused`)
+
+---
+
+### Task 12: GPU 쌍 선택과 GPU별 확인
+
+**Files:**
+- Modify: `memcliff/server.py` (`server_env`, `server_command`, `LlamaServer`), `memcliff/memory.py` (`_used_mib`, `other_gpu_processes`, `GpuSampler`, `GpuSample`, `measure_memory_curve`), `memcliff/cli.py` (옵션, 조건 실행, `check`, job_meta, 상태 줄), `memcliff/analysis.py` (job_meta 비교 표시만)
+- Test: `tests/test_server.py`, `tests/test_memory.py`, `tests/test_cli.py`, fixture `tests/fixtures/nvidia_smi_gpus_uuid.csv`, `tests/fixtures/nvidia_smi_apps_uuid.csv` (합성, 첫 줄 `# SYNTHETIC`)
+
+**Interfaces:**
+- Produces:
+  - `server_env(environ=None, gpus: tuple[int, ...] = ()) -> dict[str, str]` — 기존처럼 `LLAMA_ARG_*` 제거. `gpus`가 있으면 `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `CUDA_VISIBLE_DEVICES=",".join(gpus)`
+  - `server_command(..., feats, gpus: tuple[int, ...] = ()) -> list[str]` — `len(gpus) >= 2`면 `-sm layer -ts 1,1[,…] --main-gpu 0` 추가, 그 외는 지금과 같음
+  - `LlamaServer(cmd, log_path, port, kill_after_s=5.0, env: dict[str, str] | None = None)` — `env`가 없으면 `server_env()`
+  - `_used_mib(indices: Sequence[int] = (0,)) -> int` — `--query-gpu=index,memory.used`에서 고른 번호들의 합
+  - `gpu_uuid_map() -> dict[str, int]` (uuid → 물리 번호), `other_gpu_processes(own_pids, indices: Sequence[int] | None = None)` — `--query-compute-apps=gpu_uuid,pid,process_name,used_memory`, `indices`가 있으면 그 GPU 위 프로세스만
+  - `GpuSample(..., gpu_index: int | None = None)` (마지막 필드), `GPU_QUERY`에 `index` 열 추가, `parse_gpu_csv`는 옛 4열과 새 5열 모두 읽음, `GpuSampler(out_csv, interval_ms=1000, kill_after_s=5.0, gpus: tuple[int, ...] = ())` — `gpus`가 있으면 `-i 0,1`
+  - `measure_memory_curve(..., gpus: tuple[int, ...] = (0,))` — 서버를 그 GPU 한 장으로, 메모리도 그 GPU만
+  - CLI: `dry-run`, `copy-check`, `run`, `rerun-subset`, `gen-tasks`, `check`에 `--gpus` (쉼표 목록, 예 `0,1`), `memory-curve`에 `--gpu N` (기본 0). `--gpus` 생략: 보이는 GPU가 1장이면 `(0,)`, 2장 이상이면 오류 ("several GPUs are visible: pass --gpus, e.g. --gpus 0,1"). nvidia-smi가 없는 집 CPU에서는 생략 가능(빈 튜플)
+  - job_meta에 `gpus`(번호), `gpu_names`(선택한 GPU 이름 목록) 기록. **재개 비교는 `len(gpus)`와 `gpu_names`만** (번호는 비교하지 않음). 상태 줄에 `gpus` 추가
+  - `check --gpus 0,1`: 여러 GPU가 보여도 `--gpus`가 있으면 통과, 선택한 GPU만 다른 프로세스 확인. 기존 "CUDA_VISIBLE_DEVICES를 설정하라" 문제는 `--gpus`가 없을 때만
+
+- [ ] **Step 1: 실패하는 테스트**
+```python
+def test_server_command_pair_split():
+    cmd = server_command(BIN, MODEL, KVSpec("f16","f16"), 131072, 8090, FEATS, gpus=(0, 1))
+    s = " ".join(cmd)
+    assert "-sm layer" in s and "-ts 1,1" in s and "--main-gpu 0" in s
+
+def test_server_command_single_unchanged():
+    assert server_command(BIN, MODEL, KV, 4096, 8090, FEATS) == server_command(BIN, MODEL, KV, 4096, 8090, FEATS, gpus=(0,))
+
+def test_server_env_sets_visible_devices():
+    env = server_env({"LLAMA_ARG_UBATCH": "8", "PATH": "/x"}, gpus=(2, 3))
+    assert env["CUDA_VISIBLE_DEVICES"] == "2,3" and env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    assert "LLAMA_ARG_UBATCH" not in env
+
+def test_used_mib_sums_selected(monkeypatch):   # fixture rows: "0, 1000" "1, 2000" "2, 4000" "3, 8000"
+    assert memory._used_mib((0, 1)) == 3000 and memory._used_mib((3,)) == 8000
+
+def test_other_processes_filtered_by_selected_gpus(monkeypatch):
+    # apps fixture: one foreign process on GPU uuid of index 3
+    assert memory.other_gpu_processes(set(), indices=(0, 1)) == []
+    assert len(memory.other_gpu_processes(set(), indices=(2, 3))) == 1
+
+def test_sampler_selects_gpus(tmp_path):
+    assert "-i" in GpuSampler(tmp_path/"g.csv", gpus=(2, 3)).command()
+
+def test_multi_gpu_without_gpus_option_refused(monkeypatch, capsys):   # 4 GPUs visible
+    assert main(["run", "--phase", "1"]) == 2 and "--gpus" in capsys.readouterr().err
+
+def test_two_pairs_write_separate_job_folders(...):   # phase 1 on 0,1 and phase 2 on 2,3 in one run-id
+    # each phase folder has its own job_meta.json (gpus recorded) and status.jsonl; env.json untouched by run
+
+def test_resume_on_other_pair_allowed_same_model(...):   # start phase on (0,1), resume on (2,3), same gpu_names -> ok
+def test_resume_with_different_gpu_count_refused(...):   # start on (0,1), resume on (0,) -> SetupError naming gpus
+
+def test_memory_curve_uses_one_gpu(...):   # --gpu 1 -> server env CUDA_VISIBLE_DEVICES == "1", _used_mib called with (1,)
+```
+- [ ] **Step 2:** `pytest tests/test_server.py tests/test_memory.py tests/test_cli.py -q` → 새 테스트 FAIL
+- [ ] **Step 3:** 구현 (위 Interfaces 그대로. 기존 인자 기본값은 지금 동작을 그대로 유지)
+- [ ] **Step 4:** 같은 명령 → PASS, 전체 `pytest -q -W error` → PASS
+- [ ] **Step 5:** 커밋 `feat: run conditions on a selected GPU pair` (Claude 줄 없음)
+
+---
+
+### Task 13: POWER 서버 설치 스크립트와 빌드 설정
+
+**Files:**
+- Create: `scripts/setup_server_env.sh`
+- Modify: `scripts/build_llamacpp.sh`
+- Test: `tests/test_scripts.py`
+
+**Interfaces:**
+- Produces:
+  - `scripts/setup_server_env.sh [--env-dir DIR] [--update]`: sudo 없이 `conda create -y -p "${ENV_DIR:-<repo>/.venv}" -c conda-forge --override-channels python=3.11 git "cmake>=3.24" make "gxx=12" numpy pandas scipy matplotlib requests pytest requests-mock pip`. 이미 있으면 `--update` 없이는 멈춤. 마지막에 확인: `.venv/bin/python -c "import numpy, pandas, scipy, matplotlib, requests"`, `.venv/bin/git --version`, `.venv/bin/cmake --version`, 환경의 g++ 버전 출력. `conda`가 없으면 분명한 메시지
+  - `scripts/build_llamacpp.sh`에 `--print-config` (빌드하지 않고 정해진 값만 출력: `CUDA_ARCHITECTURES=`, `CMAKE=`, `CXX=`, `CUDA_HOST_COMPILER=`, `NVCC=`), 그리고:
+    - `CUDA_ARCHITECTURES`가 비어 있으면 `nvidia-smi --query-gpu=compute_cap --format=csv,noheader`의 첫 줄에서 점을 빼서 사용 (`7.0` → `70`), 실패하면 `86`
+    - `.venv/bin`에 conda gcc(`*-conda-linux-gnu-g++` 또는 `g++`)가 있으면 그걸 `CMAKE_CXX_COMPILER`·`CMAKE_CUDA_HOST_COMPILER`로, `*-gcc`를 `CMAKE_C_COMPILER`로. 없으면 지금처럼 시스템 컴파일러
+    - cmake는 지금처럼 `.venv/bin/cmake` (conda 환경이면 이미 있음, pip 설치는 없을 때만)
+- 둘 다 `set -euo pipefail`, sudo·apt·yum·dnf 없음
+
+- [ ] **Step 1: 실패하는 테스트**
+```python
+def test_scripts_parse():                      # bash -n on both scripts
+def test_no_sudo_or_system_package_managers(): # no "sudo", "apt", "yum", "dnf" words in scripts/*.sh
+def test_print_config_uses_env_compiler_and_detected_arch(tmp_path):
+    # fake repo layout with .venv/bin/powerpc64le-conda-linux-gnu-g++ (+ -gcc) and a fake nvidia-smi on PATH printing "7.0"
+    out = run(["bash", "scripts/build_llamacpp.sh", "--print-config"], env=...)
+    assert "CUDA_ARCHITECTURES=70" in out and "conda-linux-gnu-g++" in out
+def test_print_config_falls_back_to_86_without_nvidia_smi(tmp_path): ...
+def test_setup_refuses_existing_env_without_update(tmp_path): # fake conda on PATH; existing dir -> exit != 0, message mentions --update
+```
+- [ ] **Step 2:** `pytest tests/test_scripts.py -q` → FAIL
+- [ ] **Step 3:** 구현
+- [ ] **Step 4:** PASS, 전체 `pytest -q -W error` → PASS. 집 WSL(x86_64)에서 `bash scripts/build_llamacpp.sh --print-config` 실행 결과를 보고서에 붙임
+- [ ] **Step 5:** 커밋 `feat: conda server setup and build config for the POWER GPU server`
+
+---
+
+### Task 14: 사전 등록·실행 순서서 수정과 남은 작은 수정 2개
+
+**Files:**
+- Modify: `memcliff/runner.py` (`completed_keys`), `docs/preregistration.md`, `docs/runbook.md`
+- Test: `tests/test_runner.py`, `tests/test_cli.py`, `tests/test_docs.py` (새로)
+
+**Interfaces / 내용:**
+- `completed_keys(path)`: **줄바꿈으로 끝나지 않은 마지막 줄은 내용이 온전한 JSON이어도 끝나지 않은 것으로 본다** (그 시도를 다시 돌림). CLI가 남은 시도를 셀 때와 `run_condition`이 같은 판단을 하게 된다 (최종 검토의 B8 잔여)
+- `docs/preregistration.md` (한국어, 기존 문체):
+  - 5절 알려진 한계: 정답을 포함한 더 긴 16진 문자열은 `char_match = 1 − 넘친 글자 수/32`이고 0.5 이상이면 `partial`, 아니면 `wrong_value` → **49자 이상이면 `wrong_value`** 로 고침
+  - 7절 고정 조건: 서버(v1005, POWER ppc64le, AlmaLinux 8.10, Tesla V100-SXM2 16 GB × 4, 드라이버 550.54.15, CUDA 12.4), 빌드(conda gcc 12 호스트 컴파일러, `CMAKE_CUDA_ARCHITECTURES=70`), **모든 실험 조건은 GPU 2장 한 쌍**(`CUDA_VISIBLE_DEVICES`로 두 장만, `-sm layer -ts 1,1 --main-gpu 0`), 두 쌍 동시 실행과 단계 배정(A: 1→3→5, B: 2→4→6), 메모리 곡선은 GPU 한 장. 32 GB 쌍에서는 모든 조건이 128K에 들어갈 것으로 보지만 서버 최대 길이 줄이기 규칙은 안전장치로 유지
+  - 3-5절: 들어가는 길이는 한 장으로 잰 메모리 곡선에서 계산
+  - 한계: V100은 2017년 데이터센터 GPU(Volta)라 소비자용 GPU와 계산 커널이 다를 수 있음
+  - 변경 기록에 한 줄
+- `docs/runbook.md` (한국어): 이 서버 기준으로 다시 쓰기
+  - 0단계: `uname -m`(ppc64le), `conda --version`, `nvidia-smi`(4장), `nvcc` 확인
+  - 1단계: git이 없으므로 먼저 `conda create -y -p ~/mc-tools -c conda-forge git`, 그다음 `~/mc-tools/bin/git clone https://github.com/thecoldestm0ment/memory-cliff.git` (비밀번호 자리에 **이 저장소만 읽을 수 있는 fine-grained 토큰**, 토큰 만드는 법 3줄), `bash scripts/setup_server_env.sh`, `.venv/bin/python -m pytest -q`
+  - 2·3단계: 데이터·모델 받기는 그대로, 빌드는 `bash scripts/build_llamacpp.sh` (아키텍처 70 자동, conda 컴파일러)
+  - 4~8단계: 모든 명령에 `--gpus 0,1` (점검 단계는 한 쌍으로 충분). dry-run C3(Gemma)에서 빠른 주의 연산이 안 되면(오류·kv_mismatch) **멈추고 결과를 집으로**
+  - 9단계: 두 쌍 동시 실행 — tmux 창 두 개(또는 nohup)로 A `--gpus 0,1 --port 8090`: `run --phase 1`, 끝나면 3, 5 / B `--gpus 2,3 --port 8091`: 2, 4, 6. 각자 로그 파일 분리. 멈추는 법(`kill -INT`)
+  - 10단계: 메모리 곡선 `memory-curve --combo C1 --gpu 0` (C2, C3 차례로), 두 쌍 실행이 끝난 뒤
+  - 11·12단계: `rerun-subset --gpus 0,1`, `bundle`, 집에서 가져오기: Windows PowerShell에서 `scp cpsgpu:~/memory-cliff/memcliff_run1.tar.gz .`
+  - VS Code Remote-SSH는 이 서버(POWER)에서 동작하지 않으므로 터미널 ssh만 쓴다는 한 줄
+- `tests/test_docs.py`: 실행 순서서에 `--gpus 0,1`, `--gpus 2,3`, `--port 8091`, `setup_server_env.sh`, `memory-curve --combo C1 --gpu 0`이 있고, `sudo`가 없음. 사전 등록에 `-sm layer`, `V100`, `49`가 있음
+
+- [ ] **Step 1: 실패하는 테스트**
+```python
+def test_newline_less_last_line_is_not_completed(tmp_path):
+    p = tmp_path/"a.jsonl"
+    p.write_text(json.dumps({"trial": "A", "failure": None}) + "\n" + json.dumps({"trial": "B", "failure": None}))
+    assert completed_keys(p) == {"A"}
+
+def test_cli_pending_matches_runner_after_cut_line(...):   # CLI-level: the cut trial is re-run, not skipped
+```
+  + `tests/test_docs.py`의 문자열 확인
+- [ ] **Step 2:** FAIL 확인
+- [ ] **Step 3:** 구현과 문서 수정
+- [ ] **Step 4:** PASS, 전체 `pytest -q -W error` → PASS
+- [ ] **Step 5:** 커밋 `fix: newline-less last line is unfinished; docs for the V100 pair server` (Claude 줄 없음)
+
+## 실행 순서와 일정
+Task 12 → 13 → 14 (12의 옵션 이름을 14의 문서가 씀). 끝나면 전체 검토 1회, 합치기, GitHub에 올리기. 그 뒤 서버에서 실행 순서서 0단계부터.
