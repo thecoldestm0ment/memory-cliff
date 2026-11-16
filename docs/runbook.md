@@ -9,7 +9,7 @@ tags:
 
 - **서버**: `v1005` (집의 ssh 설정 이름 `cpsgpu`). IBM POWER(`ppc64le`), AlmaLinux 8.10, Tesla V100-SXM2 16 GB × 4장, 드라이버 550.54.15, CUDA 12.4(`/usr/local/cuda-12.4`). **관리자 권한 없음**. git·python3 없음, 시스템 gcc는 8.5(너무 오래됨), conda 있음. 필요한 것은 모두 conda로 홈 폴더 안에 받는다.
 - **접속**: 집 Windows PowerShell에서 `ssh cpsgpu`. VS Code Remote-SSH는 이 서버(POWER)에서 동작하지 않으므로 터미널 ssh만 쓴다.
-- **GPU 쌍**: 모든 실험 조건은 GPU 2장 한 쌍으로 돈다. **쌍 A = GPU `0,1`, 포트 `8090`**, **쌍 B = GPU `2,3`, 포트 `8091`**. 9단계에서 두 쌍이 서로 다른 단계를 동시에 돌린다 (A: 단계 1 → 3 → 5, B: 단계 2 → 4 → 6). 메모리 곡선(10단계)만 GPU 한 장(`--gpu 0`)으로 잰다.
+- **GPU 쌍**: 모든 실험 조건은 GPU 2장 한 쌍으로 돈다. **쌍 A = GPU `0,1`, 포트 `8090`**, **쌍 B = GPU `2,3`, 포트 `8091`**. 9단계에서 두 쌍이 서로 다른 단계를 동시에 돌린다 (A: 단계 1 → 5, B: 단계 2 → 4 → 3). 메모리 곡선(10단계)만 GPU 한 장(`--gpu 0`)으로 잰다.
 - 명령은 모두 **저장소 폴더**(`~/memory-cliff`)에서, **conda 환경을 켠 셸**에서 실행한다 (1단계 끝의 "셸 설정 줄"). 아래 `$`는 셸 프롬프트다.
 - 서버에서는 **코드를 고치지 않는다.** 고칠 것이 생기면 결과를 집으로 보내고, 집에서 고친 코드를 `git pull`로 받는다.
 - 오래 걸리는 명령(1·3·5·8·9·10·11단계)은 접속이 끊겨도 계속 돌도록 `tmux` 안에서 실행한다 (9단계에 쓰는 법). tmux가 없으면 `nohup ... &`를 쓴다 (9단계 예시).
@@ -89,7 +89,7 @@ next, type:
 ```bash
 $ cd ~/memory-cliff && conda activate "$PWD/.venv" && unset CUDA_VISIBLE_DEVICES
 ```
-- **이후 모든 단계는 이 줄을 친 셸에서 한다.** 빌드, `check`, 사전 등록 확인이 이 환경의 `git`·`python`·gcc 12를 쓴다. 이 줄 없이 실행하면 git이 없어서 멈춘다.
+- **이후 모든 단계는 이 줄을 친 셸에서 한다.** 빌드, `check`, 사전 분석 계획 확인이 이 환경의 `git`·`python`·gcc 12를 쓴다. 이 줄 없이 실행하면 git이 없어서 멈춘다.
 - `unset CUDA_VISIBLE_DEVICES`: GPU는 명령의 `--gpus`(메모리 곡선은 `--gpu`)로 고른다. 셸에 `CUDA_VISIBLE_DEVICES`가 있으면 명령이 실행을 거부한다. 이 변수를 `~/.bashrc` 등에 넣지 않는다.
 - `LLAMA_`·`GGML_`·`CUDA_`로 시작하는 환경 변수는 결과 폴더마다 기록되고, 이어서 실행할 때 다르면 실행이 거부된다. 모든 창에서 **같은 설정 줄**을 쓰는 이유다.
 - `conda activate`가 `conda init`을 먼저 하라고 하면, 그 셸에서 `source "$(conda info --base)/etc/profile.d/conda.sh"`를 치고 설정 줄을 다시 친다.
@@ -97,7 +97,7 @@ $ cd ~/memory-cliff && conda activate "$PWD/.venv" && unset CUDA_VISIBLE_DEVICES
 확인:
 ```bash
 $ which git python                     # 둘 다 /home/<나>/memory-cliff/.venv/bin/... 이어야 한다
-$ git log --diff-filter=A --oneline -- docs/preregistration.md   # 사전 등록 커밋이 보여야 한다
+$ git log --diff-filter=A --oneline -- docs/preregistration.md   # 사전 분석 계획 커밋이 보여야 한다
 $ python -m pytest -q                  # 기대: "... passed, 1 skipped" (실패 0)
 ```
 - 이후 명령은 모두 `python -m memcliff …`다 (켜 둔 환경의 python).
@@ -195,7 +195,7 @@ $ cat tasks/*/manifest.json
 ```
 - 과제는 이 서버의 새 저장소에서 처음부터 만든다 (집의 과제 파일을 가져오지 않는다).
 - 그 모델의 토크나이저로 문서 길이를 맞추려고 서버를 잠깐 켠다 (답은 만들지 않음).
-- `llama31-8b-q4km`은 S1·S2·S3·S3c·S4·S6 (S6에 `data/logs/openssh.log` 필요), 나머지 둘은 S1·S2·S3를 만든다. 시나리오마다 `tasks/<모델>/<S?>.jsonl: 200 tasks, ...` 줄이 나오고, 끝에 `tasks/<모델>/manifest.json: N files, generator 2`.
+- `llama31-8b-q4km`은 S1·S2·S3·S3c·S6 (S6에 `data/logs/openssh.log` 필요), 나머지 둘은 S1·S2·S3를 만든다. 시나리오마다 `tasks/<모델>/<S?>.jsonl: 200 tasks, ...` 줄이 나오고, 끝에 `tasks/<모델>/manifest.json: N files, generator 2`.
 - `manifest.json`에는 파일별 sha256과 과제 생성기 버전 `"generator": 2`가 있다. 실험 명령은 더 낮은 버전으로 만든 과제를 `task files of <모델> were built by an older generator (version N); rebuild: gen-tasks --force ...`로 거부한다. 집에서 받은 커밋(`git pull`)이 이 버전을 올렸으면 집에서 알려 준다. 그때는 같은 명령에 `--force`를 붙여 다시 만든다.
 - 끊기면 같은 명령을 다시 실행한다. 다 만든 시나리오 파일은 그대로 두고 나머지만 만든다.
 - **`--lengths`·`--reps`는 쓰지 않는다** (집 확인용). 본 실험 명령은 전체 격자(길이 8 × 위치 5 × 반복 5)가 없으면 실행을 거부한다.
@@ -277,7 +277,7 @@ PS> Get-FileHash memcliff_run1.tar.gz -Algorithm SHA256
 ```
   `Get-FileHash`의 값(대문자)이 서버에서 나온 sha256과 같은지 본다 (대소문자는 무시).
 - 함께 보낼 메모: 0단계 결과(uuid 줄, `-lms 200`의 간격, `df -T`의 종류), 6단계의 CUDA 장치 줄, 단계마다의 요약표.
-- 집에서 할 일: dry-run·copy-check·배치 점검 결과 확인, 대체 경고 줄로 `FALLBACK_RE`를 좁혀 커밋(사전 등록 변경 기록에 적음), 필요하면 해시 길이 재결정, **배치 점검의 속도로 일정을 다시 계산**.
+- 집에서 할 일: dry-run·copy-check·배치 점검 결과 확인, 대체 경고 줄로 `FALLBACK_RE`를 좁혀 커밋(사전 분석 계획의 변경 기록에 적음), 필요하면 해시 길이 재결정, **배치 점검의 속도로 일정을 다시 계산**.
 
 ### 8-3. 집에서 "진행"과 일정이 오면
 ```bash
@@ -287,27 +287,28 @@ $ python -m pytest -q
 $ python -m memcliff check --gpus 0,1   # 바뀐 커밋으로 env-<시각>.json을 새로 남김
 ```
 - `git pull`로 과제 생성기 버전이 올라간 경우에만 5단계를 `--force`로 다시 한다 (집에서 알려 준다. 잊으면 9단계 명령이 `... were built by an older generator ...`로 거부한다).
-- 이 단계 뒤의 첫 `run --phase 1`이 만드는 `results/run1/phase1/job_meta.json`의 커밋이 **사전 등록된 코드 버전**이다.
+- 이 단계 뒤의 첫 `run --phase 1`이 만드는 `results/run1/phase1/job_meta.json`의 커밋이 **사전 분석 계획에 고정된 코드 버전**이다.
 - **9단계를 시작한 뒤에는 단계 사이에도 `git pull`을 하지 않는다** (집에서 따로 지시할 때만). 커밋이 바뀌면 이미 시작한 결과 폴더는 이어서 실행되지 않는다.
 
 ---
 
 ## 9단계: 본 실행 — 두 쌍 동시에
-사전 등록(`docs/preregistration.md`)이 커밋돼 있고 바뀌지 않았을 때만 실행된다. 두 쌍이 같은 `--run-id`(`run1`)에 서로 다른 결과 폴더(`phase<N>`)를 쓴다.
+사전 분석 계획(`docs/preregistration.md`)이 커밋돼 있고 바뀌지 않았을 때만 실행된다. 두 쌍이 같은 `--run-id`(`run1`)에 서로 다른 결과 폴더(`phase<N>`)를 쓴다.
 
 | 쌍 | 명령에 붙이는 것 | 단계 (차례로) |
 | --- | --- | --- |
-| A | `--gpus 0,1 --port 8090` | 1 → 3 → 5 |
-| B | `--gpus 2,3 --port 8091` | 2 → 4 → 6 |
+| A | `--gpus 0,1 --port 8090` | 1 → 5 |
+| B | `--gpus 2,3 --port 8091` | 2 → 4 → 3 |
 
 | 단계 | 내용 | 시도 수 | 쌍 |
 | --- | --- | --- | --- |
 | 1 | C1 f16-f16 → q8_0-q8_0 → q4_0-q4_0 × S1·S2·S3·S3c | 2,400 | A |
 | 2 | C1 q4_0-f16 → f16-q4_0 → q8_0-q4_0 × S1~S3 | 1,800 | B |
-| 3 | C1 기본 3조건 × S6 (로그) | 600 | A |
+| 3 | C1 기본 3조건 × S6 (로그) | 600 | B |
 | 4 | C3 Gemma 기본 3조건 × S1~S3 | 1,800 | B |
 | 5 | C2 Llama 8비트 기본 3조건 × S1~S3 | 1,800 | A |
-| 6 | C1 기본 3조건 × S4 (닮은꼴) | 600 | B |
+
+쌍마다 시도 4,200회다 (A 2,400 + 1,800, B 1,800 + 1,800 + 600).
 
 시간은 8-3단계에서 집이 보내 준 일정을 따른다 (배치 점검의 속도로 계산). GPU 시간이 모자라면 뒤에서부터 뺀다 (설계 6-1-1).
 
@@ -327,15 +328,16 @@ $ python -m memcliff run --phase 2 --gpus 2,3 --port 8091 2>&1 | tee -ai results
 ```
 - `Ctrl-b 0`·`Ctrl-b 1`: 창 A·B로 옮긴다. `Ctrl-b d`: tmux에서 나온다 (둘 다 계속 돈다). 다시 볼 때 `tmux attach -t memcliff`.
 - `tee -ai`: 화면과 로그 파일(쌍·단계마다 따로)에 함께 쓴다. `-i` 덕분에 Ctrl-C에도 tee는 꺼지지 않아 마지막 메시지까지 로그에 남는다.
-- 한 단계가 끝나면(요약표가 나오고 프롬프트가 돌아오면) 아래 "단계가 끝날 때마다" 확인을 하고, **같은 창에서** 다음 단계를 친다. 창 A는 `--phase 3`, 그다음 `--phase 5`. 창 B는 `--phase 4`, 그다음 `--phase 6`. `--gpus`·`--port`는 그 창의 것 그대로 두고, 로그 파일 이름만 단계 번호에 맞춘다 (`console_phase3.log` …). 예:
+- 한 단계가 끝나면(요약표가 나오고 프롬프트가 돌아오면) 아래 "단계가 끝날 때마다" 확인을 하고, **같은 창에서** 다음 단계를 친다. 창 A는 `--phase 5`. 창 B는 `--phase 4`, 그다음 `--phase 3`. `--gpus`·`--port`는 그 창의 것 그대로 두고, 로그 파일 이름만 단계 번호에 맞춘다 (`console_phase5.log` …). 예:
 ```bash
-$ python -m memcliff run --phase 3 --gpus 0,1 --port 8090 2>&1 | tee -ai results/run1/console_phase3.log   # 창 A
+$ python -m memcliff run --phase 5 --gpus 0,1 --port 8090 2>&1 | tee -ai results/run1/console_phase5.log   # 창 A
 $ python -m memcliff run --phase 4 --gpus 2,3 --port 8091 2>&1 | tee -ai results/run1/console_phase4.log   # 창 B
+$ python -m memcliff run --phase 3 --gpus 2,3 --port 8091 2>&1 | tee -ai results/run1/console_phase3.log   # 창 B, 단계 4 다음
 ```
 - 한 쌍이 먼저 끝나도 다른 쌍의 단계를 가져오지 않는다. 다른 쌍이 끝날 때까지 기다린다.
 - 두 창에 같은 `--phase`를 치면 나중 것이 아무것도 시작하지 않고 멈춘다:
 ```text
-error: another memcliff command is writing results/run1/phase3 (same --phase on both pairs?); nothing was started here
+error: another memcliff command is writing results/run1/phase5 (same --phase on both pairs?); nothing was started here
 ```
   그 창에 맞는 단계를 다시 친다.
 
@@ -375,7 +377,7 @@ $ pkill -u "$USER" -f "llama-server.*--port 8090"   # 쌍 A의 서버만. 쌍 B�
 ```bash
 $ grep -h -v '"ctx_used": 131072, "oom_lengths": \[\]' results/run1/phase*/status.jsonl
 ```
-   실행 중에 `out of memory at ctx 131072; trying the next smaller size`나 `llama-server ran out of memory during the run at ctx 131072; restarting one step smaller for the trials that still fit`가 보여도 같다. **그 쌍을 멈추고**(Ctrl-C 또는 `kill -INT`) 다음 단계로 가지 않고, 결과를 묶어 집으로 보낸다. 다른 쌍은 계속 돌려도 된다. 이유: 32 GB 쌍에서는 모든 조건이 131,072로 켜질 것으로 보고 8-1단계가 가장 큰 조건으로 확인했다. 줄인 서버 최대 길이로 잰 시도는 같은 `ctx`의 시도와만 짝지어지므로(사전 등록 4-1), 예를 들어 f16-f16이 줄어들면 H2를 평가할 수 없게 된다.
+   실행 중에 `out of memory at ctx 131072; trying the next smaller size`나 `llama-server ran out of memory during the run at ctx 131072; restarting one step smaller for the trials that still fit`가 보여도 같다. **그 쌍을 멈추고**(Ctrl-C 또는 `kill -INT`) 다음 단계로 가지 않고, 결과를 묶어 집으로 보낸다. 다른 쌍은 계속 돌려도 된다. 이유: 32 GB 쌍에서는 모든 조건이 131,072로 켜질 것으로 보고 8-1단계가 가장 큰 조건으로 확인했다. 줄인 서버 최대 길이로 잰 시도는 같은 `ctx`의 시도와만 짝지어지므로(사전 분석 계획 4-1), 예를 들어 f16-f16이 줄어들면 H2를 평가할 수 없게 된다.
 3. `STOP: kv_mismatch in ...`이 없음 (아래).
 
 **서버 최대 길이 줄이기**는 안전장치로 남아 있다. 서버가 131,072로 켜지지 않으면 100,352 → 67,584 → … 로 한 단계씩 줄여 다시 켜고, 들어가는 길이까지만 잰다. 못 잰 길이는 `oom_lengths`에 남고 분석에서 "메모리 부족 길이"가 된다. 실행 중 서버가 메모리 부족으로 죽으면 한 단계 작은 크기로 다시 켜서 남은 시도를 잇는다. 같은 명령을 다시 실행해도 이미 메모리 부족으로 기록된 길이는 다시 시도하지 않는다 (`... complete ...; lengths [129024] not measured (out of memory in an earlier run; --retry-oom tries them again)`). 이 서버에서는 위 2번대로 멈추는 일이고, `--retry-oom`은 집과 상의한 뒤에만 붙인다.
@@ -390,7 +392,7 @@ $ python -m memcliff bundle          # 과제 파일은 8단계에서 이미 보
 ---
 
 ## 10단계: 메모리 곡선 `memory-curve` (두 쌍이 모두 끝난 뒤)
-GPU 한 장(GPU 0)으로 잰다. "8·12·24 GB 개인 GPU에 들어가는 길이"는 한 장 기준이어야 맞기 때문이다 (설계 12-A). 다른 GPU 프로세스가 GPU 0에 있으면 실행을 거부한다. C1, C2, C3 차례로:
+GPU 한 장(GPU 0)으로 잰다. "8·12·16 GB 개인 GPU에 들어가는 길이"는 한 장 기준이어야 맞기 때문이다 (설계 12-A). 다른 GPU 프로세스가 GPU 0에 있으면 실행을 거부한다. C1, C2, C3 차례로:
 ```bash
 $ python -m memcliff memory-curve --combo C1 --gpu 0
 $ python -m memcliff memory-curve --combo C2 --gpu 0
@@ -415,10 +417,14 @@ $ python -m memcliff memory-curve --combo C1 --gpu 0
 ---
 
 ## 11단계: 재현성 확인 `rerun-subset` (마지막)
+C1 × S1~S3 × 반복 0 × 모든 위치·길이, 조건마다 120회. 두 명령을 **차례로** 친다 (둘 다 GPU 0을 쓴다):
 ```bash
-$ python -m memcliff rerun-subset --gpus 0,1 2>&1 | tee -ai results/run1/console_rerun.log
+$ python -m memcliff rerun-subset --kvs f16-f16 --gpus 0,1 2>&1 | tee -ai results/run1/console_rerun.log
+$ python -m memcliff rerun-subset --kvs q4_0-q4_0 --gpus 0 2>&1 | tee -ai results/run1/console_rerun_1gpu.log
 ```
-C1 f16-f16·q4_0-q4_0 × S1~S3 × 반복 0 × 모든 위치·길이 = 240회 → `results/run1/rerun/`. 9단계처럼 요약표의 `ctx`와 `STOP: kv_mismatch`를 확인한다.
+- 첫 줄: f16-f16 120회를 같은 GPU 쌍으로 다시 돌린다 → `results/run1/rerun/` (재현성).
+- 둘째 줄: q4_0-q4_0 120회를 **GPU 한 장**(GPU 0)으로 돌린다 → `results/run1/rerun_1gpu/` (두 장으로 나눈 결과가 한 장에도 맞는지, 설계 12-C). `--gpus 0`처럼 한 장을 주면 결과 폴더가 `rerun_1gpu`가 된다.
+- 두 명령 모두 9단계처럼 요약표의 `ctx`와 `STOP: kv_mismatch`를 확인한다.
 
 ## 12단계: 마지막 묶기와 복사
 ```bash

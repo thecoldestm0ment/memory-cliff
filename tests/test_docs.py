@@ -144,6 +144,19 @@ def test_preregistration_claims_match_the_tests():
     assert "49자 이상이면 `wrong_value`" in PREREG
 
 
+def test_runbook_follows_the_12c_plan():
+    # design 12-C: phase 6 (S4) is gone; q4_0-q4_0 of the reproducibility check runs on one GPU
+    assert "--phase 6" not in RUNBOOK
+    assert "rerun-subset --kvs f16-f16 --gpus 0,1" in RUNBOOK
+    assert "rerun-subset --kvs q4_0-q4_0 --gpus 0" in RUNBOOK
+
+
+def test_preregistration_is_an_analysis_plan_with_an_appendix():
+    # design 12-C: core (sections 1-5) and an appendix of data handling and operational rules
+    assert "사전 분석 계획" in PREREG_BODY
+    assert "부록 A. 데이터 처리" in PREREG_BODY
+
+
 def test_design_hypothesis_labels():
     assert "| H2 4비트 압축은 성공률을 낮춘다 |" in DESIGN
     assert "| H3 압축은 무작위 값을 더 크게 해친다 |" in DESIGN
