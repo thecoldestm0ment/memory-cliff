@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -46,7 +47,7 @@ from memcliff.server import (
     server_command,
     server_env,
 )
-from memcliff.tasks import PROMPT_TOLERANCE
+from memcliff.runner import REQUEST_TIMEOUT_S, TOKEN_TOLERANCE
 
 SMI = "nvidia-smi"
 GPU_QUERY = "--query-gpu=timestamp,index,memory.used,memory.total,utilization.gpu"
@@ -328,7 +329,21 @@ def _warm_and_read(server: LlamaServer, info: LogInfo, kv: KVSpec, port: int,
     return max(readings), info, status
 
 
-LONG_TIMEOUT_S = 1800      # the long request of a point (as for a trial, runner.run_condition)
+# "CUDA error: <message>" (ggml-cuda) logged since the long request was sent
+_CUDA_ERROR_RE = re.compile(r"\bCUDA error\b", re.IGNORECASE)
+
+
+def _failed_long_status(log_since: str, exited: bool) -> str:
+    """long_status of a long request that got no 2xx answer, from the server log written
+    since it was sent: "oom" with an out-of-memory message (OOM_MARKERS); "error" with a
+    CUDA error line that is not one (e.g. an illegal memory access); "oom" when the process
+    has ended with neither (the logger can lose its last lines when the process aborts);
+    else "error" (e.g. a timeout while the server still runs)."""
+    if _is_oom(log_since):
+        return "oom"
+    if any(_CUDA_ERROR_RE.search(line) for line in log_since.splitlines()):
+        return "error"
+    return "oom" if exited else "error"
 
 
 def _sampled_mib(path: Path, gpu: int) -> list[int]:
@@ -355,7 +370,8 @@ def _long_request(server: LlamaServer, kv: KVSpec, port: int, prompt: str, promp
     with sampler(csv_path):
         t0 = time.monotonic()
         try:
-            resp = post(f"http://127.0.0.1:{port}/completion", json=body, timeout=LONG_TIMEOUT_S)
+            resp = post(f"http://127.0.0.1:{port}/completion", json=body,
+                        timeout=REQUEST_TIMEOUT_S)
             resp.raise_for_status()
         except requests.RequestException:
             failed = True
@@ -367,8 +383,8 @@ def _long_request(server: LlamaServer, kv: KVSpec, port: int, prompt: str, promp
         seconds = round(time.monotonic() - t0, 1)     # the request alone, not the sampler
     peak = max([read_used(), *_sampled_mib(csv_path, gpu)])
     if failed:
-        oom = _is_oom(server.read_log()[started:]) or server.exited()
-        return peak, "oom" if oom else "error", None, seconds
+        status = _failed_long_status(server.read_log()[started:], server.exited())
+        return peak, status, None, seconds
     answer = answer if isinstance(answer, dict) else {}
     tokens = answer.get("tokens_evaluated")
     tokens = tokens if isinstance(tokens, int) else None
@@ -377,7 +393,7 @@ def _long_request(server: LlamaServer, kv: KVSpec, port: int, prompt: str, promp
     except LogParseError:
         status = "error"
     valid = (not answer.get("truncated") and tokens is not None
-             and abs(tokens - prompt_tokens) <= PROMPT_TOLERANCE)
+             and abs(tokens - prompt_tokens) <= TOKEN_TOLERANCE)    # as for a trial
     if status == "ok" and not valid:
         status = "error"
     return peak, status, tokens, seconds
@@ -416,10 +432,13 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
     memory is read once more. peak_mib is the larger of that reading and the largest sampled
     row of the curve GPU (read_gpu_csv; without such a row, e.g. no sampler, the reading
     alone). long_status: "ok" (2xx, not truncated, tokens_evaluated within prompt_tokens ±
-    PROMPT_TOLERANCE); "oom" (the request failed and the server log written since it was
-    sent has an out-of-memory message, or the server process has ended); "kv_mismatch" (it
-    was answered, but the K/V re-check of the log fails, e.g. a fallback warning first logged
-    at the long batch); "error" otherwise. long_tokens is the answer's tokens_evaluated,
+    TOKEN_TOLERANCE, as for a trial); "oom" (the request failed and the server log written
+    since it was sent has an out-of-memory message, or the server process has ended with no
+    CUDA error line in that log); "kv_mismatch" (it was answered, but the K/V re-check of
+    the log fails, e.g. a fallback warning first logged at the long batch); "error"
+    otherwise, e.g. a failure with a CUDA error that is not out of memory
+    (_failed_long_status). The request's timeout is REQUEST_TIMEOUT_S, as for a trial.
+    long_tokens is the answer's tokens_evaluated,
     long_seconds the request's wall time. The point's status is not changed; without a long
     request the four fields are None.
     `sampler` (path -> context manager recording GPU memory to path) defaults to

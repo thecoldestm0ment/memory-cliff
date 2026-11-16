@@ -34,6 +34,7 @@ from memcliff.config import N_PREDICT, N_PROBS, SEED, KVSpec, trial_key
 from memcliff.tasks import Task
 
 TOKEN_TOLERANCE = 2      # allowed |tokens_evaluated - prompt_tokens|
+REQUEST_TIMEOUT_S = 1800.0  # one /completion of a task (also the memory curve's long request)
 MAX_REQUEST_FAILURES = 3  # consecutive request failures before RunAborted
 FAILURE_INVALID = "invalid"
 FAILURE_REQUEST = "request"
@@ -181,7 +182,7 @@ def _record(task: Task, combo_id: str, kv: KVSpec, resp: dict | None,
 
 
 def run_condition(base_url: str, tasks: list[Task], combo_id: str, kv: KVSpec,
-                  out_path: Path, post=requests.post, timeout_s: float = 1800.0,
+                  out_path: Path, post=requests.post, timeout_s: float = REQUEST_TIMEOUT_S,
                   after_first: Callable[[], None] | None = None,
                   stamp: dict | None = None) -> RunSummary:
     """Run every task not yet recorded in `out_path`, one request at a time.

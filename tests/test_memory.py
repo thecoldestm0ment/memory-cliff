@@ -1,3 +1,4 @@
+import inspect
 import json
 import time
 from contextlib import contextmanager
@@ -9,6 +10,7 @@ import requests
 
 from memcliff import memory
 from memcliff.config import MEMORY_CURVE_CTXS, KVSpec
+from memcliff.runner import REQUEST_TIMEOUT_S, run_condition
 from memcliff.memory import (
     GpuSample,
     GpuSampler,
@@ -648,7 +650,9 @@ def test_long_request_records_peak(monkeypatch, tmp_path):
     assert isinstance(p.long_seconds, float) and p.long_seconds >= 0
     assert posts[1] == ("http://127.0.0.1:8090/completion",
                         {"prompt": "long prompt of 2048 tokens", "n_predict": 8,
-                         "temperature": 0.0, "cache_prompt": False}, memory.LONG_TIMEOUT_S)
+                         "temperature": 0.0, "cache_prompt": False}, REQUEST_TIMEOUT_S)
+    # one timeout for a trial and for the long request
+    assert inspect.signature(run_condition).parameters["timeout_s"].default == REQUEST_TIMEOUT_S
     csv = tmp_path / "logs" / "C1_f16-f16_4096.gpu.csv"
     # after the three loaded readings: sampler on, the request, sampler off, one reading
     assert events == ["read", "warm-up", "read", "read", "read", ("sampler on", csv), "long",
@@ -681,14 +685,25 @@ def test_long_request_oom_marks_point(monkeypatch, tmp_path):
     assert isinstance(p.long_seconds, float)
 
 
+SLOT_LINE = "slot update_slots: id  0 | task 1 | prompt processing progress, n_past = 2048\n"
+
+
 @pytest.mark.parametrize("answer, startup, expected", [
-    (_fail(dies=True), "", "oom"),                  # the process is gone, nothing logged
+    # the process is gone and nothing explains it (the logger can lose the last lines)
+    (_fail(dies=True), "", "oom"),
+    (_fail(SLOT_LINE, dies=True), "", "oom"),
+    (_fail("CUDA error: out of memory\n", dies=True), "", "oom"),
     (_fail(OOM_TEXT, status=500), "", "oom"),       # still running, answered 500
+    # died of a CUDA error that is not out of memory
+    (_fail("CUDA error: an illegal memory access was encountered\n  current device: 0\n",
+           dies=True), "", "error"),
+    (_fail(SLOT_LINE + "CUDA error: invalid configuration argument\n", dies=True), "", "error"),
     (_fail(status=500), "", "error"),               # 500 without a memory message
     (_fail(), "", "error"),                         # no answer (e.g. timeout), still running
     # a memory warning logged at start-up does not make a later failure an out of memory
     (_fail(), "W failed to allocate 512.00 MiB of pinned memory\n", "error"),
-], ids=["died", "oom-500", "500", "no-answer", "startup-warning"])
+], ids=["died", "died-progress-only", "died-oom", "oom-500", "died-illegal-access",
+        "died-invalid-configuration", "500", "no-answer", "startup-warning"])
 def test_long_request_failures(monkeypatch, tmp_path, answer, startup, expected):
     server_cls = _fake_server_class(startup_extra=startup)
     pts, _, _ = _long_curve(monkeypatch, tmp_path, answer, server_cls=server_cls)
@@ -697,8 +712,11 @@ def test_long_request_failures(monkeypatch, tmp_path, answer, startup, expected)
 
 @pytest.mark.parametrize("body, expected", [
     ({"truncated": True, "tokens_evaluated": 2049}, "error"),
-    ({"truncated": False, "tokens_evaluated": 2049 + 17}, "error"),   # outside ±16
-    ({"truncated": False, "tokens_evaluated": 2049 - 16}, "ok"),      # at the edge
+    # tokens_evaluated is checked as for a trial: within ±TOKEN_TOLERANCE (2)
+    ({"truncated": False, "tokens_evaluated": 2049 + 3}, "error"),
+    ({"truncated": False, "tokens_evaluated": 2049 - 3}, "error"),
+    ({"truncated": False, "tokens_evaluated": 2049 + 2}, "ok"),
+    ({"truncated": False, "tokens_evaluated": 2049 - 2}, "ok"),
     ({"truncated": False}, "error"),                                  # no token count
     (["not", "an", "object"], "error"),
 ])
