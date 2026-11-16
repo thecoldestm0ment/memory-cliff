@@ -272,6 +272,10 @@ class LlamaServer:
         except FileNotFoundError:
             return ""
 
+    def exited(self) -> bool:
+        """True once the started llama-server process has ended (e.g. died out of memory)."""
+        return self.proc is not None and self.proc.poll() is not None
+
     def _tail(self, n: int = 30) -> str:
         return "\n".join(self.read_log().splitlines()[-n:])
 

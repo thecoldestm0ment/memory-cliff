@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+from fractions import Fraction
 from pathlib import Path
 
 import pandas as pd
@@ -11,8 +12,8 @@ import pytest
 
 from memcliff.analysis import (
     AnalysisError, agresti_min_ci, analyze_run, confirmatory_tests, failure_shapes,
-    find_cliff, fit_doc_length, fit_length, h6_ratio, holm, load_all, load_memory_points,
-    load_results,
+    find_cliff, fit_doc_length, fit_length, fit_length_detail, fit_line, h6_ratio, holm,
+    load_all, load_memory_points, load_results,
     mcnemar_exact, onset_length, oom_cells, paired_compare, reliable_detail, reliable_length,
     reproducibility, success_by_depth, success_table, wilson,
 )
@@ -54,9 +55,11 @@ def test_mcnemar_exact():
 
 
 def test_fit_length_linear():
-    # used by this run (loaded - idle): 10 GiB at 32K, 14 GiB at 64K -> 4 GiB per 32K
-    pts = [MemPoint("C1", "f16-f16", 32768, 500, 10 * 1024 + 500, 0, 0, "ok"),
-           MemPoint("C1", "f16-f16", 65536, 500, 14 * 1024 + 500, 0, 0, "ok")]
+    # used at the long request's peak (peak - idle): 10 GiB at 32K, 14 GiB at 64K -> 4 GiB per 32K
+    pts = [MemPoint("C1", "f16-f16", 32768, 500, 9 * 1024, 0, 0, "ok",
+                    peak_mib=10 * 1024 + 500, long_status="ok"),
+           MemPoint("C1", "f16-f16", 65536, 500, 12 * 1024, 0, 0, "ok",
+                    peak_mib=14 * 1024 + 500, long_status="ok")]
     assert fit_length(pts, gpu_gib=12, reserve_gib=1.0) == 40960   # up to 11 GiB -> 32768 + 32768/4
 
 
@@ -352,8 +355,16 @@ def test_failure_shapes_and_char_rate():
 
 
 # ---------------------------------------------------------------- memory
-def mp(kv, ctx, used, kv_mib=0.0, status="ok", combo="C1", idle=500, shared=None):
-    return MemPoint(combo, kv, ctx, idle, idle + used, kv_mib, 0.0, status, 0.0, shared)
+def mp(kv, ctx, used, kv_mib=0.0, status="ok", combo="C1", idle=500, shared=None,
+       long_status="ok"):
+    """A memory point using `used` MiB (peak_mib - idle_mib) at the peak of its long request;
+    the reading after the 1-token warm-up (loaded_mib) is lower and enters no fit. A point
+    whose server did not start ("oom", "error", ...) made no long request."""
+    if status != "ok":
+        return MemPoint(combo, kv, ctx, idle, idle + used, kv_mib, 0.0, status, 0.0, shared)
+    return MemPoint(combo, kv, ctx, idle, idle + used // 2, kv_mib, 0.0, status, 0.0, shared,
+                    peak_mib=idle + used, long_status=long_status,
+                    long_tokens=ctx - 2048 if long_status == "ok" else None, long_seconds=1.0)
 
 
 def test_fit_length_ignores_points_that_are_not_ok():
@@ -388,6 +399,45 @@ def test_h6_ratio():
     assert h6_ratio(pts, KONLY, 32768) == pytest.approx(736 / 1472)
     with pytest.raises(ValueError):
         h6_ratio([mp(F16, 32768, 9096, kv_mib=4096, status="oom"), mp(Q4, 32768, 6352)], Q4, 32768)
+
+
+def test_fit_uses_peak_and_skips_long_oom():
+    # 5000 + 0.125 MiB/token at the long requests' peaks (mp: the loaded readings are lower)
+    pts = [mp(F16, 34816, 9352), mp(F16, 67584, 13448),
+           mp(F16, 100352, 15900, long_status="oom"),   # server up, the document did not fit
+           mp(F16, 18432, 99999, long_status="error"),
+           mp(F16, 10240, 99999, long_status="kv_mismatch"),
+           MemPoint("C1", F16, 6144, 500, 90000, 0.0, 0.0, "ok")]   # written before the long request
+    assert fit_line(pts) == (Fraction(1, 8), Fraction(5000))
+    assert fit_length(pts, 8, 1.0) == 16384
+    with pytest.raises(ValueError, match="long request"):
+        fit_line([mp(F16, 34816, 9352), mp(F16, 67584, 13448, long_status="oom")])
+
+
+def test_fit_extrapolated_flag():
+    # ok points from 4096 up to 67584 (5000 + 0.125 MiB/token); 100352 and 131072 did not
+    # start on the 16 GB card
+    pts = [mp(F16, c, 5000 + c // 8) for c in (4096, 6144, 10240, 18432, 34816, 67584)] + [
+        mp(F16, 100352, 0, status="oom"), mp(F16, 131072, 0, status="oom")]
+    assert fit_length_detail(pts, 24, 1.0) == (131072, True)     # beyond the measured range
+    assert fit_length_detail(pts, 8, 1.0) == (16384, False)      # 17344 rounded down: inside
+    assert fit_length_detail(pts, 12, 1.0) == (49152, False)
+    assert fit_length_detail(pts, 6, 1.0) == (0, True)           # below the smallest ctx
+    assert fit_length(pts, 24, 1.0) == 131072                     # the ctx alone, as before
+    # both ends of the measured range count as inside
+    edge = [mp(F16, 16384, 7048), mp(F16, 65536, 13192)]
+    assert fit_length_detail(edge, 7.8828125, 1.0) == (16384, False)
+    assert fit_length_detail(edge, 13.8828125, 1.0) == (65536, False)
+
+
+def test_h6_uses_peak():
+    pts = [mp(F16, 34816, 9096, kv_mib=4096), mp(Q4, 34816, 6352, kv_mib=1152),
+           mp(F16, 67584, 13192, kv_mib=8448),
+           mp(Q4, 67584, 15000, kv_mib=2376, long_status="oom")]
+    # at the peaks 2744 MiB saved of 2944 in theory (the loaded readings would give 1372)
+    assert h6_ratio(pts, Q4, 34816) == pytest.approx(2744 / 2944)
+    with pytest.raises(ValueError):          # q4's long request ran out of memory at 67584
+        h6_ratio(pts, Q4, 67584)
 
 
 def test_reproducibility_identical_output_share():
@@ -830,6 +880,76 @@ def test_analyze_run_memory_numbers(full_run, tmp_path):
     assert all(r["source"] == "computed" for r in ratios.values())
 
 
+def test_fit_and_h5_rows_flag_extrapolation(full_run, tmp_path, capsys):
+    results, tasks_dir = full_run
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    fit = {(f["kv"], f["gpu_gib"], f["reserve_gib"]): f for f in s["fit_lengths"]}
+    # f16 has ok points at 32768 and 65536 only, q4 from 32768 up to 131072
+    assert [fit[(F16, g, 1.0)]["extrapolated"] for g in (8, 12, 24)] == [True, False, True]
+    assert [fit[(Q4, g, 1.0)]["extrapolated"] for g in (8, 12, 24)] == [False, False, False]
+    h5 = {(r["kv"], r["scenario"], r["gpu_gib"], r["reserve_gib"]): r for r in s["h5"]}
+    assert h5[(F16, "S2", 8, 1.0)]["extrapolated"] is True
+    assert h5[(Q4, "S2", 8, 1.0)]["extrapolated"] is False
+    assert main(["analyze", "--run-id", "run1", "--results-dir", str(results),
+                 "--tasks-dir", str(tasks_dir), "--out", str(tmp_path / "a")]) == 0
+    out = capsys.readouterr().out
+    assert ("C1 f16-f16: 8 GiB 14336 (외삽 / extrapolated), 12 GiB 47104, "
+            "24 GiB 129024 (외삽 / extrapolated)") in out
+    assert "C1 q4_0-q4_0: 8 GiB 53248, 12 GiB 129024, 24 GiB 129024\n" in out
+
+
+def test_analysis_lists_long_request_oom(full_run, tmp_path, capsys):
+    results, tasks_dir = full_run
+    # f16 started at 100352 on the 16 GB card, but ran out of memory on its document
+    with open(results / "run1" / "memory" / "C1.jsonl", "a") as f:
+        f.write(json.dumps(mp(F16, 100352, 15600, 12544.0, long_status="oom").__dict__) + "\n")
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    assert s["memory"]["long_oom"] == [{"combo": "C1", "kv": F16, "ctx": 100352, "length": 98304,
+                                        "shared_gpu": None, "source": "measured"}]
+    excluded = {(e["kv"], e["ctx"]): e for e in s["memory"]["excluded_points"]}
+    assert excluded == {
+        (F16, 131072): {"combo": "C1", "kv": F16, "ctx": 131072, "status": "oom",
+                        "long_status": None, "source": "measured"},
+        (F16, 100352): {"combo": "C1", "kv": F16, "ctx": 100352, "status": "ok",
+                        "long_status": "oom", "source": "measured"}}
+    fit = {(f["kv"], f["gpu_gib"], f["reserve_gib"]): f for f in s["fit_lengths"]}
+    assert (fit[(F16, 8, 1.0)]["ctx"], fit[(F16, 8, 1.0)]["n_points"]) == (16384, 2)
+    assert main(["analyze", "--run-id", "run1", "--results-dir", str(results),
+                 "--tasks-dir", str(tasks_dir), "--out", str(tmp_path / "a")]) == 0
+    assert ("long request out of memory: C1 f16-f16 ctx 100352 (document 98304 tokens)"
+            in capsys.readouterr().out)
+
+
+def test_long_request_kv_mismatch_excludes_the_condition(full_run, tmp_path):
+    results, tasks_dir = full_run
+    # q4's K/V types were not the requested ones during its long request at 65536
+    (results / "run1" / "memory" / "C1.jsonl").write_text("\n".join(mem_lines([
+        mp(F16, 32768, 9096, 4096.0), mp(F16, 65536, 13192, 8192.0),
+        mp(Q4, 32768, 6352, 1152.0), mp(Q4, 65536, 7504, 2304.0, long_status="kv_mismatch"),
+        mp(Q4, 131072, 9808, 4608.0)])) + "\n")
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    assert Q4 not in {f["kv"] for f in s["fit_lengths"]}
+    assert Q4 not in {r["kv"] for r in s["h6"]["ratios"]}
+    assert s["memory"]["kv_mismatch"] == [{"combo": "C1", "kv": Q4, "run_id": "run1",
+                                           "evidence": ["memory point"], "replaced_by": None,
+                                           "n_points_excluded": 3, "source": "measured"}]
+
+
+def test_memory_points_written_before_the_long_request_load(full_run, tmp_path):
+    results, tasks_dir = full_run
+    old = [{"combo_id": "C1", "kv": F16, "ctx": ctx, "idle_mib": 500, "loaded_mib": 500 + used,
+            "kv_mib": 0.0, "compute_mib": 0.0, "status": "ok", "host_compute_mib": 0.0,
+            "shared_gpu": None} for ctx, used in ((32768, 9096), (65536, 13192))]
+    (results / "run1" / "memory" / "C1.jsonl").write_text("".join(json.dumps(d) + "\n" for d in old))
+    pts = load_memory_points([results / "run1"])
+    assert [(p.ctx, p.peak_mib, p.long_status) for p in pts] == [(32768, None, None),
+                                                                 (65536, None, None)]
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    assert s["fit_lengths"] == [] and s["h5"] == [] and s["h6"]["ratios"] == []
+    [unavailable] = s["memory"]["fit_unavailable"]
+    assert unavailable["kv"] == F16 and "long request" in unavailable["reason"]
+
+
 def test_analyze_run_tags_follow_the_preregistration(full_run, tmp_path):
     results, tasks_dir = full_run
     s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
@@ -917,9 +1037,10 @@ def test_memory_kv_mismatch_condition_replaced_by_remeasure_run(full_run, tmp_pa
         mp(VONLY, 32768, 6400, 2600.0), mp(VONLY, 65536, 8448, 5200.0),
         mp(F16, 32768, 1, 4096.0), mp(F16, 65536, 2, 8192.0)])) + "\n")
     pts = load_memory_points([results / "run1", results / "run2"])
-    assert sorted((p.kv, p.ctx, p.loaded_mib - p.idle_mib) for p in pts if p.kv == VONLY) == [
+    assert sorted((p.kv, p.ctx, p.peak_mib - p.idle_mib) for p in pts if p.kv == VONLY) == [
         (VONLY, 32768, 6400), (VONLY, 65536, 8448)]
-    assert {(p.ctx, p.loaded_mib - p.idle_mib) for p in pts if p.kv == F16} >= {(32768, 9096)}
+    assert {(p.ctx, p.peak_mib - p.idle_mib) for p in pts
+            if p.kv == F16 and p.status == "ok"} >= {(32768, 9096)}
     s = analyze_run(results, "run1", tasks_dir, tmp_path / "out", remeasure_run_ids=("run2",))
     fit = {(f["kv"], f["gpu_gib"], f["reserve_gib"]): f for f in s["fit_lengths"]}
     assert fit[(VONLY, 8, 1.0)]["slope_mib_per_token"] == pytest.approx(2048 / 32768)

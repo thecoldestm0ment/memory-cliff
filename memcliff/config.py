@@ -57,8 +57,7 @@ N_PREDICT = 64
 N_PROBS = 2
 SEED = 20261208
 
-# Memory
-MEMORY_CURVE_CTXS = (4096, 16384, 32768, 65536, 98304, 131072)
+# Memory (the memory curve's ctx sizes, MEMORY_CURVE_CTXS, follow ctx_ladder below)
 RESERVE_GIB = 1.0
 RESERVE_RANGE_GIB = (0.5, 1.5)
 GPU_SIZES_GIB = (8, 12, 24)
@@ -108,3 +107,15 @@ def ctx_ladder() -> tuple[int, ...]:
 def lengths_for_ctx(ctx: int) -> tuple[int, ...]:
     """Document lengths that fit in a server started with `ctx`."""
     return tuple(n for n in LENGTHS if n + CTX_HEADROOM <= ctx)
+
+
+# Memory curve (design 6-4, 12-B): one point per server ctx of the experiment (document
+# length + CTX_HEADROOM), and at each point one real long request, the task of
+# (MEMORY_LONG_SCENARIO, ctx - CTX_HEADROOM, MEMORY_LONG_DEPTH_IDX, MEMORY_LONG_REP), during
+# which GPU memory is sampled every PEAK_SAMPLE_MS for its peak
+MEMORY_CURVE_CTXS = tuple(sorted(ctx_ladder()))
+MEMORY_LONG_SCENARIO = Scenario.S1
+MEMORY_LONG_DEPTH_IDX = 2      # DEPTHS[2] == 0.5
+MEMORY_LONG_REP = 0
+MEMORY_LONG_N_PREDICT = 8
+PEAK_SAMPLE_MS = 200

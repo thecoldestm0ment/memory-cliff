@@ -321,6 +321,17 @@ def test_server_runs_without_llama_arg_variables(tmp_path, monkeypatch):
     assert server_env({"LLAMA_ARG_X": "1", "LLAMA_Y": "2"}) == {"LLAMA_Y": "2"}
 
 
+def test_exited_once_the_process_has_ended(tmp_path):
+    srv = LlamaServer([str(_fake(tmp_path, "exec sleep 60\n"))], tmp_path / "log.txt", 9999)
+    assert not srv.exited()                   # not started
+    srv._launch()
+    assert not srv.exited()                   # running
+    srv.proc.kill()                           # e.g. aborted by a CUDA out-of-memory error
+    srv.proc.wait(timeout=10)
+    assert srv.exited()
+    srv.stop()
+
+
 def test_stop_is_idempotent_and_kills_stubborn_process(tmp_path):
     fake = _fake(tmp_path, "trap '' TERM\nwhile true; do sleep 0.1; done\n")
     srv = LlamaServer([str(fake)], tmp_path / "log.txt", 9999, kill_after_s=1)

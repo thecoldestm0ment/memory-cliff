@@ -1,6 +1,7 @@
 """Tests for the command line (memcliff.cli). No real llama-server or GPU is used."""
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -970,6 +971,14 @@ def test_memory_curve_needs_nvidia_smi(monkeypatch, tmp_path, capsys):
     assert "nvidia-smi" in capsys.readouterr().err and called == []
 
 
+def _memory_tasks(tasks_dir: Path, combo_id: str, lengths=LENGTHS) -> list[Task]:
+    """S1 task files of the combo's model holding the task memory-curve sends at each ctx
+    (depth_idx 2, rep 0, length ctx - 2048)."""
+    tasks = [_task(S1, n, 2, 0, model_id=COMBOS[combo_id].model.id) for n in lengths]
+    _write_task_files(tasks_dir, tasks)
+    return tasks
+
+
 @pytest.mark.parametrize("combo, n_kvs", [("C1", 6), ("C2", 3), ("C3", 3)])
 def test_memory_curve_kvs_and_ctxs(monkeypatch, tmp_path, combo, n_kvs):
     monkeypatch.chdir(tmp_path)
@@ -980,6 +989,7 @@ def test_memory_curve_kvs_and_ctxs(monkeypatch, tmp_path, combo, n_kvs):
     calls = []
     monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: calls.append((a, k)) or [])
     job = _job(tmp_path, [_task(S1, 2048)])
+    _memory_tasks(tmp_path / "tasks", combo)
     assert main(["memory-curve", "--combo", combo, "--allow-no-gpu", "--binary", str(job.binary),
                  "--model-path", str(job.model_path)]) == 0
     [(a, k)] = calls
@@ -988,12 +998,14 @@ def test_memory_curve_kvs_and_ctxs(monkeypatch, tmp_path, combo, n_kvs):
     assert out == Path("results") / "run1" / "memory" / f"{combo}.jsonl"
     assert k["used_mib"]() == 0
     assert k["gpus"] == (0,)                    # --gpu defaults to 0
+    assert set(k["long_prompts"]) == set(MEMORY_CURVE_CTXS)
     meta = json.loads((tmp_path / "results" / "run1" / "memory" / f"job_meta_{combo}.json").read_text())
-    assert {"repo", "llama_server_version", "build_options", "model", "created"} <= set(meta)
+    assert {"repo", "llama_server_version", "build_options", "model", "tasks", "created"} <= set(meta)
 
 
-def _memory_curve_env(monkeypatch, tmp_path, procs_seq):
-    """memory-curve with nvidia-smi present; other_gpu_processes returns procs_seq in turn."""
+def _memory_curve_env(monkeypatch, tmp_path, procs_seq, tasks: bool = True):
+    """memory-curve of C2 with nvidia-smi present; other_gpu_processes returns procs_seq in
+    turn. With `tasks`, the C2 task files memory-curve reads are written."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     _gpus_visible(monkeypatch, 1)
@@ -1002,8 +1014,57 @@ def _memory_curve_env(monkeypatch, tmp_path, procs_seq):
     found = iter(procs_seq)
     monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids, indices=None: next(found))
     job = _job(tmp_path, [_task(S1, 2048)])
+    if tasks:
+        _memory_tasks(tmp_path / "tasks", "C2")
     return ["memory-curve", "--combo", "C2", "--binary", str(job.binary),
             "--model-path", str(job.model_path)]
+
+
+def test_cli_memory_curve_builds_prompts_from_tasks(monkeypatch, tmp_path):
+    args = _memory_curve_env(monkeypatch, tmp_path, [[], []])
+    # every depth and two reps of S1, and S2 too: only S1 at depth_idx 2, rep 0 is sent
+    tasks_dir, model_id = tmp_path / "tasks", COMBOS["C2"].model.id
+    _write_task_files(tasks_dir, [_task(sc, n, d, r, model_id=model_id) for sc in (S1, S2)
+                                  for n in LENGTHS for d in range(5) for r in range(2)])
+    calls = []
+    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: calls.append(k) or [])
+    assert main(args) == 0
+    [k] = calls
+    assert k["long_prompts"] == {ctx: (f"prompt S1 {ctx - 2048} 2 0", ctx - 2048)
+                                 for ctx in MEMORY_CURVE_CTXS}
+    meta = json.loads((tmp_path / "results" / "run1" / "memory" / "job_meta_C2.json").read_text())
+    manifest = json.loads((tasks_dir / model_id / "manifest.json").read_text())
+    assert meta["tasks"] == {"model_id": model_id, "files": {"S1.jsonl": manifest["S1.jsonl"]}}
+
+
+def test_cli_memory_curve_without_tasks_says_gen_tasks(monkeypatch, tmp_path, capsys):
+    args = _memory_curve_env(monkeypatch, tmp_path, [[], []], tasks=False)
+    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: pytest.fail("must not start"))
+    assert main(args) == 2
+    err = capsys.readouterr().err
+    assert "run `python -m memcliff gen-tasks --model-id llama31-8b-q8 ...` first" in err
+    assert not (tmp_path / "results").exists()
+    # task files built with fewer lengths (a home check): the first missing one is named
+    _memory_tasks(tmp_path / "tasks", "C2", lengths=(2048, 8192))
+    assert main(args) == 2
+    err = capsys.readouterr().err
+    assert "S1 length 4096 depth_idx 2 rep 0" in err and "gen-tasks" in err
+    assert not (tmp_path / "results").exists()
+
+
+@pytest.mark.parametrize("long_status, code", [("ok", 0), ("oom", 0), ("error", 1),
+                                               ("kv_mismatch", 1)])
+def test_memory_curve_exit_code_counts_the_long_request(monkeypatch, tmp_path, capsys,
+                                                        long_status, code):
+    # a long request out of memory is a result; one that failed otherwise is not
+    args = _memory_curve_env(monkeypatch, tmp_path, [[], []])
+    point = memory.MemPoint("C2", "f16-f16", 4096, 500, 6000, 512.0, 300.0, "ok", 0.0, False,
+                            peak_mib=7300, long_status=long_status, long_tokens=2049,
+                            long_seconds=1.5)
+    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: [point])
+    assert main(args) == code
+    out = capsys.readouterr().out
+    assert "peak MiB" in out and "7300" in out and long_status in out
 
 
 def test_memory_curve_allow_shared_leaves_a_trace(monkeypatch, tmp_path, capsys):
@@ -1671,6 +1732,14 @@ class _OkResponse:
         pass
 
 
+class _JsonResponse(_OkResponse):
+    def __init__(self, body):
+        self.body = body
+
+    def json(self):
+        return self.body
+
+
 def test_memory_curve_uses_one_gpu(monkeypatch, tmp_path):
     # --gpu 1 -> server env CUDA_VISIBLE_DEVICES == "1", _used_mib called with (1,)
     monkeypatch.chdir(tmp_path)
@@ -1686,9 +1755,17 @@ def test_memory_curve_uses_one_gpu(monkeypatch, tmp_path):
     reads = []
     monkeypatch.setattr(memory, "_used_mib",
                         lambda indices=(0,): reads.append(tuple(indices)) or 5000)
+    samplers = []
+    monkeypatch.setattr(memory, "GpuSampler", lambda out_csv, interval_ms=1000, gpus=(): (
+        samplers.append((tuple(gpus), interval_ms)) or contextlib.nullcontext()))
+    tokens = {t.prompt: t.prompt_tokens for t in _memory_tasks(tmp_path / "tasks", "C2")}
+
+    def post(url, json, timeout):       # the warm-up and the long request of each point
+        return _JsonResponse({"truncated": False, "tokens_evaluated": tokens.get(json["prompt"])})
+
     real = memory.measure_memory_curve
     monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: real(
-        *a, post=lambda *pa, **pk: _OkResponse(), sleep=lambda s: None, **k))
+        *a, post=post, sleep=lambda s: None, **k))
     job = _job(tmp_path, [_task(S1, 2048)])
     assert main(["memory-curve", "--combo", "C2", "--gpu", "1", "--binary", str(job.binary),
                  "--model-path", str(job.model_path)]) == 0
@@ -1697,6 +1774,10 @@ def test_memory_curve_uses_one_gpu(monkeypatch, tmp_path):
     assert all("-sm" not in s.cmd and "-ts" not in s.cmd for s in w.servers)
     assert set(reads) == {(1,)}
     assert set(asked) == {(1,)}                 # before, every point, after: GPU 1 only
+    assert samplers == [((1,), 200)] * len(w.servers)     # the long request of every point
+    points = [json.loads(line) for line in
+              (tmp_path / "results" / "run1" / "memory" / "C2.jsonl").read_text().splitlines()]
+    assert {(p["long_status"], p["peak_mib"]) for p in points} == {("ok", 5000)}
     meta = json.loads((tmp_path / "results" / "run1" / "memory" / "job_meta_C2.json").read_text())
     assert meta["gpus"] == [1] and meta["gpu_names"] == [V100] and meta["gpu_uuids"] == [_uuid(1)]
 

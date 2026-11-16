@@ -27,7 +27,12 @@ Commands, in the order docs/runbook.md uses them:
                 condition's status is "ok", all three trials are valid, and every GPU has
                 memory readings and kept at least PLACEMENT_MIN_HEADROOM_MIB (1024) free at
                 its peak (-ts 1,1 splits the layers evenly, not the memory); else exit 1
-  memory-curve  design 6-4 memory curve for one combo on one GPU (needs nvidia-smi)
+  memory-curve  design 6-4 memory curve for one combo on one GPU (needs nvidia-smi), at the
+                experiment's server sizes (config.MEMORY_CURVE_CTXS = ctx_ladder); at each
+                point that starts, one real S1 task of ctx - 2048 tokens (depth 0.5, rep 0,
+                from --tasks-dir: gen-tasks first) is processed with GPU memory sampled every
+                200 ms for its peak (design 12-B). Exit 1 if a point or a long request ends
+                in "error" or "kv_mismatch" (out of memory is a result)
   bundle        memcliff_<run_id>.tar.gz of results/<run_id> and tasks/*/manifest.json
   analyze       at home: score results/<run_id> (+ --remeasure-run-id runs) against tasks/ and
                 write summary.json and CSV tables to analysis/<run_id>/ (memcliff/analysis.py)
@@ -127,8 +132,9 @@ import requests
 
 from memcliff import memory
 from memcliff.config import (
-    COMBOS, CTX_HEADROOM, DEPTHS, LENGTHS, MEMORY_CURVE_CTXS, PHASES, REPS, Combo, KVSpec,
-    Scenario, ctx_ladder, lengths_for_ctx, trial_key,
+    COMBOS, CTX_HEADROOM, DEPTHS, LENGTHS, MEMORY_CURVE_CTXS, MEMORY_LONG_DEPTH_IDX,
+    MEMORY_LONG_REP, MEMORY_LONG_SCENARIO, PHASES, REPS, RESERVE_GIB, Combo, KVSpec, Scenario,
+    ctx_ladder, lengths_for_ctx, trial_key,
 )
 from memcliff.haystack import load_corpus
 from memcliff.memory import GpuSample, GpuSampler, measure_memory_curve
@@ -1245,6 +1251,7 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
     _require_binary(binary)
     model = _model_path(args, combo)
     _require_file(model, "model file")
+    long_prompts, task_files = _memory_long_prompts(args, combo, mem_dir, binary, model)
     feats = _probe(binary)
     if not _port_free(args.port):
         raise SetupError(_port_busy_message(args.port))
@@ -1253,7 +1260,9 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
     # and the other GPU processes before and after the curve (each point records its own
     # check as shared_gpu)
     uuids = args.gpu_uuids      # () without nvidia-smi: the server gets the GPU number
-    meta = {**_version_meta(binary, model), "gpus": list(gpus), "gpu_names": _gpu_names(gpus),
+    meta = {**_version_meta(binary, model),
+            "tasks": {"model_id": combo.model.id, "files": task_files},
+            "gpus": list(gpus), "gpu_names": _gpu_names(gpus),
             "gpu_uuids": list(uuids), "allow_shared": bool(args.allow_shared),
             "gpu_processes_before": _procs_json(others), "created": _now()}
 
@@ -1266,25 +1275,52 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
         _warn(f"other processes on {_gpu_text(gpus)}: {_describe_procs(others)} (--allow-shared; "
               f"recorded in {meta_path} and as shared_gpu of each point)")
     _say(f"memory-curve: {combo.id} x {', '.join(kv.label for kv in kvs)} x ctx "
-         f"{', '.join(map(str, MEMORY_CURVE_CTXS))} on {_gpu_text(gpus)} -> {out}")
+         f"{', '.join(map(str, MEMORY_CURVE_CTXS))} on {_gpu_text(gpus)}, one "
+         f"{MEMORY_LONG_SCENARIO.value} task of ctx - {CTX_HEADROOM} tokens per point -> {out}")
     try:
         points = measure_memory_curve(binary, combo.id, model, kvs, MEMORY_CURVE_CTXS, out,
                                       feats=feats, port=args.port,
                                       log_dir=mem_dir / "logs" / combo.id,
                                       used_mib=None if has_gpu else (lambda: 0),
                                       gpu_procs=lambda: _other_gpu_processes(gpus), gpus=gpus,
-                                      uuids=uuids)
+                                      uuids=uuids, long_prompts=long_prompts)
     finally:
         meta["gpu_processes_after"] = _procs_json(_other_gpu_processes(gpus))
         write_meta()
-    rows = [[p.kv, str(p.ctx), p.status, str(p.idle_mib), str(p.loaded_mib),
-             f"{p.kv_mib:.0f}", f"{p.compute_mib:.0f}", f"{p.host_compute_mib or 0:.0f}"]
+    rows = [[p.kv, str(p.ctx), p.status, str(p.idle_mib), str(p.loaded_mib), _fmt(p.peak_mib, "d"),
+             _fmt(p.long_status, "s"), _fmt(p.long_seconds, ".1f"), f"{p.kv_mib:.0f}",
+             f"{p.compute_mib:.0f}", f"{p.host_compute_mib or 0:.0f}"]
             for p in points]
     if rows:
-        _print_table(["kv", "ctx", "status", "idle MiB", "loaded MiB", "KV MiB",
-                      "GPU compute MiB", "host compute MiB"], rows)
-    bad = [p for p in points if p.status in ("error", "kv_mismatch")]
+        _print_table(["kv", "ctx", "status", "idle MiB", "loaded MiB", "peak MiB", "long",
+                      "long s", "KV MiB", "GPU compute MiB", "host compute MiB"], rows)
+    # a long request out of memory is a result (the document does not fit), like status "oom"
+    bad = [p for p in points if p.status in ("error", "kv_mismatch")
+           or p.long_status in ("error", "kv_mismatch")]
     return 1 if bad else 0
+
+
+def _memory_long_prompts(args: argparse.Namespace, combo: Combo, mem_dir: Path, binary: Path,
+                         model: Path) -> tuple[dict[int, tuple[str, int]], dict[str, str]]:
+    """The long request of every memory-curve point (design 12-B): ctx -> (prompt,
+    prompt_tokens) of the task (MEMORY_LONG_SCENARIO, length ctx - CTX_HEADROOM,
+    MEMORY_LONG_DEPTH_IDX, MEMORY_LONG_REP) in the combo model's task files of --tasks-dir,
+    checked against their manifest like every job's tasks; and the task files read (name ->
+    sha256). SetupError when they are missing (gen-tasks has not run)."""
+    lengths = {ctx: ctx - CTX_HEADROOM for ctx in MEMORY_CURVE_CTXS}
+    cells = _cells((MEMORY_LONG_SCENARIO,), lengths.values(), (MEMORY_LONG_DEPTH_IDX,),
+                   (MEMORY_LONG_REP,))
+    job = Job(name=mem_dir.name, phase="memory", combo=combo, scenarios=(MEMORY_LONG_SCENARIO,),
+              cells=cells, out_dir=mem_dir, tasks_dir=Path(args.tasks_dir), binary=binary,
+              model_path=model, port=args.port)
+    try:
+        by_length = {t.length: t for t in job.tasks()}
+    except SetupError as e:
+        raise SetupError(f"memory-curve processes one real {MEMORY_LONG_SCENARIO.value} task of "
+                         f"ctx - {CTX_HEADROOM} tokens (depth_idx {MEMORY_LONG_DEPTH_IDX}, rep "
+                         f"{MEMORY_LONG_REP}) at each ctx: {e}") from None
+    prompts = {ctx: (by_length[n].prompt, by_length[n].prompt_tokens) for ctx, n in lengths.items()}
+    return prompts, dict(sorted(job._task_files.items()))
 
 
 def cmd_bundle(args: argparse.Namespace) -> int:
@@ -1346,6 +1382,20 @@ def cmd_analyze(args: argparse.Namespace) -> int:
              f"p {_fmt(t['p'], '.3g')}, Holm p {_fmt(t['p_holm'], '.3g')} -> {verdict}")
     h1 = summary["h1"]
     _say(f"H1 (descriptive): cliff in {h1['n_with_cliff']} of {h1['n_curves']} C1 curves")
+    fits: dict[tuple, list[dict]] = {}
+    for f in summary["fit_lengths"]:
+        if f["reserve_gib"] == RESERVE_GIB:
+            fits.setdefault((f["combo"], f["kv"]), []).append(f)
+    if fits:
+        _say(f"fit lengths (computed, document tokens that fit with {RESERVE_GIB} GiB reserve; "
+             "outside the measured ctx range: 외삽 / extrapolated):")
+    for (combo, kv), rows in fits.items():
+        _say(f"  {combo} {kv}: " + ", ".join(
+            f"{f['gpu_gib']} GiB {f['doc_length']}"
+            + (" (외삽 / extrapolated)" if f["extrapolated"] else "") for f in rows))
+    for p in summary["memory"]["long_oom"]:
+        _say(f"  long request out of memory: {p['combo']} {p['kv']} ctx {p['ctx']} "
+             f"(document {p['length']} tokens): the server starts but cannot process it")
     return 0
 
 

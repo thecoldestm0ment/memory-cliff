@@ -1,5 +1,6 @@
 import json
 import time
+from contextlib import contextmanager
 from dataclasses import fields
 from pathlib import Path
 
@@ -7,7 +8,7 @@ import pytest
 import requests
 
 from memcliff import memory
-from memcliff.config import KVSpec
+from memcliff.config import MEMORY_CURVE_CTXS, KVSpec
 from memcliff.memory import (
     GpuSample,
     GpuSampler,
@@ -253,9 +254,10 @@ FALLBACK_LINE = "W ggml_cuda: unsupported K/V types, converting K and V to f16 i
 
 def _fake_server_class(fail: dict[int, BaseException] | None = None, seen: list | None = None,
                        log_types: tuple[str, str] | None = None, after_warmup: str = "",
-                       post_error: BaseException | None = None):
+                       post_error: BaseException | None = None, startup_extra: str = ""):
     """Fake LlamaServer. `FakeServer.post` is the matching fake warm-up request: it appends
-    `after_warmup` to the most recently started server's log (or raises `post_error`)."""
+    `after_warmup` to the most recently started server's log (or raises `post_error`).
+    `startup_extra` is appended to every startup log; `dead` makes `exited()` true."""
     fail = fail or {}
 
     class FakeServer:
@@ -267,6 +269,7 @@ def _fake_server_class(fail: dict[int, BaseException] | None = None, seen: list 
             self.ctx = int(cmd[cmd.index("-c") + 1])
             self.k, self.v = cmd[cmd.index("-ctk") + 1], cmd[cmd.index("-ctv") + 1]
             self.log = ""
+            self.dead = False
             FakeServer.envs.append(env)
             if seen is not None:
                 seen.append((cmd, Path(log_path), port))
@@ -274,12 +277,15 @@ def _fake_server_class(fail: dict[int, BaseException] | None = None, seen: list 
         def start(self, timeout_s=600):
             if self.ctx in fail:
                 raise fail[self.ctx]
-            self.log = _startup_log(self.ctx, *(log_types or (self.k, self.v)))
+            self.log = _startup_log(self.ctx, *(log_types or (self.k, self.v))) + startup_extra
             FakeServer.last = self
             return parse_server_log(self.log)
 
         def read_log(self):
             return self.log
+
+        def exited(self):
+            return self.dead
 
         def stop(self):
             pass
@@ -345,13 +351,14 @@ def test_memory_curve_records_values_and_jsonl(monkeypatch, tmp_path):
                                  {"prompt": "Hello", "n_predict": 1, "temperature": 0.0,
                                   "cache_prompt": False}, 600)]
     lines = [json.loads(line) for line in out.read_text().splitlines()]
+    no_long = {"peak_mib": None, "long_status": None, "long_tokens": None, "long_seconds": None}
     assert lines == [
         {"combo_id": "C2", "kv": "q8_0-q4_0", "ctx": 65536, "idle_mib": 1000, "loaded_mib": 5000,
          "kv_mib": 8192.0, "compute_mib": 300.0, "status": "ok", "host_compute_mib": 0.0,
-         "shared_gpu": None},
+         "shared_gpu": None, **no_long},
         {"combo_id": "C2", "kv": "q8_0-q4_0", "ctx": 131072, "idle_mib": 1100, "loaded_mib": 1100,
          "kv_mib": 0.0, "compute_mib": 0.0, "status": "oom", "host_compute_mib": 0.0,
-         "shared_gpu": None},
+         "shared_gpu": None, **no_long},
     ]
     # server command, port, and one log file per kv×ctx in out_path.parent/memory_logs
     cmds = [c for c, _, _ in seen]
@@ -462,7 +469,10 @@ def test_memory_curve_without_gpu_check_is_unknown(monkeypatch, tmp_path):
 def test_memory_point_positional_fields_unchanged():
     p = MemPoint("C1", "f16-f16", 4096, 1, 2, 3.0, 4.0, "ok")
     assert (p.host_compute_mib, p.shared_gpu) == (None, None)
-    assert [f.name for f in fields(MemPoint)][-1] == "shared_gpu"
+    assert (p.peak_mib, p.long_status, p.long_tokens, p.long_seconds) == (None, None, None, None)
+    # the long-request fields come last, so files written before them still load
+    assert [f.name for f in fields(MemPoint)][-5:] == [
+        "shared_gpu", "peak_mib", "long_status", "long_tokens", "long_seconds"]
 
 
 def test_memory_curve_warmup_failure_is_error(monkeypatch, tmp_path):
@@ -537,6 +547,232 @@ def test_memory_curve_server_env_has_no_llama_arg_variables(monkeypatch, tmp_pat
     monkeypatch.setattr(memory, "LlamaServer", server_cls)
     _curve(monkeypatch, tmp_path, server_cls)
     assert "LLAMA_ARG_CTX_SIZE" not in server_cls.envs[0]
+
+
+# ---------------------------------------------------------------- the long request (design 12-B)
+F16 = KVSpec("f16", "f16")
+LONG = {4096: ("long prompt of 2048 tokens", 2049)}      # ctx -> (prompt, prompt_tokens)
+OOM_TEXT = ("ggml_backend_cuda_buffer_type_alloc_buffer: allocating 2048.00 MiB on device 0: "
+            "cudaMalloc failed: out of memory\n")
+
+
+class _JsonResponse:
+    def __init__(self, body, status: int = 200):
+        self.body, self.status = body, status
+
+    def raise_for_status(self):
+        if self.status >= 400:
+            raise requests.HTTPError(f"{self.status} Server Error")
+
+    def json(self):
+        return self.body
+
+
+def _answer(tokens: int = 2049):
+    """The long request is answered: not truncated, `tokens` prompt tokens evaluated."""
+    return lambda server, body: _JsonResponse({"content": "x", "truncated": False,
+                                               "tokens_evaluated": tokens})
+
+
+def _fail(log: str = "", dies: bool = False, status: int | None = None):
+    """The long request fails: `log` is appended to the server log and the server exits if
+    `dies`; then an HTTP `status` answer, or without one a connection error."""
+    def answer(server, body):
+        server.log += log
+        server.dead = dies
+        if status is not None:
+            return _JsonResponse({"error": {"code": status}}, status)
+        raise requests.ConnectionError("connection reset by peer")
+    return answer
+
+
+def _row(gpu: int, used: int, second: int = 0) -> str:
+    return f"2026/11/20 10:00:{second:02d}.000, {gpu}, {used}, 16384, 90\n"
+
+
+def _long_curve(monkeypatch, tmp_path, answer, rows: str = "", server_cls=None,
+                readings=(1000, 3000, 3000, 3000, 5200), ctxs=(4096,), kvs=(F16,),
+                long_prompts=LONG):
+    """measure_memory_curve with the long requests of `long_prompts`: `answer(server, body)`
+    answers each one (a warm-up gets 200); the sampler writes `rows` to its file when it
+    starts. Returns (points, every request as (url, body, timeout), the order of events)."""
+    server_cls = server_cls or _fake_server_class()
+    monkeypatch.setattr(memory, "LlamaServer", server_cls)
+    events, posts = [], []
+    it = iter(readings)
+
+    def read(indices=(0,)):
+        events.append("read")
+        return next(it)
+
+    monkeypatch.setattr(memory, "_used_mib", read)
+
+    def post(url, json, timeout):
+        posts.append((url, json, timeout))
+        if json["prompt"] == "Hello":
+            events.append("warm-up")
+            return _JsonResponse({})
+        events.append("long")
+        return answer(server_cls.last, json)
+
+    @contextmanager
+    def sampler(path):
+        events.append(("sampler on", path))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rows)
+        try:
+            yield
+        finally:
+            events.append("sampler off")
+
+    pts = measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), kvs, ctxs,
+                               tmp_path / "mem.jsonl", feats=NO_FEATS, log_dir=tmp_path / "logs",
+                               post=post, sleep=NO_SLEEP, long_prompts=long_prompts,
+                               sampler=sampler)
+    return pts, posts, events
+
+
+def test_memory_curve_ctxs_are_the_ladder():
+    # the experiment's server sizes: each document length + CTX_HEADROOM
+    assert MEMORY_CURVE_CTXS == (4096, 6144, 10240, 18432, 34816, 67584, 100352, 131072)
+
+
+def test_long_request_records_peak(monkeypatch, tmp_path):
+    # GPU 1 is not the curve GPU; the last row was cut off when the sampler stopped
+    rows = (_row(0, 5000, 1) + _row(1, 9999, 1) + _row(0, 7200, 2) + _row(0, 6100, 3)
+            + "2026/11/20 10:00:04.000, 0, 91")
+    pts, posts, events = _long_curve(monkeypatch, tmp_path, _answer(), rows)
+    (p,) = pts
+    assert (p.status, p.loaded_mib, p.peak_mib, p.long_status, p.long_tokens) == (
+        "ok", 3000, 7200, "ok", 2049)
+    assert isinstance(p.long_seconds, float) and p.long_seconds >= 0
+    assert posts[1] == ("http://127.0.0.1:8090/completion",
+                        {"prompt": "long prompt of 2048 tokens", "n_predict": 8,
+                         "temperature": 0.0, "cache_prompt": False}, memory.LONG_TIMEOUT_S)
+    csv = tmp_path / "logs" / "C1_f16-f16_4096.gpu.csv"
+    # after the three loaded readings: sampler on, the request, sampler off, one reading
+    assert events == ["read", "warm-up", "read", "read", "read", ("sampler on", csv), "long",
+                      "sampler off", "read"]
+    line = json.loads((tmp_path / "mem.jsonl").read_text())
+    assert {k: line[k] for k in ("peak_mib", "long_status", "long_tokens")} == {
+        "peak_mib": 7200, "long_status": "ok", "long_tokens": 2049}
+
+
+def test_long_request_peak_without_sampler_rows_is_the_reading_after(monkeypatch, tmp_path):
+    # no usable row of the curve GPU: the reading right after the request is the peak
+    pts, _, _ = _long_curve(monkeypatch, tmp_path, _answer(), _row(1, 9999) + "garbage\n")
+    assert (pts[0].peak_mib, pts[0].long_status) == (5200, "ok")
+    # a reading after the request above every sampled row is the peak too
+    pts, _, _ = _long_curve(monkeypatch, tmp_path, _answer(), _row(0, 5000),
+                            readings=(1000, 3000, 3000, 3000, 5600))
+    assert pts[0].peak_mib == 5600
+
+
+def test_long_request_oom_marks_point(monkeypatch, tmp_path):
+    # the server starts, but runs out of memory while it processes the document
+    def crash(server, body):
+        server.log += "CUDA error: out of memory\n  current device: 0\n"
+        raise requests.ConnectionError("connection reset by peer")
+
+    pts, _, _ = _long_curve(monkeypatch, tmp_path, crash, _row(0, 15900) + _row(0, 16200, 1))
+    (p,) = pts
+    assert (p.status, p.long_status, p.peak_mib, p.long_tokens) == ("ok", "oom", 16200, None)
+    assert (p.loaded_mib, p.kv_mib) == (3000, 512.0)          # the start-up values are kept
+    assert isinstance(p.long_seconds, float)
+
+
+@pytest.mark.parametrize("answer, startup, expected", [
+    (_fail(dies=True), "", "oom"),                  # the process is gone, nothing logged
+    (_fail(OOM_TEXT, status=500), "", "oom"),       # still running, answered 500
+    (_fail(status=500), "", "error"),               # 500 without a memory message
+    (_fail(), "", "error"),                         # no answer (e.g. timeout), still running
+    # a memory warning logged at start-up does not make a later failure an out of memory
+    (_fail(), "W failed to allocate 512.00 MiB of pinned memory\n", "error"),
+], ids=["died", "oom-500", "500", "no-answer", "startup-warning"])
+def test_long_request_failures(monkeypatch, tmp_path, answer, startup, expected):
+    server_cls = _fake_server_class(startup_extra=startup)
+    pts, _, _ = _long_curve(monkeypatch, tmp_path, answer, server_cls=server_cls)
+    assert (pts[0].status, pts[0].long_status, pts[0].long_tokens) == ("ok", expected, None)
+
+
+@pytest.mark.parametrize("body, expected", [
+    ({"truncated": True, "tokens_evaluated": 2049}, "error"),
+    ({"truncated": False, "tokens_evaluated": 2049 + 17}, "error"),   # outside ±16
+    ({"truncated": False, "tokens_evaluated": 2049 - 16}, "ok"),      # at the edge
+    ({"truncated": False}, "error"),                                  # no token count
+    (["not", "an", "object"], "error"),
+])
+def test_long_request_truncated_is_error(monkeypatch, tmp_path, body, expected):
+    pts, _, _ = _long_curve(monkeypatch, tmp_path, lambda server, b: _JsonResponse(body),
+                            _row(0, 6000))
+    assert (pts[0].status, pts[0].long_status, pts[0].peak_mib) == ("ok", expected, 6000)
+
+
+def test_long_request_kv_recheck(monkeypatch, tmp_path):
+    # the FlashAttention fallback warning first logged while the long document is processed
+    def answer(server, body):
+        server.log += FALLBACK_LINE
+        return _answer()(server, body)
+
+    pts, _, _ = _long_curve(monkeypatch, tmp_path, answer, _row(0, 6000))
+    assert (pts[0].status, pts[0].long_status, pts[0].peak_mib) == ("ok", "kv_mismatch", 6000)
+
+
+def test_no_long_request_when_load_failed(monkeypatch, tmp_path):
+    # out of memory at start (6144); no prompt for 10240
+    server_cls = _fake_server_class(fail={6144: ServerOOM("out of memory")})
+    long_prompts = {4096: ("p4096", 2049), 6144: ("p6144", 4097)}
+    pts, posts, _ = _long_curve(monkeypatch, tmp_path, _answer(), server_cls=server_cls,
+                                ctxs=(4096, 6144, 10240), long_prompts=long_prompts,
+                                readings=(1000, 3000, 3000, 3000, 5200,     # 4096 + long request
+                                          1000,                             # 6144: idle only
+                                          1000, 3000, 3000, 3000))          # 10240: no request
+    assert [(p.ctx, p.status, p.long_status, p.peak_mib) for p in pts] == [
+        (4096, "ok", "ok", 5200), (6144, "oom", None, None), (10240, "ok", None, None)]
+    assert [body["prompt"] for _, body, _ in posts] == ["Hello", "p4096", "Hello"]
+    # K/V types differ at start: no long request either
+    pts, posts, _ = _long_curve(monkeypatch, tmp_path, _answer(),
+                                server_cls=_fake_server_class(log_types=("f16", "f16")),
+                                kvs=(KVSpec("q4_0", "q4_0"),), readings=(1000, 3000, 3000, 3000))
+    assert (pts[0].status, pts[0].long_status) == ("kv_mismatch", None)
+    assert [body["prompt"] for _, body, _ in posts] == ["Hello"]
+
+
+def test_long_request_default_sampler(monkeypatch, tmp_path):
+    made = []
+
+    class Sampler:      # GpuSampler: rows of GPU 2 only
+        def __init__(self, out_csv, interval_ms=1000, kill_after_s=5.0, gpus=()):
+            made.append((Path(out_csv), interval_ms, tuple(gpus)))
+            self.out_csv = Path(out_csv)
+
+        def __enter__(self):
+            self.out_csv.parent.mkdir(parents=True, exist_ok=True)
+            self.out_csv.write_text(_row(2, 8000))
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+    monkeypatch.setattr(memory, "GpuSampler", Sampler)
+    monkeypatch.setattr(memory, "LlamaServer", _fake_server_class())
+    reads = []
+    monkeypatch.setattr(memory, "_used_mib",
+                        lambda indices=(0,): reads.append(tuple(indices)) or 1000)
+    args = (Path("bin"), "C1", Path("m.gguf"), (F16,), (4096,))
+    common = dict(feats=NO_FEATS, log_dir=tmp_path / "logs", sleep=NO_SLEEP, long_prompts=LONG,
+                  post=lambda url, json, timeout: _answer()(None, json))
+    (p,) = measure_memory_curve(*args, tmp_path / "a.jsonl", gpus=(2,), **common)
+    csv = tmp_path / "logs" / "C1_f16-f16_4096.gpu.csv"
+    assert made == [(csv, 200, (2,))]            # the curve GPU every PEAK_SAMPLE_MS
+    assert (p.peak_mib, p.long_status) == (8000, "ok") and set(reads) == {(2,)}
+    # no NVIDIA GPU (used_mib given: home sanity run): nothing sampled, and the file left by
+    # the earlier request is not read as this one's
+    (p,) = measure_memory_curve(*args, tmp_path / "b.jsonl", gpus=(2,), used_mib=lambda: 0,
+                                **common)
+    assert len(made) == 1 and (p.peak_mib, p.long_status) == (0, "ok")
+    with pytest.raises(ValueError, match="one GPU"):
+        measure_memory_curve(*args, tmp_path / "c.jsonl", gpus=(0, 1), **common)
 
 
 def _fake_smi_on_path(tmp_path: Path, monkeypatch) -> Path:

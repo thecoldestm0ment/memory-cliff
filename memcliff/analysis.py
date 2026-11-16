@@ -30,10 +30,15 @@ Data rules (preregistration section 6):
 - each experiment job's job_meta.json task sha256s must equal tasks/<model>/manifest.json,
   and each task file read must match its manifest entry; otherwise AnalysisError;
 - memory curves follow the same source rule with a run's memory/ folder as the job: a
-  condition with a kv_mismatch memory point, or a kv_mismatch status line in any
-  experiment job of the same run, loses its whole curve of that run (replaced only by a
-  re-measure run's curve of that condition); only memory/<combo>.jsonl of config.COMBOS is
-  read; then only status == "ok" points enter fits and H6 ratios;
+  condition with a kv_mismatch memory point (status or long_status "kv_mismatch"), or a
+  kv_mismatch status line in any experiment job of the same run, loses its whole curve of
+  that run (replaced only by a re-measure run's curve of that condition); only
+  memory/<combo>.jsonl of config.COMBOS is read; then only points with status == "ok" and
+  long_status == "ok" (the server started and its real long request was processed, design
+  12-B) enter fits and H6 ratios, with the memory used = peak_mib - idle_mib (points
+  written before the long request have long_status null and enter neither). A fit length
+  outside the ctx range of the points fitted is flagged "extrapolated". Points that
+  started but whose long request ran out of memory are listed as long_oom;
 - shared_gpu (status lines, memory points) is true, false or null = unknown (no
   nvidia-smi); a combined value is true if any part is, else null if any part is unknown.
   Fit lengths, H5 rows and H6 ratios carry the combined value of the points they use;
@@ -617,9 +622,10 @@ def _check_replacement(primary: str, primary_recs: list[dict], repl: str,
 def _select_memory(per_run: Sequence[tuple[str, list[MemPoint], set]]) -> tuple[list[MemPoint], dict]:
     """Memory points under the trial rule (_choose_sources), unit (combo, kv) of a run's
     memory/ folder. A condition counts as kv_mismatch in a run if its memory curve there has
-    a kv_mismatch point or an experiment status line of that run says kv_mismatch. A
-    condition known only from such a status line is present too, so a re-measured curve
-    replaces it even when the primary run has no point of it.
+    a kv_mismatch point (at start-up, status, or after its long request, long_status) or an
+    experiment status line of that run says kv_mismatch. A condition known only from such a
+    status line is present too, so a re-measured curve replaces it even when the primary run
+    has no point of it.
     per_run: (run_id, points, status-line kv_mismatch conditions), primary first.
     Returns (points used, {"kv_mismatch": rows, "ignored_remeasure": rows})."""
     ids = [rid for rid, _, _ in per_run]
@@ -627,7 +633,8 @@ def _select_memory(per_run: Sequence[tuple[str, list[MemPoint], set]]) -> tuple[
     by_status = {rid: set(mm) for rid, _, mm in per_run}
     present = {rid: {(p.combo_id, p.kv) for p in pts} | by_status[rid]
                for rid, pts in points.items()}
-    by_point = {rid: {(p.combo_id, p.kv) for p in pts if p.status == "kv_mismatch"}
+    by_point = {rid: {(p.combo_id, p.kv) for p in pts
+                      if "kv_mismatch" in (p.status, p.long_status)}
                 for rid, pts in points.items()}
     sources, replacements, unused = _choose_sources(
         ids, present, {rid: by_point[rid] | by_status[rid] for rid in ids})
@@ -711,7 +718,7 @@ def load_memory_points(run_dirs: Sequence[Path]) -> list[MemPoint]:
     """Memory points under the trial rule: from the primary run, except kv_mismatch
     conditions (a kv_mismatch memory point or experiment status line in that run), which
     come from the latest re-measure run that holds them without kv_mismatch, or are left
-    out. Fits and H6 still use only status "ok" points."""
+    out. Fits and H6 still use only points with status and long_status "ok" (_ok)."""
     runs = [Path(p) for p in run_dirs]
     for p in runs:
         if not p.is_dir():
@@ -1218,34 +1225,48 @@ def answer_confidence(df: pd.DataFrame) -> pd.DataFrame:
 
 # ---------------------------------------------------------------- memory (H5, H6)
 def _ok(points: Iterable[MemPoint]) -> list[MemPoint]:
-    return [p for p in points if p.status == "ok"]
+    """The points that enter fits and H6 ratios (preregistration 3-5, 3-6): the server
+    started (status "ok") and the real long request of that ctx was processed (long_status
+    "ok"; null in files written before it)."""
+    return [p for p in points if p.status == "ok" and p.long_status == "ok"]
 
 
 def fit_line(points: Sequence[MemPoint]) -> tuple[Fraction, Fraction]:
-    """Exact least-squares line used_mib = intercept + slope * ctx through the status "ok"
-    points of one (combo, kv) condition, with used_mib = loaded_mib - idle_mib."""
+    """Exact least-squares line used_mib = intercept + slope * ctx through the _ok points of
+    one (combo, kv) condition, with used_mib = peak_mib - idle_mib (the peak while the long
+    request's document was processed)."""
     ok = _ok(points)
     conds = {(p.combo_id, p.kv) for p in ok}
     if len(conds) > 1:
         raise ValueError(f"points of several conditions: {sorted(conds)}")
     if len({p.ctx for p in ok}) < 2:
-        raise ValueError("a line needs status-ok points at two or more ctx sizes")
+        raise ValueError("a line needs points at two or more ctx sizes whose server started "
+                         "and whose long request was processed (status and long_status ok)")
     xs = [Fraction(p.ctx) for p in ok]
-    ys = [Fraction(p.loaded_mib) - Fraction(p.idle_mib) for p in ok]
+    ys = [Fraction(p.peak_mib) - Fraction(p.idle_mib) for p in ok]
     mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
     slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
     return slope, my - slope * mx
 
 
-def fit_length(points: Sequence[MemPoint], gpu_gib: float, reserve_gib: float) -> int:
-    """Server ctx at which the fitted line reaches (gpu_gib - reserve_gib) x 1024 MiB,
-    rounded down to a multiple of 1024 and clipped to 0..CTX_SIZE (preregistration 3-5)."""
+def fit_length_detail(points: Sequence[MemPoint], gpu_gib: float,
+                      reserve_gib: float) -> tuple[int, bool]:
+    """(ctx, extrapolated): the server ctx at which the fitted line reaches (gpu_gib -
+    reserve_gib) x 1024 MiB, rounded down to a multiple of 1024 and clipped to 0..CTX_SIZE
+    (preregistration 3-5); extrapolated is True when that ctx lies outside [smallest,
+    largest] ctx of the points fitted (e.g. 24 GiB from a curve measured on a 16 GB card)."""
     slope, intercept = fit_line(points)
     if slope <= 0:
         raise ValueError(f"memory does not grow with ctx (slope {float(slope):.6f} MiB/token)")
     target = (Fraction(gpu_gib) - Fraction(reserve_gib)) * 1024
-    ctx = math.floor((target - intercept) / slope / 1024) * 1024
-    return int(min(max(ctx, 0), CTX_SIZE))
+    ctx = int(min(max(math.floor((target - intercept) / slope / 1024) * 1024, 0), CTX_SIZE))
+    measured = [p.ctx for p in _ok(points)]
+    return ctx, not min(measured) <= ctx <= max(measured)
+
+
+def fit_length(points: Sequence[MemPoint], gpu_gib: float, reserve_gib: float) -> int:
+    """The ctx of fit_length_detail, without its extrapolation flag."""
+    return fit_length_detail(points, gpu_gib, reserve_gib)[0]
 
 
 def fit_doc_length(ctx: int) -> int:
@@ -1267,11 +1288,12 @@ def _h6_parts(points: Sequence[MemPoint], kv_label: str, ctx: int) -> tuple[floa
     base = [p for p in ok if p.kv == BASELINE_KV]
     cond = [p for p in ok if p.kv == kv_label]
     if not base or not cond:
-        raise ValueError(f"no status-ok point for f16-f16 and {kv_label} at ctx {ctx}")
+        raise ValueError(f"no point with status and long_status ok for f16-f16 and {kv_label} "
+                         f"at ctx {ctx}")
     combos = {p.combo_id for p in base + cond}
     if len(combos) > 1:
         raise ValueError(f"points of several combos: {sorted(combos)}")
-    used = lambda pts: float(np.mean([p.loaded_mib - p.idle_mib for p in pts]))
+    used = lambda pts: float(np.mean([p.peak_mib - p.idle_mib for p in pts]))
     actual = used(base) - used(cond)
     theory = float(np.mean([p.kv_mib for p in base])) * (1 - theory_ratio(kv_label))
     if theory <= 0:
@@ -1281,7 +1303,8 @@ def _h6_parts(points: Sequence[MemPoint], kv_label: str, ctx: int) -> tuple[floa
 
 def h6_ratio(points: Sequence[MemPoint], kv_label: str, ctx: int) -> float:
     """(Actual GPU memory saved vs f16-f16) / (theoretical KV-cache saving) at one ctx of one
-    combo: actual = used(f16) - used(kv), theory = kv_mib(f16) x (1 - theory_ratio(kv))."""
+    combo: actual = used(f16) - used(kv) with used = peak_mib - idle_mib of the _ok points,
+    theory = kv_mib(f16) x (1 - theory_ratio(kv))."""
     actual, theory = _h6_parts(points, kv_label, ctx)
     return actual / theory
 
@@ -1425,7 +1448,8 @@ def _failure_sections(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict], list[
 def _memory_sections(mem: list[MemPoint], curve_map: dict, details: dict) -> dict:
     """Fit lengths for GPU_SIZES_GIB x RESERVES_GIB, the H5 table and H6 ratios. Each of
     these rows carries shared_gpu over the memory points it was computed from (_shared_any:
-    true if any point had other GPU processes, null if unknown)."""
+    true if any point had other GPU processes, null if unknown); fit and H5 rows carry
+    "extrapolated" (fit_length_detail)."""
     by_cond: dict[Cond, list[MemPoint]] = {}
     for p in mem:
         by_cond.setdefault((p.combo_id, p.kv), []).append(p)
@@ -1441,9 +1465,10 @@ def _memory_sections(mem: list[MemPoint], curve_map: dict, details: dict) -> dic
         shared = _shared_any(p.shared_gpu for p in _ok(pts))
         for g in GPU_SIZES_GIB:
             for r in RESERVES_GIB:
-                ctx = fit_length(pts, g, r)
+                ctx, extrapolated = fit_length_detail(pts, g, r)
                 fits.append({"combo": combo, "kv": kv, "gpu_gib": g, "reserve_gib": r, "ctx": ctx,
-                             "doc_length": fit_doc_length(ctx), "n_points": len(_ok(pts)),
+                             "doc_length": fit_doc_length(ctx), "extrapolated": extrapolated,
+                             "n_points": len(_ok(pts)),
                              "slope_mib_per_token": slope, "intercept_mib": intercept,
                              "shared_gpu": shared, "source": COMPUTED, "exploratory": True})
     fit_of = {(f["combo"], f["kv"], f["gpu_gib"], f["reserve_gib"]): f for f in fits}
@@ -1458,6 +1483,7 @@ def _memory_sections(mem: list[MemPoint], curve_map: dict, details: dict) -> dic
                 rel = d["length"]
                 h5.append({"combo": combo, "scenario": sc, "kv": kv, "gpu_gib": g, "reserve_gib": r,
                            "fit_ctx": f["ctx"], "fit_doc_length": f["doc_length"],
+                           "extrapolated": f["extrapolated"],
                            "reliable_length": {"value": rel, "censored": d["censored"],
                                                "source": MEASURED},
                            "usable_length": min(f["doc_length"], rel or 0),
@@ -1526,6 +1552,7 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
                  for r in _records(exploratory_tests(df, oom))]
     shapes, shape_rows, h7 = _failure_sections(df)
     mem, mem_report = runs.memory()
+    fitted = _ok(mem)               # the points fits and H6 use; the others are listed
     ms = _memory_sections(mem, cs["curve_map"], cs["details"])
     flag_shared = lambda rows: [{**r, "shared_gpu": shared.get((r["combo"], r["kv"])),
                                  "source": MEASURED, "exploratory": True} for r in rows]
@@ -1589,8 +1616,14 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
                    "ignored_remeasure": mem_report["ignored_remeasure"],
                    "fit_unavailable": ms["fit_unavailable"],
                    "excluded_points": [{"combo": p.combo_id, "kv": p.kv, "ctx": p.ctx,
-                                        "status": p.status, "source": MEASURED}
-                                       for p in mem if p.status != "ok"]},
+                                        "status": p.status, "long_status": p.long_status,
+                                        "source": MEASURED}
+                                       for p in mem if p not in fitted],
+                   # the server starts at this ctx, but cannot process a document that long
+                   "long_oom": [{"combo": p.combo_id, "kv": p.kv, "ctx": p.ctx,
+                                 "length": fit_doc_length(p.ctx), "shared_gpu": p.shared_gpu,
+                                 "source": MEASURED}
+                                for p in mem if p.status == "ok" and p.long_status == "oom"]},
         "speed": {"overall": flag_shared(_speed_overall(df)),
                   "by_length": flag_shared(_records(speed_table(df)))},
         "failure_shapes": shape_rows,

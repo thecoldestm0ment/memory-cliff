@@ -5,7 +5,9 @@ run; `read_gpu_csv` reads such a log (counting rows cut off when the sampler sto
 `gpu_peaks` sums it up per GPU. `measure_memory_curve` starts llama-server at
 several max-context sizes per KV condition and records GPU memory before/after loading
 plus the KV and compute buffer sizes from the server log (device compute buffers in
-`compute_mib`, host ones in `host_compute_mib`).
+`compute_mib`, host ones in `host_compute_mib`); then it sends one real long request and
+records the peak GPU memory while that document is processed (design 12-B: the peak, not
+the memory after loading, decides whether a document fits).
 
 GPUs are named by the numbers nvidia-smi shows (`index`, PCI bus order). Given the
 selected GPUs, memory readings, the sampler and the check for other processes cover only
@@ -21,13 +23,14 @@ import shutil
 import signal
 import subprocess
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import IO, Callable, Iterable, Sequence
+from typing import IO, Callable, ContextManager, Iterable, Mapping, Sequence
 
 import requests
 
-from memcliff.config import KVSpec
+from memcliff.config import MEMORY_LONG_N_PREDICT, PEAK_SAMPLE_MS, KVSpec
 from memcliff.server import (
     KVMismatch,
     LlamaServer,
@@ -36,12 +39,14 @@ from memcliff.server import (
     ServerFeatures,
     ServerOOM,
     ServerStartError,
+    _is_oom,
     check_kv,
     parse_server_log,
     probe_features,
     server_command,
     server_env,
 )
+from memcliff.tasks import PROMPT_TOLERANCE
 
 SMI = "nvidia-smi"
 GPU_QUERY = "--query-gpu=timestamp,index,memory.used,memory.total,utilization.gpu"
@@ -69,8 +74,14 @@ class MemPoint:
     compute_mib: float  # device (GPU) compute buffers from the server log
     status: str        # "ok" | "kv_mismatch" | "oom" | "error"
     host_compute_mib: float | None = None   # host compute buffers (CUDA_Host, CPU); None: older file
-    # other GPU processes right before this point: True / False, None = unknown. Keep last.
+    # other GPU processes right before this point: True / False, None = unknown
     shared_gpu: bool | None = None
+    # The point's real long request (design 12-B); all None without one (the server did not
+    # start, no prompt for this ctx, or a file written before it). Keep these last.
+    peak_mib: int | None = None       # GPU used at most during the request and right after it
+    long_status: str | None = None    # "ok" | "oom" | "error" | "kv_mismatch"
+    long_tokens: int | None = None    # tokens_evaluated of its answer
+    long_seconds: float | None = None  # wall time of the request
 
 
 def _data_lines(text: str) -> list[str]:
@@ -317,6 +328,61 @@ def _warm_and_read(server: LlamaServer, info: LogInfo, kv: KVSpec, port: int,
     return max(readings), info, status
 
 
+LONG_TIMEOUT_S = 1800      # the long request of a point (as for a trial, runner.run_condition)
+
+
+def _sampled_mib(path: Path, gpu: int) -> list[int]:
+    """Used MiB of GPU `gpu` in a GpuSampler file, read with read_gpu_csv (rows cut off when
+    the sampler stopped are left out); [] without the file (no sampler) or a row of `gpu`."""
+    if not path.is_file():
+        return []
+    samples, _bad = read_gpu_csv(path)
+    return [s.used_mib for s in samples if s.gpu_index == gpu]
+
+
+def _long_request(server: LlamaServer, kv: KVSpec, port: int, prompt: str, prompt_tokens: int,
+                  post: Callable, read_used: Callable[[], int],
+                  sampler: Callable[[Path], ContextManager], csv_path: Path,
+                  gpu: int) -> tuple[int, str, int | None, float]:
+    """Send one real long request while `sampler` records `csv_path`, then read GPU memory
+    once; returns (peak_mib, long_status, long_tokens, long_seconds) as measure_memory_curve
+    describes them."""
+    body = {"prompt": prompt, "n_predict": MEMORY_LONG_N_PREDICT, "temperature": 0.0,
+            "cache_prompt": False}
+    started = len(server.read_log())
+    csv_path.unlink(missing_ok=True)        # only rows written during this request count
+    failed, answer = False, None
+    with sampler(csv_path):
+        t0 = time.monotonic()
+        try:
+            resp = post(f"http://127.0.0.1:{port}/completion", json=body, timeout=LONG_TIMEOUT_S)
+            resp.raise_for_status()
+        except requests.RequestException:
+            failed = True
+        else:
+            try:
+                answer = resp.json()
+            except ValueError:
+                answer = None
+        seconds = round(time.monotonic() - t0, 1)     # the request alone, not the sampler
+    peak = max([read_used(), *_sampled_mib(csv_path, gpu)])
+    if failed:
+        oom = _is_oom(server.read_log()[started:]) or server.exited()
+        return peak, "oom" if oom else "error", None, seconds
+    answer = answer if isinstance(answer, dict) else {}
+    tokens = answer.get("tokens_evaluated")
+    tokens = tokens if isinstance(tokens, int) else None
+    try:
+        status = _kv_status(parse_server_log(server.read_log()), kv)
+    except LogParseError:
+        status = "error"
+    valid = (not answer.get("truncated") and tokens is not None
+             and abs(tokens - prompt_tokens) <= PROMPT_TOLERANCE)
+    if status == "ok" and not valid:
+        status = "error"
+    return peak, status, tokens, seconds
+
+
 def _shared_now(gpu_procs: Callable[[], Sequence | None] | None) -> bool | None:
     if gpu_procs is None:
         return None
@@ -332,7 +398,10 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
                          used_mib: Callable[[], int] | None = None,
                          gpu_procs: Callable[[], Sequence | None] | None = None,
                          gpus: tuple[int, ...] = (0,),
-                         uuids: Sequence[str] = ()) -> list[MemPoint]:
+                         uuids: Sequence[str] = (),
+                         long_prompts: Mapping[int, tuple[str, int]] | None = None,
+                         sampler: Callable[[Path], ContextManager[GpuSampler]] | None = None
+                         ) -> list[MemPoint]:
     """Start the server for each kv × ctx and record GPU memory; appends JSON lines to out_path.
 
     Status: "ok"; "kv_mismatch" (K/V types differ from `kv` or a fallback warning was logged,
@@ -340,18 +409,41 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
     configuration llama.cpp actually used); "oom"; "error" (start failure, unparsable log or
     failed warm-up request — MiB values 0.0, loaded_mib = idle_mib).
 
+    The long request (design 12-B): at a point with status "ok" whose ctx has a prompt in
+    `long_prompts` (ctx -> (prompt, prompt_tokens)), after the loaded readings the sampler
+    records <log_dir>/<combo>_<kv>_<ctx>.gpu.csv while one /completion of that prompt
+    (n_predict MEMORY_LONG_N_PREDICT, temperature 0, cache_prompt false) runs; then GPU
+    memory is read once more. peak_mib is the larger of that reading and the largest sampled
+    row of the curve GPU (read_gpu_csv; without such a row, e.g. no sampler, the reading
+    alone). long_status: "ok" (2xx, not truncated, tokens_evaluated within prompt_tokens ±
+    PROMPT_TOLERANCE); "oom" (the request failed and the server log written since it was
+    sent has an out-of-memory message, or the server process has ended); "kv_mismatch" (it
+    was answered, but the K/V re-check of the log fails, e.g. a fallback warning first logged
+    at the long batch); "error" otherwise. long_tokens is the answer's tokens_evaluated,
+    long_seconds the request's wall time. The point's status is not changed; without a long
+    request the four fields are None.
+    `sampler` (path -> context manager recording GPU memory to path) defaults to
+    GpuSampler(path, PEAK_SAMPLE_MS, gpus), or to no sampling when `used_mib` is given.
+
     `gpus` is the GPU the curve is measured on (design 12-A: one GPU, default GPU 0):
     llama-server sees only it (server_env; by its uuid when `uuids` gives it, design 12-B)
-    and the readings are its memory alone.
+    and the readings are its memory alone. ValueError for `long_prompts` with other than
+    one GPU.
     `used_mib` replaces the nvidia-smi GPU-memory reading; only for sanity runs on a
     machine without an NVIDIA GPU (the MiB columns are then meaningless).
     `gpu_procs` lists the other GPU processes (None: unknown); it is called right before
     each point and sets the point's shared_gpu. Without it every shared_gpu is None.
     """
+    gpus = tuple(gpus)
+    long_prompts = dict(long_prompts or {})
+    if long_prompts and len(gpus) != 1:
+        raise ValueError(f"the long request's peak is read on one GPU, not on GPUs {gpus}")
     if feats is None:
         feats = probe_features(binary)
-    gpus = tuple(gpus)
     read_used = used_mib if used_mib is not None else (lambda: _used_mib(gpus))
+    if sampler is None:
+        sampler = ((lambda path: nullcontext()) if used_mib is not None else
+                   (lambda path: GpuSampler(path, interval_ms=PEAK_SAMPLE_MS, gpus=gpus)))
     env = server_env(gpus=gpus, uuids=tuple(uuids))
     out_path = Path(out_path)
     log_dir = Path(log_dir) if log_dir is not None else out_path.parent / "memory_logs"
@@ -370,8 +462,16 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
                     info = server.start()
                     loaded, info, status = _warm_and_read(server, info, kv, port, post, sleep,
                                                           read_used)
+                    long: tuple = (None, None, None, None)
+                    if status == "ok" and ctx in long_prompts:
+                        prompt, prompt_tokens = long_prompts[ctx]
+                        long = _long_request(server, kv, port, prompt, prompt_tokens, post,
+                                             read_used, sampler,
+                                             log_dir / f"{combo}_{kv.label}_{ctx}.gpu.csv",
+                                             gpus[0])
                     point = MemPoint(combo, kv.label, ctx, idle, loaded, info.kv_mib,
-                                     info.compute_mib, status, info.host_compute_mib, shared)
+                                     info.compute_mib, status, info.host_compute_mib, shared,
+                                     *long)
                 except ServerOOM:
                     point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "oom", 0.0, shared)
                 except (ServerStartError, LogParseError, requests.RequestException):
