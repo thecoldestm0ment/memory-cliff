@@ -1,8 +1,11 @@
 """Experiment tasks: one prompt (document + question) per grid cell.
 
 Tasks are built once per model and replayed unchanged under every KV condition.
-The needle of a cell depends only on (scenario, depth_idx, rep), so it is the
-same at every length ("same board" principle).
+The needle of a cell depends only on (scenario, depth_idx, rep), and so does the
+start of its document (essay, or log line, `haystack.slot_start(depth_idx, rep,
+number of sources)`): a slot (depth_idx, rep) has the same answer and reads the same
+text from the same place at every length ("same board" principle), while the 25 slots
+start at different places of the corpus.
 """
 from __future__ import annotations
 
@@ -14,7 +17,7 @@ from pathlib import Path
 from typing import Callable
 
 from memcliff.config import DEPTHS, LENGTHS, REPS, Scenario
-from memcliff.haystack import _CLOSE_ENOUGH, _MAX_MEASURES, Haystack
+from memcliff.haystack import _CLOSE_ENOUGH, _MAX_MEASURES, Haystack, slot_start
 from memcliff.needles import Needle, make_needle, make_phrase_needle
 from memcliff.special_docs import (
     LogUsage, build_log_document, build_lookalike_document, make_log_needle,
@@ -70,13 +73,14 @@ def _fit_prompt(build_body: BodyBuilder, question: str, length: int,
     return prompt, n, distractors
 
 
-def _body_builder(sc: Scenario, n: Needle, depth: float, rep: int, tok: Tokenizer,
+def _body_builder(sc: Scenario, n: Needle, depth: float, start: int, tok: Tokenizer,
                   essays: list[str], essay_hay: Haystack, log_lines: list[str] | None,
                   log_hay: Haystack | None) -> BodyBuilder:
+    """`start`: first essay (S4) or non-blank log line (S6) of the document."""
     if sc is Scenario.S4:
-        return lambda body: build_lookalike_document(essays, n, body, depth, rep, tok,
+        return lambda body: build_lookalike_document(essays, n, body, depth, start, tok,
                                                      hay=essay_hay)
-    return lambda body: (build_log_document(log_lines, n.sentence, body, depth, rep, tok,
+    return lambda body: (build_log_document(log_lines, n.sentence, body, depth, start, tok,
                                             hay=log_hay), ())
 
 
@@ -101,7 +105,9 @@ def build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str
 
     S4 documents come from `build_lookalike_document` (distractor values go to
     `Task.distractors`), S6 documents from `build_log_document` over `log_lines`
-    (required then; scanned once for users/IPs to avoid)."""
+    (required then; scanned once for users/IPs to avoid). The document of slot
+    (d, r) starts at essay `slot_start(d, r, len(essays))` (S1, S2, S3, S3c, S4) or at
+    non-blank log line `slot_start(d, r, non-blank lines)` (S6), at every length."""
     scenarios = tuple(Scenario(s) for s in scenarios)
     if Scenario.S6 in scenarios and log_lines is None:
         raise ValueError("S6 tasks need log_lines")
@@ -111,21 +117,23 @@ def build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str
         is_log = sc is Scenario.S6
         used = scan_log(log_lines) if is_log else None
         log_hay = Haystack.from_lines(log_lines, tok) if is_log else None
+        n_sources = len((log_hay if is_log else essay_hay).sources)
         needles = {(d, r): _needle(sc, d, r, tok, used)
                    for d in range(len(DEPTHS)) for r in range(reps)}
         for length in lengths:
             for d, depth in enumerate(DEPTHS):
                 for r in range(reps):
                     n = needles[d, r]
+                    start = slot_start(d, r, n_sources)
                     if sc in (Scenario.S4, Scenario.S6):
-                        build_body = _body_builder(sc, n, depth, r, tok, essays, essay_hay,
-                                                   log_lines, log_hay)
+                        build_body = _body_builder(sc, n, depth, start, tok, essays,
+                                                   essay_hay, log_lines, log_hay)
                         prompt, n_tokens, distractors = _fit_prompt(
                             build_body, n.question, length, tok)
                     else:
                         distractors = ()
                         prompt, n_tokens = essay_hay.build(
-                            n.sentence, length, depth, r,
+                            n.sentence, length, depth, start,
                             wrap=lambda doc, q=n.question: make_prompt(doc, q, tok))
                     if abs(n_tokens - length) > PROMPT_TOLERANCE:
                         raise ValueError(

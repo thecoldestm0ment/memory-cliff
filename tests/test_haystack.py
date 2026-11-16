@@ -1,5 +1,6 @@
 from conftest import WhitespaceTokenizer
-from memcliff.haystack import build_document, load_corpus
+from memcliff.config import DEPTHS, REPS
+from memcliff.haystack import build_document, load_corpus, slot_start
 
 
 def test_document_length_and_position(essays, tok):
@@ -23,12 +24,22 @@ def test_needle_appears_once_at_each_depth(essays, tok):
         assert abs(pos - depth) <= 0.05
 
 
-def test_document_starts_at_essay_rep(essays, tok):
+def test_document_starts_at_source_start(essays, tok):
     doc = build_document(essays, "NEEDLE X.", 500, 1.0, 2, tok)
     assert doc.startswith(essays[2][:40])
-    # rep beyond the number of essays wraps around
+    # a start beyond the number of essays wraps around
     doc = build_document(essays, "NEEDLE X.", 500, 1.0, len(essays) + 1, tok)
     assert doc.startswith(essays[1][:40])
+
+
+def test_slot_start_distinct_and_spread():
+    # 49 essays: the 25 slots (depth_idx * REPS + rep) start at 25 different essays, in
+    # slot order, spread over the whole corpus (not the first 25 essays)
+    starts = [slot_start(d, r, 49) for d in range(len(DEPTHS)) for r in range(REPS)]
+    assert len(set(starts)) == 25
+    assert starts[0] == 0 and starts == sorted(starts) and starts[-1] == 47
+    assert starts == [s * 49 // 25 for s in range(25)]
+    assert slot_start(1, 2, 49) == 13 and slot_start(0, 2, 49) == 3
 
 
 def test_document_deterministic(essays):

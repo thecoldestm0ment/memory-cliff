@@ -1,9 +1,11 @@
 import math
+import re
 
 import pytest
 
 from conftest import WhitespaceTokenizer
 from memcliff.config import Scenario
+from memcliff.haystack import slot_start
 from memcliff.needles import make_needle
 from memcliff.tasks import Task, build_tasks, make_prompt, read_tasks, write_tasks
 
@@ -15,6 +17,27 @@ def test_same_slot_same_answer_across_lengths(essays, tok):
     a = {t.answer for t in ts if t.depth_idx == 2 and t.rep == 1}
     assert len(a) == 1
     assert {t.length for t in ts if t.depth_idx == 2 and t.rep == 1} == {512, 1024}
+
+
+def test_same_slot_same_start_across_lengths(tok):
+    # 49 numbered essays: a slot (depth_idx, rep) reads the same essays at every length
+    # ("same board"), and different slots start at different essays
+    essays = [f"Essay {i} opens here. " + "It has a few ordinary words in it. " * 20
+              for i in range(49)]
+    ts = build_tasks("m", (Scenario.S1,), essays, tok, lengths=(2048, 8192), reps=3)
+    by = {(t.length, t.depth_idx, t.rep): t for t in ts}
+    assert slot_start(1, 2, 49) == 13
+    for n in (2048, 8192):
+        assert by[(n, 1, 2)].prompt.startswith("<user>Essay 13 opens here.")
+    assert by[(2048, 1, 2)].prompt[:400] == by[(8192, 1, 2)].prompt[:400]
+    # (0, 2) is slot 2: the needle (depth 0) first, then essay 3
+    needle = make_needle(Scenario.S1, 0, 2)
+    for n in (2048, 8192):
+        assert by[(n, 0, 2)].prompt.startswith(f"<user>{needle.sentence} Essay 3 opens here.")
+    first = {(d, r): int(re.search(r"Essay (\d+) opens here", by[(2048, d, r)].prompt).group(1))
+             for d in range(5) for r in range(3)}
+    assert first == {(d, r): slot_start(d, r, 49) for d in range(5) for r in range(3)}
+    assert len(set(first.values())) == 15
 
 
 def test_prompt_tokens_near_length(essays, tok):

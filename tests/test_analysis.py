@@ -2,23 +2,27 @@
 from __future__ import annotations
 
 import csv
+import itertools
 import json
 import math
+import random
 from fractions import Fraction
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from memcliff.analysis import (
-    AnalysisError, agresti_min_ci, analyze_run, confirmatory_tests, failure_shapes,
-    find_cliff, fit_doc_length, fit_length, fit_length_detail, fit_line, h6_ratio, holm,
-    load_all, load_memory_points, load_results,
-    mcnemar_exact, onset_length, oom_cells, paired_compare, reliable_detail, reliable_length,
-    reproducibility, success_by_depth, success_table, wilson,
+    CONFIRMATORY, AnalysisError, Comparison, InteractionComparison, agresti_min_ci, analyze_run,
+    confirmatory_tests, exploratory_comparisons, exploratory_tests, failure_shapes, find_cliff,
+    fit_doc_length, fit_length, fit_length_detail, fit_line, h6_ratio, holm, load_all,
+    load_memory_points, load_results, mcnemar_exact, onset_length, oom_cells, paired_compare,
+    reliable_detail, reliable_length, reproducibility, run_comparison, run_interaction,
+    sign_flip_p, slot_bootstrap_ci, success_by_depth, success_table, wilson,
 )
 from memcliff.cli import main
-from memcliff.config import COMBOS, DEPTHS, LENGTHS, REPS, Scenario, trial_key
+from memcliff.config import COMBOS, DEPTHS, LENGTHS, REPS, SEED, Scenario, trial_key
 from memcliff.memory import MemPoint
 from memcliff.tasks import Task, task_key, write_tasks
 
@@ -121,9 +125,11 @@ def test_find_cliff_threshold_and_oom_pairs():
 
 
 # ---------------------------------------------------------------- in-memory frames
-def frame(conds, wrong=lambda *k: False, skip=lambda *k: False, reduced=lambda *k: False):
+def frame(conds, wrong=lambda *k: False, skip=lambda *k: False, reduced=lambda *k: False,
+          ctx=None):
     """Valid-trial frame for (combo, kv, scenario) conditions over the full grid;
-    `wrong`/`skip`/`reduced` take (combo, kv, scenario, length, depth_idx, rep)."""
+    `wrong`/`skip`/`reduced`/`ctx` take (combo, kv, scenario, length, depth_idx, rep).
+    Without `ctx` the frame has no ctx column (no same-ctx check)."""
     rows = []
     for combo, kv, sc in conds:
         for n, d, r in ALL_CELLS:
@@ -131,7 +137,8 @@ def frame(conds, wrong=lambda *k: False, skip=lambda *k: False, reduced=lambda *
             if skip(*key):
                 continue
             rows.append({"combo": combo, "kv": kv, "scenario": sc, "length": n, "depth_idx": d,
-                         "rep": r, "correct": not wrong(*key), "reduced_ctx": reduced(*key)})
+                         "rep": r, "correct": not wrong(*key), "reduced_ctx": reduced(*key),
+                         **({"ctx": ctx(*key)} if ctx else {})})
     return pd.DataFrame(rows)
 
 
@@ -172,33 +179,47 @@ def confirmatory_world():
     def skip(combo, kv, sc, n, d, r):
         return (kv == F16 and n == 129024) or (kv, sc, n, d, r) == (Q4, "S3", 2048, 1, 1)
 
-    conds = ([("C1", F16, sc) for sc in BASIC] + [("C1", Q4, sc) for sc in BASIC + ("S3c",)]
+    conds = ([("C1", F16, sc) for sc in BASIC + ("S3c",)]
+             + [("C1", Q4, sc) for sc in BASIC + ("S3c",)]
              + [("C1", KONLY, "S3"), ("C1", VONLY, "S3")])
     return frame(conds, wrong, skip), {("C1", F16, 129024)}
 
 
-def test_confirmatory_h2_pairs_pooled_over_s1_s3():
+SLOT_P_ALL_SAME_SIGN = 2 / 2 ** 25      # every one of the 25 slot sums has the same sign
+
+
+def test_confirmatory_h2_slot_test_pooled_over_s1_s3():
     df, oom = confirmatory_world()
     t = confirmatory_tests(df, oom).set_index("hypothesis")
     h2 = t.loc["H2"]
     # 600 expected; f16 at 129024 is out of memory (3 x 25 pairs), q4 S3 2048/1/1 invalid
     assert (h2.n_expected, h2.n_pairs, h2.n_dropped) == (600, 524, 76)
-    assert (h2.dropped_oom, h2.dropped_invalid_or_missing) == (75, 1)
+    assert (h2.dropped_oom, h2.dropped_invalid_or_missing, h2.dropped_ctx_mismatch) == (75, 1, 0)
     # b: q4 only right = S2 2048/0/0; c: f16 only right = q4 S1 at 98304 (25) + S3 at 65536, 98304 (50)
     assert (h2.b, h2.c) == (1, 75)
     assert h2["diff"] == pytest.approx(-74 / 524)
-    assert h2.p == pytest.approx(mcnemar_exact(1, 75))
+    assert h2.p_pairs_mcnemar == pytest.approx(mcnemar_exact(1, 75))     # reference only
+    # slot sums (q4 - f16): -3 in every slot, slot (0, 0) -3 + 1 = -2: all negative
+    assert h2.n_slots == 25 and h2.p == pytest.approx(SLOT_P_ALL_SAME_SIGN)
+    slot_n = [21] * 25
+    slot_n[1 * REPS + 1] = 20                       # slot (1, 1) lost its invalid pair
+    assert (h2.diff_ci_low, h2.diff_ci_high) == slot_bootstrap_ci([-2] + [-3] * 24, slot_n)
+    assert h2.diff_ci_low < h2["diff"] < h2.diff_ci_high < 0
     assert h2.direction_ok and h2.supported
 
 
-def test_confirmatory_h3_pairs_s3c_with_s3_of_same_slot():
+def test_confirmatory_h3_interaction_counts():
     df, oom = confirmatory_world()
     h3 = confirmatory_tests(df, oom).set_index("hypothesis").loc["H3"]
-    assert (h3.n_expected, h3.n_pairs, h3.dropped_invalid_or_missing) == (200, 199, 1)
-    # b: S3c right, S3 wrong = 75 S3 failures at >= 65536 minus 5 S3c failures at 129024 depth 0
-    # c: S3 right, S3c wrong = 2048/4/0
-    assert (h3.b, h3.c) == (70, 1)
-    assert h3["diff"] == pytest.approx(69 / 199)
+    # quads (S3, S3c) x (f16, q4) per (length, depth, rep): f16 out of memory at 129024 (25),
+    # q4 S3 2048/1/1 invalid (1)
+    assert (h3.n_expected, h3.n_quads, h3.n_dropped) == (200, 174, 26)
+    assert (h3.dropped_oom, h3.dropped_invalid_or_missing, h3.dropped_ctx_mismatch) == (25, 1, 0)
+    # x = (S3 drop) - (S3c drop): +1 at 65536 and 98304 (50 quads), -1 at 2048/4/0 (S3c only)
+    assert h3.drop_x == pytest.approx(50 / 174) and h3.drop_y == pytest.approx(1 / 174)
+    assert h3["diff"] == pytest.approx(49 / 174)
+    # slot sums: +2 everywhere, slot (4, 0) +2 - 1 = +1: all positive
+    assert h3.n_slots == 25 and h3.p == pytest.approx(SLOT_P_ALL_SAME_SIGN)
     assert h3.direction_ok and h3.supported
 
 
@@ -208,41 +229,48 @@ def test_confirmatory_h4_k_only_vs_v_only_on_s3():
     assert (h4.n_expected, h4.n_pairs, h4.n_dropped) == (200, 200, 0)
     # b: K right, V wrong = 2048/0/0; c: V right, K wrong = 20 K failures minus 129024/2/0
     assert (h4.b, h4.c) == (1, 19)
-    assert h4.p == pytest.approx(42 / 2 ** 20)
+    assert h4.p_pairs_mcnemar == pytest.approx(42 / 2 ** 20)
     assert h4["diff"] == pytest.approx(-18 / 200)
-    assert h4.supported
+    # every K-only failure sits in the five slots of depth 2: slot sums +1 (0, 0), -3 (2, 0),
+    # -4 (2, 1..4); |S| >= 18 for 4 of the 2^6 sign vectors of the nonzero slots
+    assert h4.n_slots == 25 and h4.p == pytest.approx(4 / 64)
+    assert h4.direction_ok and not h4.supported
 
 
-def test_confirmatory_holm_over_the_three_tests():
+def test_confirmatory_rows_and_holm():
     df, oom = confirmatory_world()
     t = confirmatory_tests(df, oom)
     assert list(t.hypothesis) == ["H2", "H3", "H4"]
+    assert isinstance(CONFIRMATORY[1], InteractionComparison)
     assert list(t.n_expected) == [600, 200, 200] and t.evaluable.all()
     assert list(t.paired_by) == [["scenario", "length", "depth_idx", "rep"],
                                  ["length", "depth_idx", "rep"], ["length", "depth_idx", "rep"]]
     assert list(t.p_holm) == pytest.approx(holm(list(t.p)))
-    assert t.p_holm.iloc[2] == pytest.approx(42 / 2 ** 20)   # largest p, multiplied by 1
-    assert list(t.verdict) == ["supported"] * 3
+    assert list(t.p_holm) == pytest.approx([3 * SLOT_P_ALL_SAME_SIGN] * 2 + [4 / 64])
+    assert list(t.verdict) == ["supported", "supported", "not supported"]
 
 
 def test_confirmatory_wrong_direction_is_not_supported():
-    # V only fails 20 times, K only never: significant, but K only is better (against H4)
+    # V only fails at the three longest lengths in every slot, K only never: significant,
+    # but K only is better (against H4)
     def wrong(combo, kv, sc, n, d, r):
-        return kv == VONLY and d == 2 and n >= 32768
+        return kv == VONLY and n >= 65536
     df = frame([("C1", KONLY, "S3"), ("C1", VONLY, "S3")], wrong)
     h4 = confirmatory_tests(df).set_index("hypothesis").loc["H4"]
-    assert (h4.b, h4.c) == (20, 0)
+    assert (h4.b, h4.c) == (75, 0)
     assert h4.p_holm < 0.05
     assert not h4.direction_ok and not h4.supported and h4.verdict == "not supported"
     # no data for H2/H3: no pairs, not evaluable (not "not supported")
-    h2 = confirmatory_tests(df).set_index("hypothesis").loc["H2"]
+    t = confirmatory_tests(df).set_index("hypothesis")
+    h2, h3 = t.loc["H2"], t.loc["H3"]
     assert h2.n_pairs == 0 and h2.p == 1.0 and not h2.supported
     assert not h2.evaluable and h2.verdict == "not evaluable"
+    assert h3.n_quads == 0 and h3.p == 1.0 and h3.verdict == "not evaluable"
 
 
 def test_confirmatory_not_evaluable_below_half_of_the_pairs():
     # H2: 300 of 600 pairs at the first four lengths, minus one -> 299 < 300: not evaluable.
-    # H4: 100 of 200 pairs (exactly half) -> evaluable. H3: no S3c -> 0 pairs, not evaluable.
+    # H4: 100 of 200 pairs (exactly half) -> evaluable. H3: no S3c -> 0 quads, not evaluable.
     late = set(LENGTHS[4:])
 
     def skip(combo, kv, sc, n, d, r):
@@ -256,14 +284,174 @@ def test_confirmatory_not_evaluable_below_half_of_the_pairs():
     conds = ([("C1", F16, sc) for sc in BASIC] + [("C1", Q4, sc) for sc in BASIC]
              + [("C1", KONLY, "S3"), ("C1", VONLY, "S3")])
     t = confirmatory_tests(frame(conds, wrong, skip)).set_index("hypothesis")
-    assert (t.loc["H2"].n_pairs, t.loc["H3"].n_pairs, t.loc["H4"].n_pairs) == (299, 0, 100)
+    assert (t.loc["H2"].n_pairs, t.loc["H3"].n_quads, t.loc["H4"].n_pairs) == (299, 0, 100)
     assert list(t.evaluable) == [False, False, True]
     assert list(t.verdict) == ["not evaluable", "not evaluable", "supported"]
     assert t.loc["H2"].p_holm is None or math.isnan(t.loc["H2"].p_holm)
     assert not t.loc["H2"].supported and not t.loc["H3"].supported
     h4 = t.loc["H4"]
     assert (h4.b, h4.c) == (0, 40)
+    assert h4.p == pytest.approx(2 / 2 ** 10)       # ten slots (depth 0, 1) at -4 each
     assert h4.p_holm == pytest.approx(h4.p)        # Holm over the one evaluable test
+
+
+def test_h3_not_evaluable_below_half_of_the_quads():
+    # q4 S3c only at the first four lengths, minus one quad: 99 of 200 quads
+    def skip(combo, kv, sc, n, d, r):
+        return kv == Q4 and sc == "S3c" and (n in LENGTHS[4:] or (n, d, r) == (2048, 0, 0))
+    df = frame([("C1", kv, sc) for kv in (F16, Q4) for sc in ("S3", "S3c")],
+               wrong=lambda combo, kv, sc, n, d, r: kv == Q4 and sc == "S3", skip=skip)
+    h3 = confirmatory_tests(df).set_index("hypothesis").loc["H3"]
+    assert (h3.n_quads, h3.dropped_invalid_or_missing) == (99, 101)
+    assert not h3.evaluable and h3.verdict == "not evaluable"
+
+
+# ---------------------------------------------------------------- slot-level tests (12-B)
+def test_sign_flip_exact_small():
+    assert sign_flip_p([1, 1, 1]) == pytest.approx(0.25)
+    assert sign_flip_p([2, 1]) == pytest.approx(0.5)
+    assert sign_flip_p([]) == 1.0 and sign_flip_p([0, 0]) == 1.0
+    # signs and zero slots do not matter: |-3 - 1| = 4 is the extreme, 2 of 4 sign vectors
+    assert sign_flip_p([-3, -1, 0]) == sign_flip_p([3, 1]) == pytest.approx(0.5)
+
+
+def test_sign_flip_matches_enumeration():
+    for seed in (1, 2, 3):
+        rng = random.Random(seed)
+        d = [rng.randint(-24, 24) for _ in range(12)]
+        observed = abs(sum(d))
+        hits = sum(abs(sum(s * x for s, x in zip(signs, d))) >= observed
+                   for signs in itertools.product((1, -1), repeat=12))
+        assert sign_flip_p(d) == hits / 2 ** 12
+
+
+@pytest.mark.parametrize("b, c", [(6, 0), (5, 0), (7, 2), (3, 3), (0, 1), (12, 4)])
+def test_one_length_sign_flip_equals_mcnemar(b, c):
+    # preregistration 3-4: at one length each slot holds one pair, so the slot-level test
+    # and the exact McNemar over the 25 pairs give the same p
+    d = [1] * b + [-1] * c + [0] * (25 - b - c)
+    assert sign_flip_p(d) == pytest.approx(mcnemar_exact(b, c))
+
+
+def test_sign_flip_25_slots_without_enumeration():
+    # 25 slots of H2 size (|d| <= 24): exact, all-same-sign extreme = 2 / 2^25
+    assert sign_flip_p([24] * 25) == 2 / 2 ** 25
+    assert sign_flip_p([-1] * 25) == 2 / 2 ** 25
+
+
+def test_slot_bootstrap_deterministic_and_covers_estimate():
+    d = [3, 0, -1, 2, 5, 1, 0, 2, 4, -2, 1, 1]
+    n = [8, 8, 7, 8, 8, 6, 8, 8, 8, 8, 5, 8]
+    ci = slot_bootstrap_ci(d, n)
+    assert ci == slot_bootstrap_ci(d, n)                            # fixed seed: repeatable
+    assert ci[0] < sum(d) / sum(n) < ci[1]
+    # the registered resampling: 10,000 draws of 12 slot indices from default_rng(SEED)
+    rng = np.random.default_rng(SEED)
+    idx = rng.integers(0, len(d), size=(10_000, len(d)))
+    stats = np.asarray(d)[idx].sum(axis=1) / np.asarray(n)[idx].sum(axis=1)
+    assert ci == tuple(np.percentile(stats, [2.5, 97.5]))
+    assert slot_bootstrap_ci(d, n, seed=SEED + 1) != ci
+    assert slot_bootstrap_ci([2, 2, 2], [4, 4, 4]) == (0.5, 0.5)
+    lo, hi = slot_bootstrap_ci([], [])
+    assert math.isnan(lo) and math.isnan(hi)
+    with pytest.raises(ValueError):
+        slot_bootstrap_ci([0, 1], [0, 2])           # a slot without pairs is never passed
+    with pytest.raises(ValueError):
+        slot_bootstrap_ci([1, 1], [2])
+
+
+def test_pairs_with_different_ctx_dropped_and_counted():
+    # K only at 65536 and 98304, depth 0, ran at a smaller server ctx (10 pairs); one V-only
+    # trial has no ctx (counts as different)
+    def ctx(combo, kv, sc, n, d, r):
+        if kv == KONLY and n in (65536, 98304) and d == 0:
+            return 100352
+        return None if (kv, n, d, r) == (VONLY, 2048, 4, 4) else 131072
+    df = frame([("C1", KONLY, "S3"), ("C1", VONLY, "S3")], ctx=ctx,
+               wrong=lambda combo, kv, sc, n, d, r: kv == KONLY and n == 65536)
+    h4 = run_comparison(df, CONFIRMATORY[2], set())
+    assert (h4["dropped_ctx_mismatch"], h4["ctx_mismatch_lengths"]) == (11, [2048, 65536, 98304])
+    assert (h4["n_pairs"], h4["n_dropped"], h4["dropped_oom"],
+            h4["dropped_invalid_or_missing"]) == (189, 11, 0, 0)
+    assert (h4["b"], h4["c"]) == (0, 20)            # the five depth-0 failures went with ctx
+    # without the ctx column nothing is dropped
+    plain = run_comparison(df.drop(columns="ctx"), CONFIRMATORY[2], set())
+    assert (plain["n_pairs"], plain["dropped_ctx_mismatch"], plain["c"]) == (200, 0, 25)
+    # the same rule in the onset path: the q4 failures at 32768 that make the onset (6:0)
+    # ran at another ctx than their f16 pairs, so 32768 is no onset
+    def wrong(combo, kv, sc, n, d, r):
+        return kv == Q4 and n == 32768 and (d == 0 or (d, r) == (1, 0))
+    cond, base = {"combo": "C1", "kv": Q4, "scenario": "S1"}, {"combo": "C1", "kv": F16, "scenario": "S1"}
+    ok = frame([("C1", F16, "S1"), ("C1", Q4, "S1")], wrong, ctx=lambda *k: 131072)
+    assert onset_length(ok, cond, base) == 32768
+    moved = frame([("C1", F16, "S1"), ("C1", Q4, "S1")], wrong,
+                  ctx=lambda combo, kv, sc, n, d, r: 100352 if (kv, n, d) == (Q4, 32768, 0) else 131072)
+    assert onset_length(moved, cond, base) is None
+
+
+def test_h3_interaction_ctx_must_match_across_the_quad():
+    # f16 S3c at 98304 ran at another ctx: those 25 quads are dropped, not the S3 pairs
+    df = frame([("C1", kv, sc) for kv in (F16, Q4) for sc in ("S3", "S3c")],
+               wrong=lambda combo, kv, sc, n, d, r: kv == Q4 and sc == "S3",
+               ctx=lambda combo, kv, sc, n, d, r: 100352 if (kv, sc, n) == (F16, "S3c", 98304) else 131072)
+    h3 = run_interaction(df, CONFIRMATORY[1])
+    assert (h3["n_quads"], h3["dropped_ctx_mismatch"], h3["ctx_mismatch_lengths"]) == (175, 25, [98304])
+    assert h3["n_dropped"] == 25 and h3["dropped_invalid_or_missing"] == 0
+
+
+def test_h2_slot_p_larger_than_pair_mcnemar():
+    # all 24 pairs (3 scenarios x 8 lengths) of 3 slots fail under q4: 72 discordant pairs
+    # make McNemar tiny, but only 3 of 25 independent units moved
+    bad = {(0, 0), (2, 3), (4, 1)}
+    df = frame([("C1", kv, sc) for kv in (F16, Q4) for sc in BASIC],
+               wrong=lambda combo, kv, sc, n, d, r: kv == Q4 and (d, r) in bad)
+    h2 = run_comparison(df, CONFIRMATORY[0])
+    assert (h2["b"], h2["c"], h2["n_pairs"], h2["n_slots"]) == (0, 72, 600, 25)
+    assert h2["p_pairs_mcnemar"] == pytest.approx(mcnemar_exact(0, 72))
+    assert h2["p_pairs_mcnemar"] < 1e-20
+    assert h2["p"] == pytest.approx(2 / 8)          # three slot sums of -24: 2 of 8 sign vectors
+    assert h2["p"] > h2["p_pairs_mcnemar"]
+    assert h2["diff"] == pytest.approx(-72 / 600)
+    assert h2["rate_a"] == pytest.approx(528 / 600) and h2["rate_b"] == 1.0
+
+
+def test_h3_interaction_supported_when_hash_drops_more():
+    # S3 1 -> 0, S3c 1 -> 1 in every quad: x = 1 everywhere
+    df = frame([("C1", kv, sc) for kv in (F16, Q4) for sc in ("S3", "S3c")],
+               wrong=lambda combo, kv, sc, n, d, r: kv == Q4 and sc == "S3")
+    h3 = run_interaction(df, CONFIRMATORY[1])
+    assert h3["n_quads"] == h3["n_expected"] == 200 and h3["n_slots"] == 25
+    assert (h3["drop_x"], h3["drop_y"], h3["diff"]) == (1.0, 0.0, 1.0)
+    assert h3["p"] == pytest.approx(2 / 2 ** 25)
+    assert h3["direction_ok"] and (h3["diff_ci_low"], h3["diff_ci_high"]) == (1.0, 1.0)
+    t = confirmatory_tests(df).set_index("hypothesis")
+    assert t.loc["H3"].evaluable and t.loc["H3"].verdict == "supported"
+    assert not t.loc["H2"].evaluable                 # S3 only: 200 of 600 pairs
+
+
+def test_h3_interaction_null_when_both_drop_equally():
+    # q4 loses S3 and S3c alike from 65536: x = 0 in every quad
+    df = frame([("C1", kv, sc) for kv in (F16, Q4) for sc in ("S3", "S3c")],
+               wrong=lambda combo, kv, sc, n, d, r: kv == Q4 and n >= 65536)
+    h3 = run_interaction(df, CONFIRMATORY[1])
+    assert h3["drop_x"] == h3["drop_y"] == pytest.approx(75 / 200)
+    assert h3["diff"] == 0.0 and h3["p"] == 1.0 and not h3["direction_ok"]
+    assert confirmatory_tests(df).set_index("hypothesis").loc["H3"].verdict == "not supported"
+
+
+def test_old_h3_level_is_exploratory():
+    df = frame([("C1", kv, sc) for kv in (F16, Q8, Q4) for sc in ("S1", "S2", "S3", "S3c")],
+               wrong=lambda combo, kv, sc, n, d, r: kv == Q4 and sc == "S3" and n >= 65536)
+    assert not any(isinstance(c, Comparison) and c.a.get("scenario") == "S3c" for c in CONFIRMATORY)
+    cmps = {c.name: c for c in exploratory_comparisons(df)}
+    level = cmps["H3 level [q4_0-q4_0]: S3c vs S3"]
+    assert (level.a, level.b, level.direction) == (
+        {"combo": "C1", "kv": Q4, "scenario": "S3c"}, {"combo": "C1", "kv": Q4, "scenario": "S3"}, +1)
+    assert {"H3 level [f16-f16]: S3c vs S3", "H3 level [q8_0-q8_0]: S3c vs S3"} <= set(cmps)
+    row = exploratory_tests(df).set_index("name").loc["H3 level [q4_0-q4_0]: S3c vs S3"]
+    assert (row.b, row.c, row.n_slots) == (75, 0, 25)
+    assert row.p == pytest.approx(2 / 2 ** 25) and row.p_pairs_mcnemar == pytest.approx(mcnemar_exact(75, 0))
+    assert row.p_below_alpha_uncorrected
 
 
 def test_analyze_and_cli_report_not_evaluable(world, monkeypatch, capsys, tmp_path):
@@ -283,6 +471,40 @@ def test_analyze_and_cli_report_not_evaluable(world, monkeypatch, capsys, tmp_pa
                  "--tasks-dir", str(tasks_dir), "--out", str(tmp_path / "a")]) == 0
     out = capsys.readouterr().out
     assert out.count("평가 불가 / not evaluable") == 2 and "1 evaluable" in out
+
+
+def test_analyze_and_cli_show_slot_tests_and_ctx_mismatch(world, capsys, tmp_path):
+    results, tasks_dir, files = world
+    # f16 answered 98304 at a smaller server ctx: those pairs and quads leave every test
+    f16 = grid(F16, BASIC + ("S3c",), ctx=lambda n: 100352 if n == 98304 else 131072)
+    q4 = grid(Q4, BASIC + ("S3c",), wrong=lambda sc, n, d, r: sc != "S3c" and n >= 65536)
+    write_job(results / "run1", "phase1", f16 + q4, [status(F16), status(Q4)], files)
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    tests = {t["hypothesis"]: t for t in s["confirmatory"]["tests"]}
+    h2, h3 = tests["H2"], tests["H3"]
+    assert (h2["n_pairs"], h2["dropped_ctx_mismatch"], h2["ctx_mismatch_lengths"]) == (525, 75, [98304])
+    assert (h2["b"], h2["c"], h2["n_slots"]) == (0, 150, 25)
+    assert h2["p"] == pytest.approx(2 / 2 ** 25) and h2["p_pairs_mcnemar"] < h2["p"]
+    assert (h3["n_quads"], h3["dropped_ctx_mismatch"], h3["ctx_mismatch_lengths"]) == (175, 25, [98304])
+    assert h3["diff"] == pytest.approx(50 / 175) and "b" not in h3
+    assert [t["verdict"] for t in tests.values()] == ["supported", "supported", "not evaluable"]
+    methods = s["paired_methods"]
+    assert methods["p_pairs_mcnemar"] == "reference only (pairs treated as independent)"
+    assert "sign-flip" in methods["p"] and "slot bootstrap" in methods["diff_ci"]
+    assert (s["parameters"]["bootstrap_reps"], s["parameters"]["bootstrap_seed"]) == (10_000, SEED)
+    onset = {(o["kv"], o["scenario"]): o for o in s["onset_lengths"]}[(Q4, "S1")]
+    assert onset["onset_length"] == 65536 and onset["dropped_ctx_mismatch"] == 25
+    expl = {r["name"]: r for r in s["exploratory_tests"]}
+    assert expl["H3 level [q4_0-q4_0]: S3c vs S3"]["exploratory"] is True
+    assert expl["H3 level [q4_0-q4_0]: S3c vs S3"]["dropped_ctx_mismatch"] == 0
+    assert numbers_without_source(s) == []
+    assert main(["analyze", "--run-id", "run1", "--results-dir", str(results),
+                 "--tasks-dir", str(tasks_dir), "--out", str(tmp_path / "a")]) == 0
+    out = capsys.readouterr().out
+    assert "sign-flip" in out and "25 slots" in out
+    assert "75 at another ctx (98304)" in out and "25 at another ctx (98304)" in out
+    assert out.count("reference only (pairs treated as independent)") == 2   # H2, H4; not H3
+    assert "quads 175/200" in out
 
 
 def test_confirmatory_reduced_ctx_pairs_counted():
@@ -833,8 +1055,13 @@ def test_analyze_run_confirmatory_and_descriptives(full_run, tmp_path):
     tests = {t["hypothesis"]: t for t in s["confirmatory"]["tests"]}
     assert (tests["H2"]["n_pairs"], tests["H2"]["dropped_oom"], tests["H2"]["b"],
             tests["H2"]["c"]) == (525, 75, 0, 150)
-    assert (tests["H3"]["n_pairs"], tests["H3"]["b"], tests["H3"]["c"]) == (200, 25, 0)
+    # H3 quads: f16 out of memory at 129024; the hash drops at 65536 and 98304, the phrase
+    # only at 98304
+    h3 = tests["H3"]
+    assert (h3["n_quads"], h3["dropped_oom"], h3["n_slots"]) == (175, 25, 25)
+    assert (h3["drop_x"], h3["drop_y"], h3["diff"]) == pytest.approx((50 / 175, 25 / 175, 25 / 175))
     assert (tests["H4"]["n_pairs"], tests["H4"]["b"], tests["H4"]["c"]) == (200, 0, 100)
+    assert all(t["p"] == pytest.approx(2 / 2 ** 25) for t in tests.values())
     assert all(t["supported"] and t["exploratory"] is False for t in tests.values())
     assert all(t["source"] == "measured" for t in tests.values())
 

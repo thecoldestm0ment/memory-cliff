@@ -3,10 +3,19 @@
 `analyze_run` reads results/<run_id>/ (and re-measure runs), scores every answer with
 memcliff.scoring against the task files, and writes summary.json plus CSV tables:
 success rates with Wilson intervals, reliable lengths (80/90/95 %), cliffs (H1,
-descriptive), onset lengths, the three confirmatory paired McNemar tests (C1 H2/H3/H4,
-Holm, alpha 0.05) with Agresti-Min intervals, exploratory comparisons, failure shapes
-(H4, H7), fit lengths for small GPUs (H5), H6 memory ratios, speeds, answer-probability
-margins and reproducibility.
+descriptive), onset lengths (per-length exact McNemar), the three confirmatory tests (C1
+H2/H3/H4, Holm, alpha 0.05), exploratory comparisons, failure shapes (H4, H7), fit lengths
+for small GPUs (H5), H6 memory ratios, speeds, answer-probability margins and
+reproducibility.
+
+Pooled paired tests (preregistration 4-1, design 12-B): the same answer is reused at every
+length and a slot reads the same text at every length, so pairs are not independent. The
+unit is the slot (depth_idx, rep), 25 of them: per slot the paired differences (H2: over
+scenarios and lengths; H4 and exploratory comparisons: over lengths; H3: the quad
+interactions over lengths) are summed, and the exact two-sided sign-flip test over the slot
+sums gives p. The 95 % interval of the effect is a slot bootstrap (BOOTSTRAP_REPS resamples,
+seed SEED). The exact McNemar p over the pairs (treated as independent) is reported as
+p_pairs_mcnemar, for reference only.
 
 Data rules (preregistration section 6):
 - a trial with several records (request failures are retried): the last line counts;
@@ -27,6 +36,9 @@ Data rules (preregistration section 6):
   is in the oom_lengths of any status line of that condition; "error" and "oom" lines
   never drop a condition (they are listed with their detail);
 - trials answered by a server with ctx < CTX_SIZE are flagged reduced_ctx;
+- same ctx only: a pair (H3: a quad) whose trials ran at different server ctx, or with
+  no ctx on a side, is dropped from every paired comparison, the onset lengths included,
+  and counted (dropped_ctx_mismatch, ctx_mismatch_lengths);
 - each experiment job's job_meta.json task sha256s must equal tasks/<model>/manifest.json,
   and each task file read must match its manifest entry; otherwise AnalysisError;
 - memory curves follow the same source rule with a run's memory/ folder as the job: a
@@ -42,9 +54,9 @@ Data rules (preregistration section 6):
 - shared_gpu (status lines, memory points) is true, false or null = unknown (no
   nvidia-smi); a combined value is true if any part is, else null if any part is unknown.
   Fit lengths, H5 rows and H6 ratios carry the combined value of the points they use;
-- a confirmatory test is evaluable only with at least one pair and at least half of its
-  registered pairs (600 / 200 / 200); Holm runs over the evaluable tests only, the others
-  get the verdict "not evaluable".
+- a confirmatory test is evaluable only with at least one unit and at least half of its
+  registered units (H2 600 pairs, H3 200 quads, H4 200 pairs); Holm runs over the evaluable
+  tests only, the others get the verdict "not evaluable".
 
 Every number in summary.json sits in an object whose "source" is "measured" (counted or
 read in this experiment) or "computed" (small-GPU conversion: fit lengths, H5 usable
@@ -71,7 +83,7 @@ from scipy.stats import binomtest
 
 from memcliff.config import (
     COMBOS, CTX_HEADROOM, CTX_SIZE, DEPTHS, GPU_SIZES_GIB, LENGTHS, PHASES, REPS, RESERVE_GIB,
-    RESERVE_RANGE_GIB, Scenario,
+    RESERVE_RANGE_GIB, SEED, Scenario,
 )
 from memcliff.memory import MemPoint
 from memcliff.scoring import normalize_s3c, score
@@ -84,7 +96,10 @@ MAIN_THRESHOLD = 0.9
 THRESHOLDS = (0.8, 0.9, 0.95)
 CLIFF_DROP = 0.5
 SILENT_FAILURE_LEVEL = 0.5       # H7: "many silent failures" above this share
-EVALUABLE_SHARE = 0.5            # a confirmatory test needs this share of its registered pairs
+EVALUABLE_SHARE = 0.5            # a confirmatory test needs this share of its registered units
+BOOTSTRAP_REPS = 10_000          # slot bootstrap resamples (seed config.SEED)
+SLOT_COLS = ("depth_idx", "rep")  # the unit of the pooled paired tests
+MCNEMAR_REFERENCE = "reference only (pairs treated as independent)"
 # Characters of one trial are correlated, so this interval is far narrower than a real 95 % CI.
 CHAR_CI_METHOD = "wilson over pooled characters (S3c: answer words); not independent; descriptive"
 RESERVES_GIB = (RESERVE_RANGE_GIB[0], RESERVE_GIB, RESERVE_RANGE_GIB[1])
@@ -887,6 +902,65 @@ def agresti_min_ci(b: int, c: int, n: int, z: float = Z95) -> tuple[float, float
     return max(-1.0, d - half), min(1.0, d + half)
 
 
+def sign_flip_p(d: Sequence[int]) -> float:
+    """Two-sided exact sign-flip test of the slot sums d_i: under the null every sign vector
+    eps in {-1, +1}^n is equally likely, S = sum(eps_i * d_i), p = P(|S| >= |sum(d)|).
+
+    The distribution of S is built exactly, one slot at a time, as integer counts of sign
+    vectors per integer sum (each slot moves every sum by +|d_i| and by -|d_i|), so 25 slots
+    need no 2^25 enumeration; the comparison with |sum(d)| is on integers. 1.0 when d is
+    empty or all zero."""
+    if any(int(x) != x for x in d):
+        raise ValueError("slot sums must be integers")
+    vals = [abs(int(x)) for x in d]
+    if not any(vals):
+        return 1.0
+    counts = {0: 1}           # sum -> number of sign vectors of the slots so far
+    for v in vals:
+        nxt: dict[int, int] = {}
+        for s, c in counts.items():
+            nxt[s + v] = nxt.get(s + v, 0) + c
+            nxt[s - v] = nxt.get(s - v, 0) + c
+        counts = nxt
+    observed = abs(sum(int(x) for x in d))
+    return sum(c for s, c in counts.items() if abs(s) >= observed) / 2 ** len(vals)
+
+
+def slot_bootstrap_ci(d: Sequence[int], n: Sequence[int], reps: int = BOOTSTRAP_REPS,
+                      seed: int = SEED) -> tuple[float, float]:
+    """95 % percentile interval (2.5th, 97.5th) of sum(d*) / sum(n*) over `reps` resamples
+    of the slots with replacement: each resample draws len(d) slot indices from
+    np.random.default_rng(seed) (one (reps, len(d)) integers call), slots in the order
+    given (callers pass slot order). Every slot holds at least one pair or quad (n_i >= 1,
+    else ValueError), so sum(n*) >= 1 in every resample and none is skipped. (nan, nan)
+    without slots."""
+    if len(d) != len(n):
+        raise ValueError("d and n need one value per slot")
+    if not len(d):
+        return math.nan, math.nan
+    dd, nn = np.asarray(d, dtype=float), np.asarray(n, dtype=float)
+    if (nn < 1).any():
+        raise ValueError("every slot needs at least one pair or quad (n >= 1)")
+    idx = np.random.default_rng(seed).integers(0, len(dd), size=(reps, len(dd)))
+    stats = dd[idx].sum(axis=1) / nn[idx].sum(axis=1)
+    lo, hi = np.percentile(stats, [2.5, 97.5])
+    return float(lo), float(hi)
+
+
+def _slot_sums(m: pd.DataFrame, x: pd.Series) -> tuple[list[int], list[int]]:
+    """Per slot (depth_idx, rep) of the rows of m, in slot order: (sum of x, number of rows)."""
+    g = x.groupby([m[c] for c in SLOT_COLS], sort=True)
+    return [int(v) for v in g.sum()], [int(v) for v in g.size()]
+
+
+def _slot_test(m: pd.DataFrame, x: pd.Series) -> dict:
+    """Slot-level test of the per-row differences x (pairs or quads of m): n_slots, the
+    sign-flip p over the slot sums and the slot bootstrap interval of sum(x) / rows."""
+    d, n = _slot_sums(m, x)
+    lo, hi = slot_bootstrap_ci(d, n)
+    return {"n_slots": len(d), "p": sign_flip_p(d), "diff_ci_low": lo, "diff_ci_high": hi}
+
+
 @dataclass(frozen=True)
 class PairedResult:
     b: int                       # pairs where only A succeeded
@@ -913,9 +987,21 @@ def _select(df: pd.DataFrame, cond: Mapping) -> pd.DataFrame:
     return df[mask]
 
 
+def _same_ctx(m: pd.DataFrame, cols: Sequence[str]) -> pd.Series:
+    """Rows of m whose ctx columns all hold the same value; a missing ctx counts as
+    different."""
+    c = m[list(cols)]
+    return c.notna().all(axis=1) & c.eq(c.iloc[:, 0], axis=0).all(axis=1)
+
+
 def _pairs(df: pd.DataFrame, cond_a: Mapping, cond_b: Mapping,
-           lengths: Sequence[int] | None = None, extra: Sequence[str] = ()) -> tuple[list[str], pd.DataFrame]:
+           lengths: Sequence[int] | None = None,
+           extra: Sequence[str] = ()) -> tuple[list[str], pd.DataFrame, pd.DataFrame]:
+    """(key, pairs, ctx_mismatch). When df has a ctx column, pairs whose two trials ran at
+    different server ctx (or that lack ctx on a side) are moved from pairs to ctx_mismatch."""
     key = _pair_key(cond_a, cond_b)
+    has_ctx = "ctx" in df.columns
+    extra = list(dict.fromkeys([*extra, *(["ctx"] if has_ctx else [])]))
     cols = key + ["correct", *extra]
     narrow = df[list(dict.fromkeys([*TRIAL_COLS, *cond_a, *cond_b, "correct", *extra]))]
     sides = []
@@ -927,7 +1013,15 @@ def _pairs(df: pd.DataFrame, cond_a: Mapping, cond_b: Mapping,
             raise AnalysisError(f"condition {dict(cond)} has several trials per pairing key "
                                 f"{key}: name every column that differs between the two sides")
         sides.append(s[cols])
-    return key, sides[0].merge(sides[1], on=key, suffixes=("_a", "_b"))
+    m = sides[0].merge(sides[1], on=key, suffixes=("_a", "_b"))
+    if not has_ctx or not len(m):
+        return key, m, m.iloc[0:0]
+    same = _same_ctx(m, ("ctx_a", "ctx_b"))
+    return key, m[same], m[~same]
+
+
+def _mismatch_lengths(mismatch: pd.DataFrame) -> list[int]:
+    return sorted({int(n) for n in mismatch["length"]}) if "length" in mismatch else []
 
 
 def _paired_result(m: pd.DataFrame) -> PairedResult:
@@ -946,13 +1040,17 @@ def paired_compare(df: pd.DataFrame, cond_a: Mapping, cond_b: Mapping,
     """Pair the valid trials of condition A with those of B on the same remaining trial
     coordinates (same document and answer, "same board"); b = only A correct, c = only B
     correct. A condition is a {column: value or list of values} filter. Pairs missing a
-    side (invalid or out of memory) are dropped by the pairing."""
+    side (invalid or out of memory) are dropped by the pairing, and so are pairs whose
+    trials ran at different server ctx. p is the exact McNemar and diff_ci the Agresti-Min
+    interval: meant for one length (25 pairs, one per slot)."""
     return _paired_result(_pairs(df, cond_a, cond_b, lengths)[1])
 
 
-def _onset(df: pd.DataFrame, cond: Mapping, baseline: Mapping, alpha: float) -> tuple[int | None, list[int]]:
+def _onset(df: pd.DataFrame, cond: Mapping, baseline: Mapping,
+           alpha: float) -> tuple[int | None, list[int], int]:
+    """(onset length, lengths judged, pairs dropped for a ctx mismatch)."""
     judged = []
-    _, pairs = _pairs(df, cond, baseline, LENGTHS)
+    _, pairs, mismatch = _pairs(df, cond, baseline, LENGTHS)
     by_length = dict(tuple(pairs.groupby("length")))
     for n in LENGTHS:
         r = _paired_result(by_length.get(n, pairs.iloc[0:0]))
@@ -960,14 +1058,15 @@ def _onset(df: pd.DataFrame, cond: Mapping, baseline: Mapping, alpha: float) -> 
             continue
         judged.append(n)
         if r.p < alpha and r.b < r.c:
-            return n, judged
-    return None, judged
+            return n, judged, len(mismatch)
+    return None, judged, len(mismatch)
 
 
 def onset_length(df: pd.DataFrame, cond: Mapping, baseline: Mapping,
                  alpha: float = ALPHA) -> int | None:
-    """Shortest length where the paired McNemar test against the baseline (25 pairs) has
-    p < alpha and the condition succeeds less often; lengths without pairs are skipped."""
+    """Shortest length where the paired McNemar test against the baseline (25 pairs, one per
+    slot, so pairs and slots coincide) has p < alpha and the condition succeeds less often;
+    lengths without pairs are skipped. Pairs at different server ctx are dropped."""
     return _onset(df, cond, baseline, alpha)[0]
 
 
@@ -980,17 +1079,33 @@ class Comparison:
     description: str
 
 
+@dataclass(frozen=True)
+class InteractionComparison:
+    """Interaction of one combo's four conditions on the same (length, depth, rep): per quad
+    x = (x_base - x_test) - (y_base - y_test), the kv_base -> kv_test drop of scen_x minus
+    that of scen_y (success 0/1 each)."""
+    name: str
+    combo: str
+    kv_base: str
+    kv_test: str
+    scen_x: str
+    scen_y: str
+    direction: int        # +1: the drop of scen_x is expected larger; -1: smaller
+    description: str
+
+
 def _cond(combo: str, kv: str, scenario) -> dict:
     return {"combo": combo, "kv": kv, "scenario": scenario}
 
 
-CONFIRMATORY: tuple[Comparison, ...] = (
+CONFIRMATORY: tuple[Comparison | InteractionComparison, ...] = (
     Comparison("H2", _cond("C1", "q4_0-q4_0", BASIC_SCENARIOS), _cond("C1", BASELINE_KV, BASIC_SCENARIOS),
                -1, "C1 q4_0-q4_0 vs f16-f16, S1+S2+S3 pooled over all lengths, paired by "
                    "(scenario, length, depth, rep); expected: q4_0-q4_0 succeeds less often"),
-    Comparison("H3", _cond("C1", "q4_0-q4_0", "S3c"), _cond("C1", "q4_0-q4_0", "S3"),
-               +1, "C1 q4_0-q4_0: S3c (length-matched phrase) vs S3 (hash), paired by (length, "
-                   "depth, rep) over all lengths; expected: S3c succeeds more often"),
+    InteractionComparison("H3", "C1", BASELINE_KV, "q4_0-q4_0", "S3", "S3c", +1,
+                          "C1 f16-f16 -> q4_0-q4_0 drop of S3 (hash) minus that of S3c "
+                          "(length-matched phrase), quads by (length, depth, rep) over all "
+                          "lengths; expected: the hash drops more"),
     Comparison("H4", _cond("C1", "q4_0-f16", "S3"), _cond("C1", "f16-q4_0", "S3"),
                -1, "C1 S3: q4_0-f16 (K only) vs f16-q4_0 (V only), paired by (length, depth, rep) "
                    "over all lengths; expected: K only succeeds less often"),
@@ -1020,24 +1135,32 @@ def _expected_keys(cmp: Comparison, lengths: Sequence[int]) -> tuple[list[str], 
 
 def run_comparison(df: pd.DataFrame, cmp: Comparison, oom: set | None = None,
                    lengths: Sequence[int] = LENGTHS) -> dict:
-    """One paired comparison with its grid accounting: n_expected pairs of the design,
-    n_pairs used, and the dropped ones split into out-of-memory cells and the rest
-    (invalid or missing trials)."""
+    """One paired comparison, pooled over `lengths`, with its grid accounting.
+
+    p: exact sign-flip test over the slot sums of correct_a - correct_b (unit = slot
+    (depth_idx, rep); a slot sums every pair of it: scenarios and lengths); n_slots; diff:
+    rate_a - rate_b over the pairs, with the slot bootstrap 95 % interval; p_pairs_mcnemar:
+    exact McNemar over b and c with the pairs treated as independent (reference only).
+    Accounting: n_expected pairs of the design, n_pairs used, the dropped ones split into
+    different server ctx (dropped_ctx_mismatch, at ctx_mismatch_lengths), out-of-memory
+    cells and the rest (invalid or missing trials)."""
     oom = oom or set()
     extra = ("reduced_ctx",) if "reduced_ctx" in df.columns else ()
-    key, m = _pairs(df, cmp.a, cmp.b, lengths, extra)
+    key, m, mismatch = _pairs(df, cmp.a, cmp.b, lengths, extra)
     res = _paired_result(m)
+    slot = _slot_test(m, m["correct_a"].astype(int) - m["correct_b"].astype(int))
     _, expected = _expected_keys(cmp, lengths)
     n_expected = n_dropped = dropped_oom = dropped_other = None
     if expected is not None:
         paired = set(m[key].itertuples(index=False, name=None))
-        missing = expected - paired
+        moved = set(mismatch[key].itertuples(index=False, name=None))
+        missing = expected - paired - moved
         li = key.index("length")
         sides = [(combo, kv) for cond in (cmp.a, cmp.b)
                  for combo in _values(cond.get("combo")) for kv in _values(cond.get("kv"))]
         dropped_oom = sum(1 for k in missing if any((c, kv, k[li]) in oom for c, kv in sides))
-        n_expected, n_dropped = len(expected), len(missing)
-        dropped_other = n_dropped - dropped_oom
+        n_expected, n_dropped = len(expected), len(expected - paired)
+        dropped_other = len(missing) - dropped_oom
     n_reduced = None
     if extra:
         n_reduced = int((m["reduced_ctx_a"].astype(bool) | m["reduced_ctx_b"].astype(bool)).sum())
@@ -1045,32 +1168,96 @@ def run_comparison(df: pd.DataFrame, cmp: Comparison, oom: set | None = None,
     return {"name": cmp.name, "description": cmp.description, "cond_a": _label(cmp.a),
             "cond_b": _label(cmp.b),
             "paired_by": [c for c in key if c not in cmp.a or len(_values(cmp.a[c])) > 1],
-            "n_expected": n_expected, "n_pairs": res.n, "n_dropped": n_dropped,
-            "dropped_oom": dropped_oom, "dropped_invalid_or_missing": dropped_other,
+            "n_expected": n_expected, "n_pairs": res.n, "n_slots": slot["n_slots"],
+            "n_dropped": n_dropped, "dropped_oom": dropped_oom,
+            "dropped_ctx_mismatch": len(mismatch), "ctx_mismatch_lengths": _mismatch_lengths(mismatch),
+            "dropped_invalid_or_missing": dropped_other,
             "n_reduced_ctx_pairs": n_reduced, "b": res.b, "c": res.c,
-            "rate_a": res.rate_a, "rate_b": res.rate_b, "p": res.p, "diff": res.diff,
-            "diff_ci_low": res.diff_ci[0], "diff_ci_high": res.diff_ci[1],
+            "rate_a": res.rate_a, "rate_b": res.rate_b, "p": slot["p"],
+            "p_pairs_mcnemar": res.p, "diff": res.diff,
+            "diff_ci_low": slot["diff_ci_low"], "diff_ci_high": slot["diff_ci_high"],
             "expected_direction": "a_fewer_successes" if cmp.direction < 0 else "a_more_successes",
             "direction_ok": direction_ok}
 
 
-def _evaluable(n_pairs: int, n_expected: int | None) -> bool:
-    """At least one pair and at least EVALUABLE_SHARE of the registered pairs."""
-    if n_pairs <= 0:
+_QUAD_KEY = ["length", "depth_idx", "rep"]
+_QUAD_SIDES = ("x_base", "x_test", "y_base", "y_test")
+
+
+def run_interaction(df: pd.DataFrame, cmp: InteractionComparison, oom: set | None = None,
+                    lengths: Sequence[int] = LENGTHS) -> dict:
+    """The interaction test of `cmp`, pooled over `lengths`, with its grid accounting.
+
+    A quad is the four valid trials (scen_x, scen_y) x (kv_base, kv_test) of one (length,
+    depth_idx, rep), all at the same server ctx when df has a ctx column. Per quad
+    x = (x_base - x_test) - (y_base - y_test); p: exact sign-flip test over the slot sums of
+    x (a slot sums its quads over the lengths); diff: mean x (= drop_x - drop_y, the drops
+    being the mean success losses from kv_base to kv_test) with the slot bootstrap 95 %
+    interval. Accounting: n_expected = len(lengths) x 25 quads, n_quads used, the dropped
+    ones split into different ctx, out-of-memory cells (kv_base or kv_test at that length)
+    and the rest (invalid or missing trials)."""
+    oom = oom or set()
+    has_ctx, has_red = "ctx" in df.columns, "reduced_ctx" in df.columns
+    cols = ["correct", *(["ctx"] if has_ctx else []), *(["reduced_ctx"] if has_red else [])]
+    q = None
+    for side, sc, kv in zip(_QUAD_SIDES, (cmp.scen_x, cmp.scen_x, cmp.scen_y, cmp.scen_y),
+                            (cmp.kv_base, cmp.kv_test, cmp.kv_base, cmp.kv_test)):
+        s = _select(df, _cond(cmp.combo, kv, sc))
+        s = s[s["length"].isin(list(lengths))]
+        if s.duplicated(_QUAD_KEY).any():
+            raise AnalysisError(f"condition {_cond(cmp.combo, kv, sc)} has several trials per "
+                                f"(length, depth_idx, rep)")
+        s = s[_QUAD_KEY + cols].rename(columns={c: f"{c}_{side}" for c in cols})
+        q = s if q is None else q.merge(s, on=_QUAD_KEY)
+    mismatch = q.iloc[0:0]
+    if has_ctx and len(q):
+        same = _same_ctx(q, [f"ctx_{s}" for s in _QUAD_SIDES])
+        q, mismatch = q[same], q[~same]
+    v = {s: q[f"correct_{s}"].astype(int) for s in _QUAD_SIDES}
+    drop_x, drop_y = v["x_base"] - v["x_test"], v["y_base"] - v["y_test"]
+    x = drop_x - drop_y
+    n = len(q)
+    slot = _slot_test(q, x)
+    expected = set(itertools.product(lengths, range(len(DEPTHS)), range(REPS)))
+    present = set(q[_QUAD_KEY].itertuples(index=False, name=None))
+    moved = set(mismatch[_QUAD_KEY].itertuples(index=False, name=None))
+    missing = expected - present - moved
+    dropped_oom = sum(1 for k in missing
+                      if any((cmp.combo, kv, k[0]) in oom for kv in (cmp.kv_base, cmp.kv_test)))
+    n_reduced = None
+    if has_red:
+        n_reduced = int(q[[f"reduced_ctx_{s}" for s in _QUAD_SIDES]].astype(bool).any(axis=1).sum())
+    mean = lambda s: float(s.mean()) if n else math.nan
+    return {"name": cmp.name, "description": cmp.description,
+            "contrast": f"{cmp.combo} ({cmp.scen_x} drop) - ({cmp.scen_y} drop), "
+                        f"{cmp.kv_base} -> {cmp.kv_test}",
+            "combo": cmp.combo, "kv_base": cmp.kv_base, "kv_test": cmp.kv_test,
+            "scen_x": cmp.scen_x, "scen_y": cmp.scen_y, "paired_by": list(_QUAD_KEY),
+            "n_expected": len(expected), "n_quads": n, "n_slots": slot["n_slots"],
+            "n_dropped": len(expected - present), "dropped_oom": dropped_oom,
+            "dropped_ctx_mismatch": len(mismatch), "ctx_mismatch_lengths": _mismatch_lengths(mismatch),
+            "dropped_invalid_or_missing": len(missing) - dropped_oom,
+            "n_reduced_ctx_quads": n_reduced, "drop_x": mean(drop_x), "drop_y": mean(drop_y),
+            "p": slot["p"], "diff": mean(x),
+            "diff_ci_low": slot["diff_ci_low"], "diff_ci_high": slot["diff_ci_high"],
+            "expected_direction": "x_drops_more" if cmp.direction > 0 else "x_drops_less",
+            "direction_ok": bool(n > 0 and np.sign(int(x.sum())) == cmp.direction)}
+
+
+def _evaluable(n_units: int, n_expected: int | None) -> bool:
+    """At least one unit (pair or quad) and at least EVALUABLE_SHARE of the registered units."""
+    if n_units <= 0:
         return False
-    return n_expected is None or n_pairs >= EVALUABLE_SHARE * n_expected
+    return n_expected is None or n_units >= EVALUABLE_SHARE * n_expected
 
 
-def confirmatory_tests(df: pd.DataFrame, oom: set | None = None) -> pd.DataFrame:
-    """The three registered tests (C1 H2, H3, H4): paired exact McNemar. A test is
-    evaluable with at least one pair and at least half of its registered pairs (600 / 200
-    / 200); Holm runs over the evaluable tests only (p_holm None for the others). verdict:
-    "supported" iff evaluable, Holm p < ALPHA and the difference has the hypothesised sign;
-    "not supported"; or "not evaluable". Pairs with an invalid or out-of-memory side are
-    dropped and counted."""
-    rows = [{"hypothesis": cmp.name, **run_comparison(df, cmp, oom)} for cmp in CONFIRMATORY]
+def _confirmatory_rows(df: pd.DataFrame, oom: set | None = None) -> list[dict]:
+    rows = [{"hypothesis": cmp.name,
+             **(run_interaction(df, cmp, oom) if isinstance(cmp, InteractionComparison)
+                else run_comparison(df, cmp, oom))} for cmp in CONFIRMATORY]
     for r in rows:
-        r["evaluable"] = _evaluable(r["n_pairs"], r["n_expected"])
+        r["evaluable"] = _evaluable(r["n_quads"] if "n_quads" in r else r["n_pairs"],
+                                    r["n_expected"])
         r["p_holm"] = None
     evaluable = [r for r in rows if r["evaluable"]]
     for r, p in zip(evaluable, holm([r["p"] for r in evaluable])):
@@ -1079,14 +1266,26 @@ def confirmatory_tests(df: pd.DataFrame, oom: set | None = None) -> pd.DataFrame
         r["supported"] = bool(r["evaluable"] and r["p_holm"] < ALPHA and r["direction_ok"])
         r["verdict"] = ("not evaluable" if not r["evaluable"]
                         else "supported" if r["supported"] else "not supported")
-    return pd.DataFrame(rows)
+    return rows
+
+
+def confirmatory_tests(df: pd.DataFrame, oom: set | None = None) -> pd.DataFrame:
+    """The three registered tests (C1): H2 and H4 by run_comparison (pairs), H3 by
+    run_interaction (quads); p is the slot-level exact sign-flip test. A test is evaluable
+    with at least one unit and at least half of its registered units (H2 600 pairs, H3 200
+    quads, H4 200 pairs); Holm runs over the evaluable tests only (p_holm None for the
+    others). verdict: "supported" iff evaluable, Holm p < ALPHA and the effect has the
+    hypothesised sign; "not supported"; or "not evaluable". Units with an invalid or
+    out-of-memory trial, or with trials at different server ctx, are dropped and counted."""
+    return pd.DataFrame(_confirmatory_rows(df, oom))
 
 
 def exploratory_comparisons(df: pd.DataFrame) -> list[Comparison]:
     """Uncorrected comparisons of preregistration 4-1/4-2 that have data on both sides:
     each KV condition vs f16-f16 per scenario and pooled over S1-S3 (H2 per scenario, the
     8-bit check, C2, C3, S3c, S4, S6), H4 on S1/S2, the H3 order (S3 vs S2, S2 vs S1) and
-    S3c vs S3 under the other basic KV conditions."""
+    the H3 level, S3c vs S3, under each basic KV condition (under q4_0-q4_0 the former
+    confirmatory H3 comparison)."""
     have = set(zip(df["combo"], df["kv"], df["scenario"])) if len(df) else set()
 
     def has(cond: Mapping) -> bool:
@@ -1116,13 +1315,17 @@ def exploratory_comparisons(df: pd.DataFrame) -> list[Comparison]:
                               -1, f"C1 {kv}: hash vs number (H3 order)"))
         out.append(Comparison(f"H3 order [{kv}: S2 vs S1]", _cond("C1", kv, "S2"), _cond("C1", kv, "S1"),
                               -1, f"C1 {kv}: number vs sentence (H3 order)"))
-        if kv != "q4_0-q4_0":
-            out.append(Comparison(f"H3 [{kv}]", _cond("C1", kv, "S3c"), _cond("C1", kv, "S3"), +1,
-                                  f"C1 {kv}: S3c vs S3 (H3 repeated under another KV condition)"))
+        out.append(Comparison(f"H3 level [{kv}]: S3c vs S3", _cond("C1", kv, "S3c"),
+                              _cond("C1", kv, "S3"), +1,
+                              f"C1 {kv}: S3c (phrase) vs S3 (hash), success level; under "
+                              "q4_0-q4_0 the H3 comparison registered before 12-B (H3 is now "
+                              "the f16-f16 -> q4_0-q4_0 interaction)"))
     return [c for c in out if has(c.a) and has(c.b)]
 
 
 def exploratory_tests(df: pd.DataFrame, oom: set | None = None) -> pd.DataFrame:
+    """run_comparison of every exploratory comparison (slot-level p, reference McNemar),
+    uncorrected: p_below_alpha_uncorrected."""
     rows = []
     for cmp in exploratory_comparisons(df):
         r = run_comparison(df, cmp, oom)
@@ -1401,10 +1604,12 @@ def _curve_sections(df: pd.DataFrame, table: pd.DataFrame, oom: set) -> dict:
     for (combo, kv, sc) in curve_map:
         if kv == BASELINE_KV or (combo, BASELINE_KV, sc) not in curve_map:
             continue
-        onset, judged = _onset(df, _cond(combo, kv, sc), _cond(combo, BASELINE_KV, sc), ALPHA)
+        onset, judged, n_mismatch = _onset(df, _cond(combo, kv, sc),
+                                           _cond(combo, BASELINE_KV, sc), ALPHA)
         onsets.append({"combo": combo, "kv": kv, "scenario": sc, "baseline": BASELINE_KV,
                        "onset_length": onset, "lengths_judged": judged,
-                       "source": MEASURED, "exploratory": True})
+                       "dropped_ctx_mismatch": n_mismatch, "source": MEASURED,
+                       "exploratory": True})
     onset_of = {(o["combo"], o["kv"], o["scenario"]): o["onset_length"] for o in onsets}
     ratio_of = {(r["combo"], r["kv"], r["scenario"]): r for r in ratios}
     h8 = [{"combo": combo, "kv": kv, "scenario": sc,
@@ -1546,8 +1751,9 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
     by_depth = success_by_depth(df)
     table = _with_worst_depth(table, by_depth)
     cs = _curve_sections(df, table, oom)
-    conf_rows = [{**r, "source": MEASURED, "exploratory": False}
-                 for r in _records(confirmatory_tests(df, oom))]
+    # rows as dicts (not through a DataFrame): H3 has quads and no b / c, the others pairs
+    conf_rows = [{**_jsonable(r), "source": MEASURED, "exploratory": False}
+                 for r in _confirmatory_rows(df, oom)]
     expl_rows = [{**r, "source": MEASURED, "exploratory": True}
                  for r in _records(exploratory_tests(df, oom))]
     shapes, shape_rows, h7 = _failure_sections(df)
@@ -1574,7 +1780,20 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
                        "silent_failure_level": SILENT_FAILURE_LEVEL, "gpu_sizes_gib": GPU_SIZES_GIB,
                        "reserves_gib": RESERVES_GIB, "ctx_size": CTX_SIZE,
                        "ctx_headroom": CTX_HEADROOM, "lengths": LENGTHS, "depths": DEPTHS,
-                       "reps": REPS},
+                       "reps": REPS, "bootstrap_reps": BOOTSTRAP_REPS, "bootstrap_seed": SEED},
+        "paired_methods": {
+            "applies_to": ["confirmatory.tests", "exploratory_tests"],
+            "unit": "slot (depth_idx, rep), 25 slots",
+            "p": "exact two-sided sign-flip test over the slot sums of the paired differences "
+                 "(H2: summed over scenarios and lengths; H4 and exploratory: over lengths; "
+                 "H3: the quad interactions x = (S3 drop) - (S3c drop), over lengths)",
+            "diff_ci": "slot bootstrap 95 % percentile interval (bootstrap_reps resamples of "
+                       "the slots, seed bootstrap_seed)",
+            "p_pairs_mcnemar": MCNEMAR_REFERENCE,
+            "same_ctx": "pairs (H3: quads) whose trials ran at different server ctx are "
+                        "dropped and counted: dropped_ctx_mismatch, ctx_mismatch_lengths",
+            "onset_lengths": "per length: exact McNemar over the 25 pairs (one per slot), "
+                             "same ctx rule"},
         "tables": {"success_by_length": "success_by_length.csv",
                    "success_by_depth": "success_by_depth.csv",
                    "failure_shapes": "failure_shapes.csv",
@@ -1597,9 +1816,11 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
                                   "length": r["length"], "n": r["n"], "source": MEASURED}
                                  for r in _records(table) if 0 < r["n"] < full_n],
         },
-        "confirmatory": {"correction": "holm over the evaluable tests among H2, H3, H4",
-                         "evaluable_rule": "at least 1 pair and at least half of the registered "
-                                           "pairs (H2 600, H3 200, H4 200)",
+        "confirmatory": {"test": "exact two-sided sign-flip test over the 25 slots (see "
+                                 "paired_methods); H3: interaction of quads",
+                         "correction": "holm over the evaluable tests among H2, H3, H4",
+                         "evaluable_rule": "at least 1 unit and at least half of the registered "
+                                           "units (H2 600 pairs, H3 200 quads, H4 200 pairs)",
                          "n_tests": len(conf_rows),
                          "n_evaluable": sum(bool(r["evaluable"]) for r in conf_rows),
                          "source": MEASURED, "tests": conf_rows},

@@ -6,9 +6,10 @@ import memcliff.special_docs as special_docs
 import memcliff.tasks as tasks_mod
 from conftest import WhitespaceTokenizer
 from memcliff.config import DEPTHS, REPS, Scenario
+from memcliff.haystack import slot_start
 from memcliff.special_docs import (
-    build_log_document, build_lookalike_document, log_start_line, make_log_needle,
-    make_lookalike_needle, scan_log,
+    build_log_document, build_lookalike_document, make_log_needle, make_lookalike_needle,
+    scan_log,
 )
 from memcliff.tasks import build_tasks, make_prompt
 
@@ -135,9 +136,9 @@ def _target_index(lines, sentence):
 
 def test_log_document_order_offset_and_length(log_lines, tok):
     n = make_log_needle(2, 0)
-    doc = build_log_document(log_lines, n.sentence, 1024, 0.5, 3, tok)
+    doc = build_log_document(log_lines, n.sentence, 1024, 0.5, 21, tok)
     lines = doc.split("\n")
-    assert lines[0] == log_lines[3 * len(log_lines) // REPS]
+    assert lines[0] == log_lines[21]           # the fifth argument is the first log line
     i = _target_index(lines, n.sentence)
     rest = lines[:i] + lines[i + 1:]
     for a, b in zip(rest, rest[1:-1]):
@@ -146,15 +147,21 @@ def test_log_document_order_offset_and_length(log_lines, tok):
     assert abs(len(tok.tokenize(doc)) - 1024) <= 16
 
 
-def test_log_repetitions_start_in_different_parts_of_the_log(log_lines, tok):
-    # rep r starts at line r * len(log) // REPS (not at line r): five different stretches
-    assert log_start_line(3, 20_000) == 12_000
-    n = make_log_needle(0, 0)
-    starts = []
-    for rep in range(REPS):
-        first = build_log_document(log_lines, n.sentence, 256, 1.0, rep, tok).split("\n")[0]
-        starts.append(log_lines.index(first))
-    assert starts == [r * len(log_lines) // REPS for r in range(REPS)] == [0, 7, 14, 21, 28]
+def test_log_document_starts_at_slot_line(essays, log_lines, tok):
+    # build_tasks: the S6 document of slot (depth_idx, rep) starts at log line
+    # slot_start(depth_idx, rep, lines), the same line at every length; 25 different lines
+    n_lines = len(log_lines)
+    assert slot_start(3, 1, 20_000) == 12_800
+    ts = build_tasks("m", (Scenario.S6,), essays, tok, log_lines=log_lines,
+                     lengths=(256, 512), reps=REPS)
+    first = {}
+    for t in ts:
+        n = make_log_needle(t.depth_idx, t.rep, log_lines=log_lines)
+        lines = t.prompt.removeprefix("<user>").split("\n")
+        filler = [ln for ln in lines if not ln.endswith(n.sentence)]
+        first.setdefault((t.depth_idx, t.rep), set()).add(filler[0])
+    assert first == {(d, r): {log_lines[slot_start(d, r, n_lines)]} for d, r in _SLOTS}
+    assert len({slot_start(d, r, n_lines) for d, r in _SLOTS}) == 25
 
 
 @pytest.mark.parametrize("depth, where", [(0.0, 0), (1.0, -1)])
@@ -244,7 +251,9 @@ def test_build_tasks_s4_uses_public_builder_and_body_count(monkeypatch, essays, 
     assert t.prompt == make_prompt(doc, target.question, tok)
     assert t.distractors == distractors
     # same body size through the public builder (fresh corpus) gives the same document
-    assert build_lookalike_document(essays, target, body, DEPTHS[t.depth_idx], t.rep,
+    start = slot_start(t.depth_idx, t.rep, len(essays))
+    assert start == 1                                   # slot 10 of 25 over 4 essays
+    assert build_lookalike_document(essays, target, body, DEPTHS[t.depth_idx], start,
                                     tok) == (doc, distractors)
     # count follows body tokens, not prompt length: 2048 // 256 would be 8
     assert abs(body - (2048 - overhead)) <= 16
@@ -260,7 +269,7 @@ def test_build_tasks_s6_uses_public_builder(monkeypatch, essays, tok, log_lines)
         body, doc = [c for c in calls if n.sentence in c[1]][-1]
         assert t.prompt == make_prompt(doc, n.question, tok)
         assert build_log_document(log_lines, n.sentence, body, DEPTHS[t.depth_idx],
-                                  t.rep, tok) == doc
+                                  slot_start(t.depth_idx, t.rep, len(log_lines)), tok) == doc
 
 
 def test_build_tasks_scans_log_once(monkeypatch, essays, tok, log_lines):

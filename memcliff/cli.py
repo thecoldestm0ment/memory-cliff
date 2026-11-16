@@ -1369,17 +1369,28 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     for flag in summary["versions"]["flags"]:
         _warn(flag)
     conf = summary["confirmatory"]
-    _say(f"confirmatory tests (C1, paired exact McNemar, Holm over the {conf['n_evaluable']} "
-         f"evaluable of {conf['n_tests']}, alpha 0.05):")
+    _say(f"confirmatory tests (C1, exact sign-flip test over the 25 slots (depth, rep), slot "
+         f"bootstrap 95 % interval; Holm over the {conf['n_evaluable']} evaluable of "
+         f"{conf['n_tests']}, alpha 0.05):")
     verdicts = {"supported": "supported", "not supported": "not supported",
                 "not evaluable": "평가 불가 / not evaluable"}
     for t in conf["tests"]:
         verdict = verdicts[t["verdict"]]
+        at = ", ".join(map(str, t["ctx_mismatch_lengths"]))
+        dropped = (f"({t['dropped_oom']} out of memory, {t['dropped_ctx_mismatch']} at another "
+                   f"ctx{f' ({at})' if at else ''}, {t['dropped_invalid_or_missing']} "
+                   f"invalid/missing)")
+        effect = (f"diff {_fmt(t['diff'])} [{_fmt(t['diff_ci_low'])}, {_fmt(t['diff_ci_high'])}], "
+                  f"p {_fmt(t['p'], '.3g')}, Holm p {_fmt(t['p_holm'], '.3g')} -> {verdict}")
+        if "n_quads" in t:      # H3: interaction of quads
+            _say(f"  {t['hypothesis']} {t['contrast']}: quads {t['n_quads']}/{t['n_expected']} "
+                 f"{dropped}, {t['n_slots']} slots, drop {t['scen_x']} {_fmt(t['drop_x'])} "
+                 f"{t['scen_y']} {_fmt(t['drop_y'])}, {effect}")
+            continue
         _say(f"  {t['hypothesis']} {t['cond_a']} vs {t['cond_b']}: pairs {t['n_pairs']}/"
-             f"{t['n_expected']} ({t['dropped_oom']} out of memory, "
-             f"{t['dropped_invalid_or_missing']} invalid/missing), b {t['b']} c {t['c']}, "
-             f"diff {_fmt(t['diff'])} [{_fmt(t['diff_ci_low'])}, {_fmt(t['diff_ci_high'])}], "
-             f"p {_fmt(t['p'], '.3g')}, Holm p {_fmt(t['p_holm'], '.3g')} -> {verdict}")
+             f"{t['n_expected']} {dropped}, {t['n_slots']} slots, b {t['b']} c {t['c']}, {effect}")
+        _say(f"      McNemar p over the pairs {_fmt(t['p_pairs_mcnemar'], '.3g')}: "
+             f"{analysis.MCNEMAR_REFERENCE}")
     h1 = summary["h1"]
     _say(f"H1 (descriptive): cliff in {h1['n_with_cliff']} of {h1['n_curves']} C1 curves")
     fits: dict[tuple, list[dict]] = {}

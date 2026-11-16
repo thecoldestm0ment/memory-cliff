@@ -3,8 +3,10 @@
 S4 hides one "The access code for server-NNNN is DDDDDDD." sentence among many
 sentences of the identical format (one per 256 body tokens, at least 4) spread
 evenly through essay filler. S6 hides one sshd "Accepted publickey" line in a
-public system log; the answer is the client IP address. Repetition r of an S6
-document starts at log line r * N // REPS (N lines), i.e. in a different part of the log.
+public system log; the answer is the client IP address. Both builders take the first
+source to read, `start` (S4: essay index, S6: non-blank log line); build_tasks passes
+`haystack.slot_start(depth_idx, rep, number of sources)`, so the 25 slots read different
+parts of the essays or of the log, each slot the same part at every length.
 
 Like `needles.py`, all randomness comes from string-seeded `random.Random`, and
 target keys/values are distinct across the 25 (depth_idx, rep) slots.
@@ -63,17 +65,17 @@ def lookalike_distractors(target: Needle, body_tokens: int,
 
 
 def build_lookalike_document(essays: list[str], target: Needle, body_tokens: int,
-                             depth: float, rep: int, tok: Tokenizer, seed: int = SEED,
+                             depth: float, start: int, tok: Tokenizer, seed: int = SEED,
                              hay: Haystack | None = None) -> tuple[str, tuple[str, ...]]:
-    """Essay filler of about `body_tokens` with the target sentence at `depth` and
-    look-alike distractors (`distractor_count(body_tokens)`) spread evenly.
-    Returns (document, distractor values).
+    """Essay filler of about `body_tokens` from essay `start` (cycling) with the target
+    sentence at `depth` and look-alike distractors (`distractor_count(body_tokens)`)
+    spread evenly. Returns (document, distractor values).
 
     `hay`, if given, is a prepared `Haystack(essays, tok)` reused across calls
     (keeps its token-count cache); `essays` is then not re-read."""
     hay = hay if hay is not None else Haystack(essays, tok)
     inserts, values = lookalike_distractors(target, body_tokens, seed)
-    doc, _ = hay.build(target.sentence, body_tokens, depth, rep, extra=inserts)
+    doc, _ = hay.build(target.sentence, body_tokens, depth, start, extra=inserts)
     return doc, values
 
 
@@ -145,18 +147,12 @@ def _pick_perm(items: tuple[str, ...], seed: int, tag: str) -> list[str]:
     return perm
 
 
-def log_start_line(rep: int, n_lines: int) -> int:
-    """First log line of repetition `rep`: rep * n_lines // REPS, so the REPS repetitions
-    start in different parts of the log (not at neighbouring lines)."""
-    return rep * n_lines // REPS
-
-
 def build_log_document(log_lines: list[str], target_line: str, body_tokens: int,
-                       depth: float, rep: int, tok: Tokenizer,
+                       depth: float, start: int, tok: Tokenizer,
                        hay: Haystack | None = None) -> str:
-    """Log lines in order from line `log_start_line(rep, number of non-blank lines)`
-    (cycling) filling about `body_tokens`, with `target_line` at the line boundary
-    nearest `depth`; joined by '\\n'.
+    """Log lines in order from non-blank line `start` (cycling) filling about
+    `body_tokens`, with `target_line` at the line boundary nearest `depth`; joined by
+    '\\n'. build_tasks passes start = `slot_start(depth_idx, rep, non-blank lines)`.
 
     The target line gets the syslog "Mon DD HH:MM:SS host " prefix of its
     neighbouring line (bare if the neighbours have none), so it has the shape of
@@ -165,4 +161,4 @@ def build_log_document(log_lines: list[str], target_line: str, body_tokens: int,
     a prepared `Haystack.from_lines(log_lines, tok)` reused across calls."""
     hay = hay if hay is not None else Haystack.from_lines(log_lines, tok)
     # one source per non-blank line: the filler for start index s begins at line s
-    return hay.build(target_line, body_tokens, depth, log_start_line(rep, len(hay.sources)))[0]
+    return hay.build(target_line, body_tokens, depth, start)[0]
