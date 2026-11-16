@@ -110,6 +110,42 @@ def test_resume_ignores_partial_last_line(tmp_path):
     assert completed_keys(out) == {"k1"}
 
 
+def test_newline_less_last_line_is_not_completed(tmp_path):
+    # a whole record cut off before its newline is unfinished, as run_condition treats it
+    # (it drops that line before reading the keys), so the CLI's count of pending trials agrees
+    p = tmp_path / "a.jsonl"
+    p.write_text(json.dumps({"trial": "A", "failure": None}) + "\n"
+                 + json.dumps({"trial": "B", "failure": None}))
+    assert completed_keys(p) == {"A"}
+    p.write_text(json.dumps({"trial": "A", "failure": None}))
+    assert completed_keys(p) == set()
+    p.write_text(json.dumps({"trial": "A", "failure": None}) + "\n")
+    assert completed_keys(p) == {"A"}
+
+
+def test_line_separators_in_an_answer_stay_inside_one_record(tmp_path):
+    # json.dumps(ensure_ascii=False) keeps U+0085, U+2028 and U+2029 raw, and str.splitlines()
+    # (every JSON-lines reader) splits on them: a model answer holding one must not split its
+    # record, or the next resume stops on an "unreadable record" in the middle of the file
+    out = tmp_path / "a.jsonl"
+    weird = "4417\u2028\x85\u2029"
+
+    def post(url, json=None, timeout=None):
+        body = _real()
+        if json["prompt"] == T1.prompt:
+            body["content"] = weird
+        return FakeResponse(body)
+
+    run_condition("http://x", [T1, T2], "C1", KV, out, post=post)
+    assert len(out.read_text(encoding="utf-8").splitlines()) == 2
+    assert _lines(out)[0]["output"] == weird
+    assert len(completed_keys(out)) == 2
+    # a file written before (raw separators inside a record) is still read by its newlines
+    out.write_text(json.dumps({"trial": "A", "output": weird}, ensure_ascii=False) + "\n"
+                   + json.dumps({"trial": "B"}) + "\n", encoding="utf-8")
+    assert completed_keys(out) == {"A", "B"}
+
+
 def test_completed_keys_missing_file(tmp_path):
     assert completed_keys(tmp_path / "none.jsonl") == set()
 

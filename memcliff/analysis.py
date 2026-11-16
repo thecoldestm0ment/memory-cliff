@@ -3,19 +3,20 @@
 `analyze_run` reads results/<run_id>/ (and re-measure runs), scores every answer with
 memcliff.scoring against the task files, and writes summary.json plus CSV tables:
 success rates with Wilson intervals, reliable lengths (80/90/95 %), cliffs (H1,
-descriptive), onset lengths (per-length exact McNemar), the three confirmatory tests (C1
-H2/H3/H4, Holm, alpha 0.05), exploratory comparisons, failure shapes (H4, H7), fit lengths
-for small GPUs (H5), H6 memory ratios, speeds, answer-probability margins and
-reproducibility.
+descriptive), onset lengths (per-length exact McNemar, with the Agresti-Min interval of each
+one-length difference), the three confirmatory tests (C1 H2/H3/H4, Holm, alpha 0.05),
+exploratory comparisons, failure shapes (H4, H7), fit lengths for small GPUs (H5), H6 memory
+ratios, speeds, answer-probability margins and reproducibility.
 
 Pooled paired tests (preregistration 4-1, design 12-B): the same answer is reused at every
 length and a slot reads the same text at every length, so pairs are not independent. The
-unit is the slot (depth_idx, rep), 25 of them: per slot the paired differences (H2: over
-scenarios and lengths; H4 and exploratory comparisons: over lengths; H3: the quad
-interactions over lengths) are summed, and the exact two-sided sign-flip test over the slot
-sums gives p. The 95 % interval of the effect is a slot bootstrap (BOOTSTRAP_REPS resamples,
-seed SEED). The exact McNemar p over the pairs (treated as independent) is reported as
-p_pairs_mcnemar, for reference only.
+unit is the slot (depth_idx, rep), 25 of them: a slot's sum d holds every paired difference
+of that slot, over the lengths and, where a comparison pools scenarios, over the scenarios
+too (H2 and the pooled S1+S2+S3 exploratory comparisons; H4 and the one-scenario
+exploratory comparisons: over lengths; H3: the quad interactions over lengths), and the
+exact two-sided sign-flip test over the slot sums gives p. The 95 % interval of the effect
+is a slot bootstrap (BOOTSTRAP_REPS resamples, seed SEED). The exact McNemar p over the
+pairs (treated as independent) is reported as p_pairs_mcnemar, for reference only.
 
 Data rules (preregistration section 6):
 - a trial with several records (request failures are retried): the last line counts;
@@ -1046,20 +1047,32 @@ def paired_compare(df: pd.DataFrame, cond_a: Mapping, cond_b: Mapping,
     return _paired_result(_pairs(df, cond_a, cond_b, lengths)[1])
 
 
+ONSET_FIELDS = ("n", "b", "c", "p", "diff", "diff_ci_low", "diff_ci_high")
+
+
 def _onset(df: pd.DataFrame, cond: Mapping, baseline: Mapping,
-           alpha: float) -> tuple[int | None, list[int], int]:
-    """(onset length, lengths judged, pairs dropped for a ctx mismatch)."""
-    judged = []
+           alpha: float) -> tuple[int | None, list[int], int, list[dict]]:
+    """(onset length, lengths judged up to it, pairs dropped for a ctx mismatch, per length).
+    Per length with pairs (25, one per slot): n, b, c, the exact McNemar p and the
+    difference rate_cond - rate_baseline with its Agresti-Min 95 % interval
+    (preregistration 4-2: the interval of a one-length comparison)."""
+    judged: list[int] = []
+    onset = None
+    per_length = []
     _, pairs, mismatch = _pairs(df, cond, baseline, LENGTHS)
     by_length = dict(tuple(pairs.groupby("length")))
     for n in LENGTHS:
         r = _paired_result(by_length.get(n, pairs.iloc[0:0]))
         if r.n == 0:      # out of memory (or no valid trial) on a side: not judged
             continue
-        judged.append(n)
-        if r.p < alpha and r.b < r.c:
-            return n, judged, len(mismatch)
-    return None, judged, len(mismatch)
+        per_length.append({"length": n, "n": r.n, "b": r.b, "c": r.c, "p": r.p, "diff": r.diff,
+                           "diff_ci_low": r.diff_ci[0], "diff_ci_high": r.diff_ci[1],
+                           "source": MEASURED})
+        if onset is None:
+            judged.append(n)
+            if r.p < alpha and r.b < r.c:
+                onset = n
+    return onset, judged, len(mismatch), per_length
 
 
 def onset_length(df: pd.DataFrame, cond: Mapping, baseline: Mapping,
@@ -1604,10 +1617,14 @@ def _curve_sections(df: pd.DataFrame, table: pd.DataFrame, oom: set) -> dict:
     for (combo, kv, sc) in curve_map:
         if kv == BASELINE_KV or (combo, BASELINE_KV, sc) not in curve_map:
             continue
-        onset, judged, n_mismatch = _onset(df, _cond(combo, kv, sc),
-                                           _cond(combo, BASELINE_KV, sc), ALPHA)
+        onset, judged, n_mismatch, per_length = _onset(df, _cond(combo, kv, sc),
+                                                       _cond(combo, BASELINE_KV, sc), ALPHA)
+        # the comparison at the onset length (None without an onset), then every length
+        at = next((p for p in per_length if p["length"] == onset), {})
         onsets.append({"combo": combo, "kv": kv, "scenario": sc, "baseline": BASELINE_KV,
                        "onset_length": onset, "lengths_judged": judged,
+                       **{k: at.get(k) for k in ONSET_FIELDS},
+                       "per_length": per_length,
                        "dropped_ctx_mismatch": n_mismatch, "source": MEASURED,
                        "exploratory": True})
     onset_of = {(o["combo"], o["kv"], o["scenario"]): o["onset_length"] for o in onsets}
@@ -1785,15 +1802,19 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
             "applies_to": ["confirmatory.tests", "exploratory_tests"],
             "unit": "slot (depth_idx, rep), 25 slots",
             "p": "exact two-sided sign-flip test over the slot sums of the paired differences "
-                 "(H2: summed over scenarios and lengths; H4 and exploratory: over lengths; "
-                 "H3: the quad interactions x = (S3 drop) - (S3c drop), over lengths)",
+                 "(a slot's sum holds every pair of that slot: over lengths, and over "
+                 "scenarios where a comparison pools them, as H2 and the S1+S2+S3 "
+                 "exploratory comparisons do; H3: the quad interactions x = (S3 drop) - "
+                 "(S3c drop), over lengths)",
             "diff_ci": "slot bootstrap 95 % percentile interval (bootstrap_reps resamples of "
                        "the slots, seed bootstrap_seed)",
             "p_pairs_mcnemar": MCNEMAR_REFERENCE,
             "same_ctx": "pairs (H3: quads) whose trials ran at different server ctx are "
                         "dropped and counted: dropped_ctx_mismatch, ctx_mismatch_lengths",
-            "onset_lengths": "per length: exact McNemar over the 25 pairs (one per slot), "
-                             "same ctx rule"},
+            "onset_lengths": "per length: exact McNemar over the 25 pairs (one per slot) and "
+                             "the Agresti-Min 95 % interval of the difference (per_length; "
+                             "n, diff and interval of the onset length on the row), same ctx "
+                             "rule"},
         "tables": {"success_by_length": "success_by_length.csv",
                    "success_by_depth": "success_by_depth.csv",
                    "failure_shapes": "failure_shapes.csv",

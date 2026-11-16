@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import tarfile
@@ -14,7 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from memcliff import cli, memory
+from memcliff import cli, memory, runner
+from memcliff import tasks as tasks_mod
 from memcliff.cli import main
 from memcliff.config import (
     COMBOS, LENGTHS, MEMORY_CURVE_CTXS, KVSpec, Scenario, ctx_ladder, trial_key,
@@ -29,6 +31,14 @@ F16 = KVSpec("f16", "f16")
 NO_FEATS = ServerFeatures(False, None)
 S1, S2, S3, S3C = Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S3C
 V100 = "Tesla V100-SXM2-16GB"
+
+
+@pytest.fixture(autouse=True)
+def _no_nvidia_smi_by_default(monkeypatch):
+    """Every test starts on a machine without nvidia-smi, as at home; a test that needs GPUs
+    says so (_gpus_visible, _smi_four_v100, or its own patch). Without this the suite fails on
+    the GPU server, whose real nvidia-smi lists 4 GPUs (docs/runbook.md runs it there)."""
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
 
 
 def _uuid(i: int) -> str:
@@ -406,6 +416,38 @@ def test_condition_already_complete_is_skipped(world, tmp_path):
     assert len(w.servers) == 1 and len(_status_lines(job)) == 1
 
 
+def test_cli_pending_matches_runner_after_cut_line(world, tmp_path, monkeypatch, capsys):
+    # the last record was written whole but its newline never was: the CLI counts that trial
+    # as pending, as run_condition does, so it is run again instead of the condition being
+    # reported complete (and the record then cut away by the next run)
+    w = world()
+    monkeypatch.setattr(cli, "run_condition", runner.run_condition)    # the real runner
+    sent = []
+
+    def post(url, json, timeout):
+        sent.append(json["prompt"])
+        n = int(json["prompt"].split()[2])          # _task prompts: "prompt S1 <length> <d> <r>"
+        return _JsonResponse({"content": "ans", "tokens_evaluated": n, "truncated": False,
+                              "timings": {"prompt_per_second": 500.0,
+                                          "predicted_per_second": 50.0}})
+
+    monkeypatch.setattr(cli, "_progress_post", lambda label, total: post)
+    tasks = [_task(S1, 2048), _task(S1, 8192)]
+    job = _job(tmp_path, tasks)
+    answers = job.answers_path(F16)
+    answers.parent.mkdir(parents=True)
+    recs = [json.dumps({"trial": cli._trial(C1, F16, t), "valid": True, "failure": None})
+            for t in tasks]
+    answers.write_text(recs[0] + "\n" + recs[1])            # the second newline is missing
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    assert "1 of 2 trials to run" in capsys.readouterr().out
+    assert sent == [tasks[1].prompt] and len(w.servers) == 1
+    lines = answers.read_text().splitlines(keepends=True)
+    assert len(lines) == 2 and all(line.endswith("\n") for line in lines)
+    redone = json.loads(lines[1])
+    assert redone["trial"] == cli._trial(C1, F16, tasks[1]) and redone["valid"] is True
+
+
 def test_no_nvidia_smi_means_no_sampler_and_unknown_sharing(world, tmp_path, monkeypatch):
     world()
 
@@ -529,6 +571,48 @@ def test_job_manifest_mismatch_is_setup_error(tmp_path):
     job._tasks = None
     with pytest.raises(cli.SetupError, match="sha256"):
         job.tasks()
+
+
+def _rewrite_manifest(model_dir: Path, **change) -> None:
+    """Rewrite the manifest with `change` applied; a value None removes that key."""
+    manifest = json.loads((model_dir / "manifest.json").read_text())
+    manifest.update(change)
+    manifest = {k: v for k, v in manifest.items() if v is not None}
+    (model_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+@pytest.mark.parametrize("generator, shown", [(None, 1), ("one below", None)])
+def test_old_task_manifest_refused(monkeypatch, tmp_path, capsys, generator, shown):
+    # task files built before the documents started per slot (Task 17): their manifest has
+    # no generator version (written before it existed: version 1) or a smaller one, so no
+    # run command and no memory curve may use them
+    old = tasks_mod.TASKS_GENERATOR - 1 if generator == "one below" else None
+    shown = old if shown is None else shown
+    model_dir = _write_task_files(tmp_path / "tasks", _grid((S1,), (2048,)))
+    _rewrite_manifest(model_dir, generator=old)
+    job = _job(tmp_path, [_task(S1, 2048)])
+    job._tasks = None
+    with pytest.raises(cli.SetupError) as e:
+        job.tasks()
+    assert (f"task files of llama31-8b-q4km were built by an older generator (version {shown}); "
+            "rebuild: gen-tasks --force") in str(e.value)
+    # memory-curve reads the same task files the same way
+    args = _memory_curve_env(monkeypatch, tmp_path, [[], []])
+    _rewrite_manifest(tmp_path / "tasks" / COMBOS["C2"].model.id, generator=old)
+    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: pytest.fail("measured"))
+    assert main(args) == 2
+    assert "task files of llama31-8b-q8 were built by an older generator" in capsys.readouterr().err
+
+
+def test_new_manifest_accepted(tmp_path):
+    model_dir = _write_task_files(tmp_path / "tasks", _grid((S1,), (2048,)))
+    manifest = json.loads((model_dir / "manifest.json").read_text())
+    assert manifest["generator"] == tasks_mod.TASKS_GENERATOR == 2
+    for generator in (tasks_mod.TASKS_GENERATOR, tasks_mod.TASKS_GENERATOR + 1):
+        _rewrite_manifest(model_dir, generator=generator)
+        job = _job(tmp_path, [_task(S1, 2048)])
+        job._tasks = None
+        assert [cli._cell(t) for t in job.tasks()] == [(S1, 2048, 0, 0)]
 
 
 # ---------------------------------------------------------------- re-invocation (fix round 1)
@@ -920,6 +1004,7 @@ def test_gen_tasks_writes_tasks_and_manifest(gen_env):
     w, args, model_dir = gen_env
     assert main(args + ["--lengths", "2048", "--reps", "1", "--scenarios", "S1,S2"]) == 0
     manifest = json.loads((model_dir / "manifest.json").read_text())
+    assert manifest.pop("generator") == tasks_mod.TASKS_GENERATOR
     assert set(manifest) == {"S1.jsonl", "S2.jsonl"}
     for name, sha in manifest.items():
         assert sha == hashlib.sha256((model_dir / name).read_bytes()).hexdigest()
@@ -939,6 +1024,21 @@ def test_gen_tasks_keeps_existing_files_unless_forced(gen_env):
     assert len(w.servers) == 1  # nothing to build, no server
     assert main(small + ["--force"]) == 0
     assert len(w.servers) == 2 and (model_dir / "S1.jsonl").read_bytes() == before
+
+
+def test_gen_tasks_does_not_relabel_files_of_an_older_generator(gen_env, capsys):
+    # pulling a commit that bumps TASKS_GENERATOR and running gen-tasks without --force must
+    # not keep the old files under a manifest that now says they are new
+    w, args, model_dir = gen_env
+    small = args + ["--lengths", "2048", "--reps", "1", "--scenarios", "S1"]
+    assert main(small) == 0
+    _rewrite_manifest(model_dir, generator=None)        # as written before the version existed
+    assert main(small) == 2
+    assert "older generator (version 1); rebuild: gen-tasks --force" in capsys.readouterr().err
+    assert len(w.servers) == 1                          # nothing was built
+    assert "generator" not in json.loads((model_dir / "manifest.json").read_text())
+    assert main(small + ["--force"]) == 0
+    assert json.loads((model_dir / "manifest.json").read_text())["generator"] == 2
 
 
 def test_gen_tasks_s6_needs_log_file(gen_env, tmp_path, capsys):
@@ -1355,6 +1455,22 @@ def test_check_fails_on_missing_inputs(monkeypatch, lab, capsys):
     (lab["models"] / COMBOS["C3"].model.gguf_file).unlink()
     assert main(_check_args(lab)) != 0
     assert COMBOS["C3"].model.gguf_file in capsys.readouterr().err
+
+
+def test_check_without_git_names_conda_activate(monkeypatch, lab, capsys):
+    # a server shell without the conda env: git (only in the env there) is missing, and the
+    # preregistration and repository records need it
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    which = shutil.which
+    monkeypatch.setattr(cli.shutil, "which",
+                        lambda name, *a, **k: None if name == "git" else which(name, *a, **k))
+    assert main(_check_args(lab)) == 1
+    err = capsys.readouterr().err
+    assert ('error: git is not on PATH: activate the conda env first '
+            '(conda activate "$PWD/.venv")') in err
+    assert "check FAILED" in err
+    env = json.loads((lab["results"] / "run1" / "env.json").read_text())
+    assert any("conda activate" in p for p in env["problems"])
 
 
 def test_check_model_path_override(monkeypatch, lab, tmp_path):

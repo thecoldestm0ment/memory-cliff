@@ -3,12 +3,16 @@
 Commands, in the order docs/runbook.md uses them:
 
   check         record the environment in results/<run_id>/env-<UTC time>.json (env.json is
-                a copy of the latest). Fails on a missing binary/model/essays, a CUDA build
-                without the needed FlashAttention K/V combinations, with GGML_CUDA_FA off or
-                without nvidia-smi, a llama.cpp checkout other than LLAMA_CPP_VERSION, or
-                other processes on the selected GPUs (unless --allow-shared)
-  gen-tasks     tasks/<model_id>/<scenario>.jsonl + manifest.json (file -> sha256), built
-                with the model's own tokenizer through a short-lived llama-server
+                a copy of the latest). Fails on a missing binary/model/essays, git not on
+                PATH (the server's conda env is not activated), a CUDA build without the
+                needed FlashAttention K/V combinations, with GGML_CUDA_FA off or without
+                nvidia-smi, a llama.cpp checkout other than LLAMA_CPP_VERSION, or other
+                processes on the selected GPUs (unless --allow-shared)
+  gen-tasks     tasks/<model_id>/<scenario>.jsonl + manifest.json (file -> sha256, and
+                "generator": tasks.TASKS_GENERATOR), built with the model's own tokenizer
+                through a short-lived llama-server. Every command that reads task files
+                refuses those of an older generator; gen-tasks rebuilds them with --force
+                (and will not keep them under a new manifest without it)
   dry-run       --combo C1 (default) | C2 | C3: that combo's model and phase KV conditions,
                 S1-S3, lengths 2048/8192, depth 0.5, rep 0 (C1: 36 trials, C2/C3: 18) into
                 dry_run (C1) or dry_run_<combo>; --capture-fallback adds q5_1-q5_1 to capture
@@ -138,14 +142,14 @@ from memcliff.config import (
 )
 from memcliff.haystack import load_corpus
 from memcliff.memory import GpuSample, GpuSampler, measure_memory_curve
-from memcliff.runner import RunAborted, completed_keys, run_condition
+from memcliff.runner import RunAborted, completed_keys, record_line, run_condition
 from memcliff.scoring import score
 from memcliff.server import (
     FALLBACK_RE, CtxMismatch, KVMismatch, LlamaServer, LogParseError, ServerFeatures, ServerOOM,
     ServerStartError, _is_oom, check_ctx, check_kv, parse_server_log, probe_features,
     server_command, server_env,
 )
-from memcliff.tasks import Task, build_tasks, read_tasks, write_tasks
+from memcliff.tasks import TASKS_GENERATOR, Task, build_tasks, read_tasks, write_tasks
 from memcliff.tokenizer import ServerTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -155,6 +159,7 @@ DEFAULT_BINARY = "~/llama.cpp/build/bin/llama-server"
 DEFAULT_MODELS = "~/models"
 DEFAULT_PORT = 8090
 MANIFEST = "manifest.json"
+MANIFEST_GENERATOR = "generator"   # manifest key: tasks.TASKS_GENERATOR of the files' builder
 JOB_META = "job_meta.json"
 LOCK_FILE = ".lock"     # <job>/.lock: one command writes a job folder at a time
 # job_meta.json entries that must not change while a job folder is resumed ("gpu_uuids" is
@@ -253,7 +258,7 @@ def _append_jsonl(path: Path, record: dict) -> None:
     """Append one JSON line and fsync it (a status line must survive a power loss)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.write(record_line(record))
         f.flush()
         os.fsync(f.fileno())
 
@@ -399,6 +404,11 @@ def _repo_state() -> dict:
             "dirty": None if status is None else bool(status)}
 
 
+# check: the preregistration and repository records call git, which the server has only in
+# the conda env (design 12-B)
+GIT_MISSING = 'git is not on PATH: activate the conda env first (conda activate "$PWD/.venv")'
+
+
 def _require_prereg() -> bool:
     if _preregistration_committed():
         return True
@@ -523,9 +533,23 @@ def _gpu_names(gpus: Sequence[int]) -> list[str]:
 
 
 def _write_manifest(model_dir: Path) -> dict[str, str]:
-    manifest = {p.name: _sha256_file(p) for p in sorted(model_dir.glob("*.jsonl"))}
+    """manifest.json: task file name -> sha256 of every *.jsonl, and the generator version
+    (TASKS_GENERATOR) under MANIFEST_GENERATOR. Returns the file entries."""
+    files = {p.name: _sha256_file(p) for p in sorted(model_dir.glob("*.jsonl"))}
+    manifest = {**files, MANIFEST_GENERATOR: TASKS_GENERATOR}
     (model_dir / MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    return manifest
+    return files
+
+
+def _generator_problem(manifest: dict, model_id: str) -> str | None:
+    """Why task files under `manifest` must not be used: built by an older generator than
+    TASKS_GENERATOR (a manifest without the version was written before it existed: 1)."""
+    found = manifest.get(MANIFEST_GENERATOR, 1)
+    if isinstance(found, int) and not isinstance(found, bool) and found >= TASKS_GENERATOR:
+        return None
+    return (f"task files of {model_id} were built by an older generator (version {found}); "
+            f"rebuild: gen-tasks --force --model-id {model_id} ... (this code builds version "
+            f"{TASKS_GENERATOR}; a phase already started with the old files cannot be resumed)")
 
 
 def _version_meta(binary: Path, model_path: Path) -> dict:
@@ -646,6 +670,9 @@ def _load_job_tasks(job: Job) -> list[Task]:
     manifest = _read_json_file(manifest_path, "task manifest",
                                f"Run gen-tasks for {job.combo.model.id} again: existing task "
                                "files are kept and the manifest is rewritten")
+    stale = _generator_problem(manifest, job.combo.model.id)
+    if stale:
+        raise SetupError(stale)
     tasks: list[Task] = []
     for sc in job.scenarios:
         path = model_dir / f"{sc.value}.jsonl"
@@ -1410,6 +1437,23 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     return 0
 
 
+def _refuse_relabelling(model_dir: Path, todo: Sequence[Scenario], model_id: str) -> None:
+    """SetupError if gen-tasks would keep task files (the *.jsonl it does not rebuild) whose
+    manifest names an older generator: the manifest it writes would call them current. A
+    missing or unreadable manifest (gen-tasks cut off before writing it) is not judged."""
+    rebuilt = {f"{sc.value}.jsonl" for sc in todo}
+    kept = [p for p in model_dir.glob("*.jsonl") if p.name not in rebuilt]
+    if not kept:
+        return
+    try:
+        manifest = json.loads((model_dir / MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    stale = _generator_problem(manifest, model_id) if isinstance(manifest, dict) else None
+    if stale:
+        raise SetupError(stale)
+
+
 def cmd_gen_tasks(args: argparse.Namespace) -> int:
     combo = next(c for c in COMBOS.values() if c.model.id == args.model_id)
     scenarios = args.scenarios or _model_scenarios(args.model_id)
@@ -1420,6 +1464,7 @@ def cmd_gen_tasks(args: argparse.Namespace) -> int:
     model_dir = Path(args.tasks_dir) / args.model_id
     todo = [sc for sc in scenarios
             if args.force or not (model_dir / f"{sc.value}.jsonl").exists()]
+    _refuse_relabelling(model_dir, todo, args.model_id)
     for sc in scenarios:
         if sc not in todo:
             _say(f"{model_dir / f'{sc.value}.jsonl'} exists; kept (--force rebuilds it)")
@@ -1464,7 +1509,7 @@ def cmd_gen_tasks(args: argparse.Namespace) -> int:
                 _say(f"  {path}: {len(tasks)} tasks, sha256 {sha[:16]}, "
                      f"{time.monotonic() - t0:.0f} s")
     manifest = _write_manifest(model_dir) if model_dir.is_dir() else {}
-    _say(f"{model_dir / MANIFEST}: {len(manifest)} files")
+    _say(f"{model_dir / MANIFEST}: {len(manifest)} files, generator {TASKS_GENERATOR}")
     return 0
 
 
@@ -1651,6 +1696,8 @@ def _env_problems(env: dict) -> list[str]:
 
 def cmd_check(args: argparse.Namespace) -> int:
     problems = list(_missing_inputs(args))
+    if shutil.which("git") is None:     # on the server git comes only with the conda env
+        problems.append(GIT_MISSING)
     env = _collect_env(args)
     problems += _env_problems(env)
     procs: list[tuple[int, str, int]] | None = None     # None: unknown

@@ -29,6 +29,10 @@ BodyBuilder = Callable[[int], tuple[str, tuple[str, ...]]]  # body tokens -> (do
 
 PROMPT_TOLERANCE = 16
 ANSWER_INSTRUCTION = "Answer with the exact value only."
+# Version of the task construction, written into each model's manifest by gen-tasks; run
+# commands refuse task files of an older one (or of a manifest without it: version 1).
+# 2: documents start per slot (slot_start, Task 17), not per rep.
+TASKS_GENERATOR = 2
 
 
 @dataclass(frozen=True)

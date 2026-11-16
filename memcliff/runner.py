@@ -115,14 +115,32 @@ def extract_top2(resp: dict) -> list:
     return out
 
 
+# JSON allows these raw inside strings and json.dumps(ensure_ascii=False) keeps them, but
+# str.splitlines() splits on them: escaped, one record always reads back as one line
+_LINE_BREAKS = {"\x85": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"}
+
+
+def record_line(obj: dict) -> str:
+    """One JSON-lines record: `obj` as JSON (non-ASCII kept) with U+0085, U+2028 and U+2029
+    escaped, then "\\n"."""
+    text = json.dumps(obj, ensure_ascii=False)
+    for raw, escaped in _LINE_BREAKS.items():
+        text = text.replace(raw, escaped)
+    return text + "\n"
+
+
 def completed_keys(path: Path) -> set[str]:
     """Trial keys already settled: valid or invalid records, not request failures
-    (those are retried). An unreadable last line (a write cut off by an
-    interruption) is ignored; an unreadable earlier line is an error."""
+    (those are retried). A last line without its newline is unfinished even when it
+    holds a whole record (a write cut off by an interruption): run_condition drops it
+    before resuming, so it does not count here either, and the CLI's count of pending
+    trials agrees with the runner. An unreadable last line is ignored; an unreadable
+    earlier line is an error."""
     path = Path(path)
     if not path.exists():
         return set()
-    lines = path.read_text(encoding="utf-8").splitlines()
+    # records end with "\n" (record_line); the piece after the last "\n" is "" or unfinished
+    lines = path.read_text(encoding="utf-8").split("\n")[:-1]
     keys = set()
     for i, line in enumerate(lines):
         if not line.strip():
@@ -235,7 +253,7 @@ def run_condition(base_url: str, tasks: list[Task], combo_id: str, kv: KVSpec,
                 except InvalidResponse as e:
                     failure, error = FAILURE_INVALID, str(e)
             rec = _record(task, combo_id, kv, resp, failure, error)
-            f.write(json.dumps({**asdict(rec), **stamp}, ensure_ascii=False) + "\n")
+            f.write(record_line({**asdict(rec), **stamp}))
             f.flush()
             os.fsync(f.fileno())    # on disk before the next trial (power loss, kill -9)
             done_keys.add(key)

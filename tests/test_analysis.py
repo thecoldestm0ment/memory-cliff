@@ -507,6 +507,38 @@ def test_analyze_and_cli_show_slot_tests_and_ctx_mismatch(world, capsys, tmp_pat
     assert "quads 175/200" in out
 
 
+def test_onset_rows_carry_agresti_min_ci(world, tmp_path):
+    # preregistration 4-2: a one-length comparison (25 pairs, one per slot) reports the
+    # Agresti-Min interval of its difference; an onset row carries it at its onset length
+    # and for every length with pairs
+    results, tasks_dir, files = world
+    q4_wrong = lambda sc, n, d, r: n >= 65536 or (n == 32768 and d == 0)    # 32768: 0:5
+    write_job(results / "run1", "phase1",
+              grid(F16, ("S1",)) + grid(Q8, ("S1",)) + grid(Q4, ("S1",), wrong=q4_wrong),
+              [status(F16), status(Q8), status(Q4)], files)
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    rows = {(o["kv"], o["scenario"]): o for o in s["onset_lengths"]}
+    q4 = rows[(Q4, "S1")]
+    assert q4["onset_length"] == 65536
+    assert (q4["n"], q4["b"], q4["c"]) == (25, 0, 25) and q4["diff"] == pytest.approx(-1.0)
+    assert (q4["diff_ci_low"], q4["diff_ci_high"]) == pytest.approx(agresti_min_ci(0, 25, 25))
+    per = {p["length"]: p for p in q4["per_length"]}
+    assert sorted(per) == list(LENGTHS)
+    assert (per[32768]["n"], per[32768]["b"], per[32768]["c"]) == (25, 0, 5)
+    assert per[32768]["p"] == pytest.approx(0.0625) and per[32768]["diff"] == pytest.approx(-0.2)
+    assert (per[32768]["diff_ci_low"], per[32768]["diff_ci_high"]) == pytest.approx(
+        agresti_min_ci(0, 5, 25))
+    assert per[2048]["diff"] == 0.0
+    assert (per[2048]["diff_ci_low"], per[2048]["diff_ci_high"]) == pytest.approx(
+        agresti_min_ci(0, 0, 25))
+    q8 = rows[(Q8, "S1")]                       # no onset: nothing at an onset length
+    assert q8["onset_length"] is None
+    assert (q8["n"], q8["diff"], q8["diff_ci_low"], q8["diff_ci_high"]) == (None,) * 4
+    assert len(q8["per_length"]) == len(LENGTHS)
+    assert "Agresti-Min" in s["paired_methods"]["onset_lengths"]
+    assert numbers_without_source(s) == []
+
+
 def test_confirmatory_reduced_ctx_pairs_counted():
     df = frame([("C1", KONLY, "S3"), ("C1", VONLY, "S3")],
                reduced=lambda combo, kv, sc, n, d, r: kv == KONLY and n == 98304)

@@ -52,10 +52,11 @@ def split_sentences(text: str) -> list[Unit]:
 
 
 def slot_start(depth_idx: int, rep: int, n_sources: int) -> int:
-    """First source (essay, or log line) of the documents of slot (depth_idx, rep): slot
-    number depth_idx * REPS + rep, times n_sources // (len(DEPTHS) * REPS). The 25 slots
-    start at places spread over the whole corpus (all different when n_sources >= 25), and
-    a slot starts at the same place at every length ("same board")."""
+    """First source (essay, or log line) of the documents of slot (depth_idx, rep):
+    (slot * n_sources) // (len(DEPTHS) * REPS) with slot = depth_idx * REPS + rep (the
+    product first, then the floor division). The 25 slots start at places spread over the
+    whole corpus (all different when n_sources >= 25), and a slot starts at the same place
+    at every length ("same board")."""
     return (depth_idx * REPS + rep) * n_sources // (len(DEPTHS) * REPS)
 
 
