@@ -156,6 +156,39 @@ def test_gpu_names_without_nvidia_smi_is_empty(monkeypatch):
     assert memory.gpu_names((0, 1)) == []
 
 
+UUID_0 = "GPU-6b1c3f0e-2a4d-4c55-9e10-7f00000000a0"   # tests/fixtures/nvidia_smi_gpus_uuid.csv
+UUID_2 = "GPU-6b1c3f0e-2a4d-4c55-9e10-7f00000000a2"
+
+
+def test_gpu_uuids_in_selected_order(monkeypatch):        # fixture nvidia_smi_gpus_uuid.csv
+    seen = _fake_smi(monkeypatch)
+    assert memory.gpu_uuids((2, 0)) == [UUID_2, UUID_0]
+    assert seen == [["--query-gpu=index,uuid", "--format=csv,noheader,nounits"]]
+    assert memory.gpu_uuids(()) == [] and len(seen) == 1     # nothing selected: no call
+    with pytest.raises(ValueError, match="GPU 7"):
+        memory.gpu_uuids((0, 7))
+
+
+def test_gpu_uuids_without_nvidia_smi_is_empty(monkeypatch):
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    monkeypatch.setattr(memory, "_run_smi", lambda args: pytest.fail("no nvidia-smi to call"))
+    assert memory.gpu_uuids((0, 1)) == []
+
+
+def test_gpu_peaks_per_gpu():
+    # a 200 ms sampler on a pair: rows of GPU 0 and 1 interleaved, one row per GPU per sample
+    samples = parse_gpu_csv("# SYNTHETIC\n"
+                            "2026/11/20 10:00:00.000, 0, 900, 16384, 0\n"
+                            "2026/11/20 10:00:00.000, 1, 800, 16384, 0\n"
+                            "2026/11/20 10:00:00.200, 0, 9100, 16384, 40\n"
+                            "2026/11/20 10:00:00.200, 1, 15100, 16384, 90\n"
+                            "2026/11/20 10:00:00.400, 0, 12200, 16384, 99\n"
+                            "2026/11/20 10:00:00.400, 1, 14000, 16384, 99\n"
+                            "2026/11/20 10:00:00.600, 7000, 32768, 5\n")   # no GPU number: ignored
+    assert memory.gpu_peaks(samples) == {0: (900, 12200, 16384), 1: (800, 15100, 16384)}
+    assert memory.gpu_peaks([]) == {}
+
+
 def test_other_processes_filtered_by_selected_gpus(monkeypatch):
     # apps fixture: one foreign process on GPU uuid of index 3
     _fake_smi(monkeypatch)
@@ -463,6 +496,18 @@ def test_memory_curve_default_is_gpu_0(monkeypatch, tmp_path):
                          tmp_path / "mem.jsonl", feats=NO_FEATS, post=server_cls.post,
                          sleep=NO_SLEEP)
     assert set(reads) == {(0,)} and server_cls.envs[0]["CUDA_VISIBLE_DEVICES"] == "0"
+
+
+def test_memory_curve_passes_the_gpu_uuid_to_the_server(monkeypatch, tmp_path):
+    server_cls = _fake_server_class()
+    monkeypatch.setattr(memory, "LlamaServer", server_cls)
+    reads = []
+    monkeypatch.setattr(memory, "_used_mib", lambda indices=(0,): reads.append(tuple(indices)) or 1)
+    measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (KVSpec("f16", "f16"),), (4096,),
+                         tmp_path / "mem.jsonl", feats=NO_FEATS, post=server_cls.post,
+                         sleep=NO_SLEEP, gpus=(2,), uuids=(UUID_2,))
+    assert server_cls.envs[0]["CUDA_VISIBLE_DEVICES"] == UUID_2
+    assert set(reads) == {(2,)}                 # memory is still read by the nvidia-smi number
 
 
 def test_memory_curve_server_env_has_no_llama_arg_variables(monkeypatch, tmp_path):

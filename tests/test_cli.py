@@ -1,6 +1,7 @@
 """Tests for the command line (memcliff.cli). No real llama-server or GPU is used."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -29,11 +30,27 @@ S1, S2, S3, S3C = Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S3C
 V100 = "Tesla V100-SXM2-16GB"
 
 
+def _uuid(i: int) -> str:
+    """The uuid of GPU i in tests/fixtures/nvidia_smi_gpus_uuid.csv."""
+    return f"GPU-6b1c3f0e-2a4d-4c55-9e10-7f00000000a{i}"
+
+
 def _gpus_visible(monkeypatch, n: int, name: str = V100) -> None:
     """nvidia-smi present and listing GPUs 0 .. n-1, all of model `name`."""
     monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
     monkeypatch.setattr(memory, "visible_gpus", lambda: list(range(n)))
     monkeypatch.setattr(memory, "gpu_names", lambda indices: [name] * len(indices))
+    monkeypatch.setattr(memory, "gpu_uuids", lambda indices: [_uuid(i) for i in indices])
+
+
+def _smi_four_v100(monkeypatch) -> None:
+    """The real nvidia-smi parsing on the 4-GPU server's output (uuids of
+    tests/fixtures/nvidia_smi_gpus_uuid.csv), with no other compute process."""
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
+    outputs = {"--query-gpu=index,uuid": (FIXTURES / "nvidia_smi_gpus_uuid.csv").read_text(),
+               "--query-gpu=index,name": "".join(f"{i}, {V100}\n" for i in range(4)),
+               memory.APPS_QUERY: ""}
+    monkeypatch.setattr(memory, "_run_smi", lambda args: outputs[args[0]])
 
 
 # ---------------------------------------------------------------- brief tests
@@ -60,6 +77,7 @@ def test_phase_iterates_conditions_in_order(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     seen = []
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(cli, "_port_free", lambda port: True)
     monkeypatch.setattr(cli, "_run_one_condition", lambda combo, kv, *a, **k: seen.append(kv.label) or "ok")
     main(["run", "--phase", "2"])
     assert seen == ["q4_0-f16", "f16-q4_0", "q8_0-q4_0"]
@@ -209,7 +227,10 @@ class World:
                 failed = len(self.calls) == 1 and (t.length, t.depth_idx) in self.request_fail
                 f.write(json.dumps({"trial": key, "valid": not failed,
                                     "failure": "request" if failed else None,
-                                    "output": t.answer, **(stamp or {})}) + "\n")
+                                    "output": t.answer,
+                                    "tokens_evaluated": None if failed else t.prompt_tokens,
+                                    "prompt_per_second": None if failed else 512.0,
+                                    **(stamp or {})}) + "\n")
         return RunSummary(len(tasks), 0, 0)
 
 
@@ -398,8 +419,9 @@ def test_no_nvidia_smi_means_no_sampler_and_unknown_sharing(world, tmp_path, mon
 
 
 class _FakeSampler:
-    def __init__(self, out_csv, gpus=()):
+    def __init__(self, out_csv, interval_ms=1000, gpus=()):
         self.out_csv = Path(out_csv)
+        self.interval_ms = interval_ms
         self.gpus = gpus
 
     def start(self):
@@ -437,8 +459,9 @@ def test_with_nvidia_smi_samples_gpu_and_records_sharing(world, tmp_path, monkey
     samplers = []
 
     class FakeSampler:
-        def __init__(self, out_csv, gpus=()):
+        def __init__(self, out_csv, interval_ms=1000, gpus=()):
             self.out_csv, self.started, self.stopped = Path(out_csv), False, False
+            self.interval_ms = interval_ms
             samplers.append(self)
 
         def start(self):
@@ -453,6 +476,7 @@ def test_with_nvidia_smi_samples_gpu_and_records_sharing(world, tmp_path, monkey
     assert _status_lines(job)[0]["shared_gpu"] is True
     [s] = samplers
     assert s.started and s.stopped and s.out_csv == job.out_dir / "gpu" / "C1_f16-f16.csv"
+    assert s.interval_ms == 1000                     # once a second (placement-check: 200 ms)
 
 
 def test_run_job_moves_on_after_mismatch(world, tmp_path):
@@ -593,6 +617,12 @@ def test_warns_about_kv_mismatch_in_another_job_folder(world, tmp_path, capsys):
     # a folder moved aside (dry_run.old) is not a job folder: no warning
     assert cli._run_one_condition(C1, F16, job) == "ok"
     assert "kv_mismatch" not in capsys.readouterr().err
+    # a placement check is one (the same build ran it): warned about as well
+    (run_dir / "placement_C1_gpus0-1").mkdir()
+    (run_dir / "placement_C1_gpus0-1" / "status.jsonl").write_text(json.dumps(
+        {"phase": "placement", "combo": "C1", "kv": "q8_0-q8_0", "status": "kv_mismatch"}) + "\n")
+    assert cli._run_one_condition(C1, KVSpec("q8_0", "q8_0"), job) == "ok"
+    assert str(run_dir / "placement_C1_gpus0-1" / "status.jsonl") in capsys.readouterr().err
 
 
 def test_run_job_says_stop_after_kv_mismatch(world, tmp_path, capsys):
@@ -637,7 +667,8 @@ def test_job_meta_records_and_compares_environment_variables(world, tmp_path, mo
 
 
 GPU_COMMANDS = [["check"], ["run", "--phase", "1"], ["dry-run"], ["copy-check"],
-                ["rerun-subset"], ["memory-curve", "--combo", "C1"]]
+                ["rerun-subset"], ["placement-check", "--gpus", "0,1"],
+                ["memory-curve", "--combo", "C1"]]
 
 
 @pytest.mark.parametrize("command", GPU_COMMANDS, ids=lambda c: c[0])
@@ -683,6 +714,7 @@ def test_job_meta_refuses_rebuilt_tasks(world, tmp_path):
 # ---------------------------------------------------------------- dry-run, rerun
 def _capture_conditions(monkeypatch):
     seen = []
+    monkeypatch.setattr(cli, "_port_free", lambda port: True)   # whatever runs on this machine
     monkeypatch.setattr(cli, "_run_one_condition",
                         lambda combo, kv, job, capture=False: seen.append((combo.id, kv.label, capture, job)) or "ok")
     return seen
@@ -851,6 +883,7 @@ def test_copy_check_command_end_to_end(monkeypatch, tmp_path, capsys):
         return "ok"
 
     monkeypatch.setattr(cli, "_run_one_condition", fake_condition)
+    monkeypatch.setattr(cli, "_port_free", lambda port: True)
     rc = main(["copy-check", "--tasks-dir", str(tmp_path / "tasks"),
                "--results-dir", str(tmp_path / "results")])
     out, err = capsys.readouterr()
@@ -1108,8 +1141,8 @@ def test_sigterm_during_a_condition_stops_server_and_sampler(world, tmp_path, mo
     class Sampler(_FakeSampler):
         stopped = False
 
-        def __init__(self, out_csv, gpus=()):
-            super().__init__(out_csv)
+        def __init__(self, out_csv, interval_ms=1000, gpus=()):
+            super().__init__(out_csv, interval_ms, gpus)
             samplers.append(self)
 
         def stop(self):
@@ -1166,6 +1199,7 @@ def test_broken_manifest_through_main_is_a_message(monkeypatch, tmp_path, capsys
     model_dir.mkdir(parents=True)
     (model_dir / "manifest.json").write_text("{cut off")
     job = _job(tmp_path, [_task(S1, 2048)])
+    monkeypatch.setattr(cli, "_port_free", lambda port: True)
     assert main(["copy-check", "--tasks-dir", str(tmp_path / "tasks"), "--results-dir",
                  str(tmp_path / "results"), "--binary", str(job.binary),
                  "--model-path", str(job.model_path)]) == 2
@@ -1329,17 +1363,6 @@ def test_env_problems_cuda_build_without_nvidia_smi():
     assert cli._env_problems(cpu) == []                 # CPU build (home check): fine
 
 
-def test_env_problems_several_gpus_need_cuda_visible_devices():
-    two = [{"index": "0", "name": "RTX 3090"}, {"index": "1", "name": "RTX 3090"}]
-    [problem] = cli._env_problems(_env(gpu=two, env_vars={}))
-    assert "CUDA_VISIBLE_DEVICES" in problem and "2 GPUs" in problem and "--gpus" in problem
-    assert cli._env_problems(_env(gpu=two, env_vars={"CUDA_VISIBLE_DEVICES": "0"})) == []
-    assert cli._env_problems(_env(gpu=two[:1], env_vars={})) == []
-    # only without --gpus: GPUs selected with it are not "several visible GPUs"
-    assert cli._env_problems(_env(gpu=two, env_vars={}, gpus=[0, 1])) == []
-    assert cli._env_problems(_env(gpu=two, env_vars={}, gpus=[1])) == []
-
-
 def test_check_with_two_gpus_needs_the_gpus_option(monkeypatch, lab, capsys):
     _gpus_visible(monkeypatch, 2)
     monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids, indices=None: [])
@@ -1468,9 +1491,9 @@ def test_condition_runs_the_server_on_the_selected_pair(world, tmp_path, monkeyp
                         lambda own_pids, indices=None: asked.append(indices) or [])
     samplers = []
 
-    def sampler(out_csv, gpus=()):
+    def sampler(out_csv, interval_ms=1000, gpus=()):
         samplers.append(gpus)
-        return _FakeSampler(out_csv, gpus)
+        return _FakeSampler(out_csv, interval_ms, gpus)
 
     monkeypatch.setattr(cli, "GpuSampler", sampler)
     job = _job(tmp_path, [_task(S1, 2048)])
@@ -1575,7 +1598,7 @@ def test_two_pairs_write_separate_job_folders(world, tmp_path, monkeypatch, caps
     for s in w.servers:
         envs.setdefault(s.port, set()).add(s.env["CUDA_VISIBLE_DEVICES"])
         assert s.cmd[s.cmd.index("-ts") + 1] == "1,1"
-    assert envs == {8090: {"0,1"}, 8091: {"2,3"}}
+    assert envs == {8090: {f"{_uuid(0)},{_uuid(1)}"}, 8091: {f"{_uuid(2)},{_uuid(3)}"}}
     assert samplers == [(0, 1)] * 3 + [(2, 3)] * 3
     # phase 1 resumed on the other pair (same GPU model): allowed, nothing left to run
     n_servers = len(w.servers)
@@ -1670,12 +1693,12 @@ def test_memory_curve_uses_one_gpu(monkeypatch, tmp_path):
     assert main(["memory-curve", "--combo", "C2", "--gpu", "1", "--binary", str(job.binary),
                  "--model-path", str(job.model_path)]) == 0
     assert len(w.servers) == 3 * len(MEMORY_CURVE_CTXS)
-    assert {s.env["CUDA_VISIBLE_DEVICES"] for s in w.servers} == {"1"}
+    assert {s.env["CUDA_VISIBLE_DEVICES"] for s in w.servers} == {_uuid(1)}    # by uuid (12-B)
     assert all("-sm" not in s.cmd and "-ts" not in s.cmd for s in w.servers)
     assert set(reads) == {(1,)}
     assert set(asked) == {(1,)}                 # before, every point, after: GPU 1 only
     meta = json.loads((tmp_path / "results" / "run1" / "memory" / "job_meta_C2.json").read_text())
-    assert meta["gpus"] == [1] and meta["gpu_names"] == [V100]
+    assert meta["gpus"] == [1] and meta["gpu_names"] == [V100] and meta["gpu_uuids"] == [_uuid(1)]
 
 
 def test_check_with_gpus_looks_only_at_the_selected_gpus(monkeypatch, lab, capsys):
@@ -1702,3 +1725,338 @@ def test_gen_tasks_runs_its_server_on_the_selected_gpus(gen_env, monkeypatch):
                         "--gpus", "0,1"]) == 0
     [srv] = w.servers
     assert srv.env["CUDA_VISIBLE_DEVICES"] == "0,1" and srv.cmd[srv.cmd.index("-ts") + 1] == "1,1"
+
+
+# ---------------------------------------------------------------- GPU uuids (design 12-B)
+def _small_phase_setup(monkeypatch, tmp_path) -> list[str]:
+    """`run --phase N` through main on a grid of one length and one rep (phases 1 and 2 of
+    C1); returns the options that point it at this test's files."""
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(cli, "probe_features", lambda b: NO_FEATS)
+    monkeypatch.setattr(cli, "LENGTHS", (2048,))
+    monkeypatch.setattr(cli, "REPS", 1)
+    monkeypatch.setattr(cli, "GpuSampler", _FakeSampler)
+    _write_task_files(tmp_path / "tasks", _grid((S1, S2, S3, S3C), (2048,), reps=range(1)))
+    files = _job(tmp_path, [_task(S1, 2048)])            # for its binary and model files
+    return ["--binary", str(files.binary), "--model-path", str(files.model_path),
+            "--tasks-dir", str(tmp_path / "tasks"), "--results-dir", str(tmp_path / "results")]
+
+
+def test_run_passes_uuids_and_records_them(world, tmp_path, monkeypatch):
+    # llama-server gets the selected GPUs by uuid, read from nvidia-smi; job_meta records the
+    # uuids, and a phase still resumes on the other pair (uuids are not compared on resume)
+    w = world()
+    _smi_four_v100(monkeypatch)
+    common = _small_phase_setup(monkeypatch, tmp_path)
+    assert main(["run", "--phase", "1", "--gpus", "0,1", *common]) == 0
+    assert len(w.servers) == 3
+    assert {s.env["CUDA_VISIBLE_DEVICES"] for s in w.servers} == {f"{_uuid(0)},{_uuid(1)}"}
+    assert {s.env["CUDA_DEVICE_ORDER"] for s in w.servers} == {"PCI_BUS_ID"}
+    phase1 = tmp_path / "results" / "run1" / "phase1"
+    meta = json.loads((phase1 / "job_meta.json").read_text())
+    assert meta["gpus"] == [0, 1] and meta["gpu_uuids"] == [_uuid(0), _uuid(1)]
+    # resume on (2, 3): allowed; the condition left to run gets the other pair's uuids
+    (phase1 / "answers_C1_q4_0-q4_0.jsonl").unlink()
+    assert main(["run", "--phase", "1", "--gpus", "2,3", "--port", "8091", *common]) == 0
+    assert [s.env["CUDA_VISIBLE_DEVICES"] for s in w.servers[3:]] == [f"{_uuid(2)},{_uuid(3)}"]
+    assert json.loads((phase1 / "job_meta.json").read_text())["gpu_uuids"] == [_uuid(0), _uuid(1)]
+
+
+def test_gen_tasks_server_gets_the_gpu_uuids(gen_env, monkeypatch):
+    w, args, _ = gen_env
+    _gpus_visible(monkeypatch, 4)
+    assert main(args + ["--lengths", "2048", "--reps", "1", "--scenarios", "S1",
+                        "--gpus", "2,3"]) == 0
+    [srv] = w.servers
+    assert srv.env["CUDA_VISIBLE_DEVICES"] == f"{_uuid(2)},{_uuid(3)}"
+
+
+# ---------------------------------------------------------------- placement-check (design 12-B)
+def _placement_job(tmp_path, gpus=(0, 1), length=2048) -> cli.Job:
+    tasks = [_task(sc, length, d=2, answer=CC_ANSWERS[sc]) for sc in (S1, S2, S3)]
+    job = _job(tmp_path, tasks, name=f"placement_C1_gpus{'-'.join(map(str, gpus))}",
+               phase="placement")
+    job.gpus, job.gpu_uuids = tuple(gpus), tuple(_uuid(g) for g in gpus)
+    return job
+
+
+def _write_gpu_csv(path: Path, used: dict[int, list[int]], total: int = 16384) -> None:
+    """A GpuSampler file of a pair: one row per GPU per sample, `used` MiB in turn."""
+    rows = [f"2026/11/20 10:00:{step:02d}.000, {gpu}, {values[step]}, {total}, 50"
+            for step in range(max(map(len, used.values())))
+            for gpu, values in used.items() if step < len(values)]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(rows) + "\n")
+
+
+def _write_placement_answers(job: cli.Job, kv: KVSpec, invalid=()) -> None:
+    job.answers_path(kv).parent.mkdir(parents=True, exist_ok=True)
+    with open(job.answers_path(kv), "w") as f:
+        for t in job.tasks():
+            bad = t.scenario in invalid
+            f.write(json.dumps({"trial": cli._trial(job.combo, kv, t), "valid": not bad,
+                                "failure": "invalid" if bad else None,
+                                "error": "truncated response" if bad else None,
+                                "output": f"The answer is {t.answer}.",
+                                "tokens_evaluated": t.prompt_tokens,
+                                "prompt_per_second": 512.0}) + "\n")
+
+
+def test_placement_report_flags_low_headroom(tmp_path, monkeypatch):
+    # review focus 6: -ts 1,1 splits the layers, not the memory: one card nearly full
+    _gpus_visible(monkeypatch, 4)
+    job = _placement_job(tmp_path)
+    _write_placement_answers(job, F16)
+    csv = job.out_dir / "gpu" / "C1_f16-f16.csv"
+    _write_gpu_csv(csv, {0: [900, 11000, 12000], 1: [800, 14000, 16384 - 500]})
+    report = cli.placement_report(job, F16, "ok")
+    assert report["ok"] is False
+    assert report["gpus"] == [
+        {"index": 0, "uuid": _uuid(0), "name": V100, "total_mib": 16384, "first_mib": 900,
+         "peak_mib": 12000, "headroom_mib": 4384},
+        {"index": 1, "uuid": _uuid(1), "name": V100, "total_mib": 16384, "first_mib": 800,
+         "peak_mib": 15884, "headroom_mib": 500}]
+    [problem] = report["problems"]
+    assert "GPU 1" in problem and "GPU 0" not in problem and "500 MiB" in problem
+    assert report["trials"] == [
+        {"scenario": sc, "prompt_tokens": 2048, "prompt_per_second": 512.0, "seconds": 4.0,
+         "valid": True, "correct": True} for sc in ("S1", "S2", "S3")]
+    # exactly PLACEMENT_MIN_HEADROOM_MIB (1024) left on every card is enough
+    assert cli.PLACEMENT_MIN_HEADROOM_MIB == 1024
+    _write_gpu_csv(csv, {0: [900, 12000], 1: [800, 16384 - 1024]})
+    report = cli.placement_report(job, F16, "ok")
+    assert report["ok"] is True and report["problems"] == []
+
+
+def test_placement_report_needs_valid_trials_and_readings(tmp_path, monkeypatch):
+    _gpus_visible(monkeypatch, 4)
+    job = _placement_job(tmp_path)
+    _write_placement_answers(job, F16, invalid=(S2,))
+    # a resumed check: the peak over every GPU file of the condition, "first" from the first
+    _write_gpu_csv(job.out_dir / "gpu" / "C1_f16-f16.csv", {0: [700, 15500], 1: [600, 9000]})
+    _write_gpu_csv(job.out_dir / "gpu" / "C1_f16-f16.1.csv", {0: [800, 9000], 1: [650, 9100]})
+    report = cli.placement_report(job, F16, "ok")
+    assert [(g["first_mib"], g["peak_mib"]) for g in report["gpus"]] == [(700, 15500), (600, 9100)]
+    assert report["ok"] is False
+    assert [t["valid"] for t in report["trials"]] == [True, False, True]
+    assert report["trials"][1]["correct"] is False
+    assert any("S2" in p and "truncated" in p for p in report["problems"])
+    assert any("GPU 0" in p for p in report["problems"])          # 884 MiB left
+    # a GPU without readings is not taken as fine; a condition that did not end "ok" neither
+    (job.out_dir / "gpu" / "C1_f16-f16.1.csv").unlink()
+    _write_gpu_csv(job.out_dir / "gpu" / "C1_f16-f16.csv", {0: [700, 9000]})
+    _write_placement_answers(job, F16)
+    report = cli.placement_report(job, F16, "kv_mismatch")
+    assert report["gpus"][1]["peak_mib"] is None and report["gpus"][1]["headroom_mib"] is None
+    assert report["ok"] is False
+    assert any("GPU 1" in p and "no memory reading" in p for p in report["problems"])
+    assert any("kv_mismatch" in p for p in report["problems"])
+
+
+def _placement_setup(world, monkeypatch, tmp_path, peaks: dict[int, int]):
+    """placement-check through main: 4 V100s, C2 task files at 129024 tokens, a sampler that
+    writes the idle 500 MiB and then `peaks[gpu]` for each selected GPU."""
+    w = world()
+    _gpus_visible(monkeypatch, 4)
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids, indices=None: [])
+    monkeypatch.setattr(cli, "probe_features", lambda b: NO_FEATS)
+    model_id = COMBOS["C2"].model.id
+    _write_task_files(tmp_path / "tasks", [
+        _task(sc, 129024, d=2, answer=CC_ANSWERS[sc], model_id=model_id) for sc in (S1, S2, S3)])
+    samplers = []
+
+    class Sampler(_FakeSampler):
+        def start(self):
+            samplers.append((self.gpus, self.interval_ms))
+            _write_gpu_csv(self.out_csv, {g: [500, peaks[g]] for g in self.gpus})
+
+    monkeypatch.setattr(cli, "GpuSampler", Sampler)
+    files = _job(tmp_path, [_task(S1, 2048)])
+    common = ["--binary", str(files.binary), "--model-path", str(files.model_path),
+              "--tasks-dir", str(tmp_path / "tasks"), "--results-dir", str(tmp_path / "results")]
+    return w, samplers, common
+
+
+def test_placement_check_cli_three_trials_on_pair(world, tmp_path, monkeypatch, capsys):
+    peaks = {0: 14000, 1: 13500, 2: 12000, 3: 16384 - 300}
+    w, samplers, common = _placement_setup(world, monkeypatch, tmp_path, peaks)
+    assert main(["placement-check", "--gpus", "0,1", *common]) == 0
+    folder = tmp_path / "results" / "run1" / "placement_C2_gpus0-1"
+    report = json.loads((folder / "placement.json").read_text())
+    assert (report["combo"], report["kv"], report["length"], report["ok"]) == (
+        "C2", "f16-f16", 129024, True)
+    assert [(t["scenario"], t["prompt_tokens"], t["valid"], t["correct"], t["seconds"])
+            for t in report["trials"]] == [(sc, 129024, True, True, 252.0) for sc in ("S1", "S2", "S3")]
+    assert [(g["index"], g["uuid"], g["name"], g["peak_mib"], g["headroom_mib"])
+            for g in report["gpus"]] == [(0, _uuid(0), V100, 14000, 2384),
+                                          (1, _uuid(1), V100, 13500, 2884)]
+    assert samplers == [((0, 1), 200)]                  # GPU memory every 200 ms
+    [srv] = w.servers                                   # the experiment's server for 129024
+    assert srv.ctx == 131072 and srv.cmd[srv.cmd.index("-ctk") + 1] == "f16"
+    assert srv.cmd[srv.cmd.index("-ts") + 1] == "1,1"
+    assert srv.env["CUDA_VISIBLE_DEVICES"] == f"{_uuid(0)},{_uuid(1)}"
+    assert srv.cmd[srv.cmd.index("-m") + 1].endswith("model.gguf")
+    assert w.calls == [[129024] * 3]
+    [line] = [json.loads(x) for x in (folder / "status.jsonl").read_text().splitlines()]
+    assert (line["phase"], line["combo"], line["status"], line["gpus"]) == (
+        "placement", "C2", "ok", [0, 1])
+    meta = json.loads((folder / "job_meta.json").read_text())
+    assert meta["gpus"] == [0, 1] and meta["gpu_uuids"] == [_uuid(0), _uuid(1)]
+    assert meta["tasks"]["model_id"] == COMBOS["C2"].model.id
+    out = capsys.readouterr().out
+    assert "placement.json" in out and "send" in out
+    # the other pair, side by side: its own folder; a card left with 300 MiB fails the check
+    assert main(["placement-check", "--gpus", "2,3", "--port", "8091", *common]) == 1
+    err = capsys.readouterr().err
+    assert "GPU 3" in err and "GPU 2" not in err and "send placement.json home" in err
+    other = json.loads((tmp_path / "results" / "run1" / "placement_C2_gpus2-3" / "placement.json"
+                        ).read_text())
+    assert other["ok"] is False and [g["headroom_mib"] for g in other["gpus"]] == [4384, 300]
+    assert w.servers[-1].port == 8091
+
+
+def test_placement_check_options(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    seen = _capture_conditions(monkeypatch)
+    monkeypatch.setattr(cli, "placement_report",
+                        lambda job, kv, status: {"ok": True, "problems": [], "gpus": [], "trials": []})
+    assert main(["placement-check"]) == 2                    # --gpus is required
+    assert main(["placement-check", "--gpus", "0,1", "--length", "1000"]) == 2   # not a length
+    assert seen == []
+    assert main(["placement-check", "--combo", "C3", "--kv", "q4_0-q4_0", "--length", "65536",
+                 "--gpus", "1"]) == 0
+    [(combo, kv, capture, job)] = seen
+    assert (combo, kv, capture) == ("C3", "q4_0-q4_0", False)
+    assert job.cells == cli._cells((S1, S2, S3), (65536,), (2,), (0,))
+    assert job.out_dir == Path("results") / "run1" / "placement_C3_gpus1"
+    assert job.sample_ms == 200 and job.phase == "placement"
+
+
+# ---------------------------------------------------------------- one writer per job folder
+SHELL_GPU_COMMANDS = [["check", "--gpus", "0,1"],
+                      ["gen-tasks", "--model-id", "llama31-8b-q4km", "--gpus", "0,1"],
+                      ["run", "--phase", "1", "--gpus", "0,1"], ["dry-run", "--gpus", "0,1"],
+                      ["copy-check", "--gpus", "0,1"], ["rerun-subset", "--gpus", "0,1"],
+                      ["placement-check", "--gpus", "0,1"],
+                      ["memory-curve", "--combo", "C1", "--gpu", "0"]]
+
+
+@pytest.mark.parametrize("command", SHELL_GPU_COMMANDS, ids=lambda c: c[0])
+def test_shell_cuda_visible_devices_with_gpus_refused(monkeypatch, tmp_path, capsys, command):
+    # a shell value would be recorded in job_meta env_vars and block a resume on the other pair
+    monkeypatch.chdir(tmp_path)
+    _gpus_visible(monkeypatch, 4)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    monkeypatch.setattr(cli, "_collect_env", lambda args: pytest.fail("check must not start"))
+    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: pytest.fail("must not start"))
+    monkeypatch.setattr(cli, "LlamaServer", lambda *a, **k: pytest.fail("no server may start"))
+    assert main(command) == 2
+    err = capsys.readouterr().err
+    if command[0] == "memory-curve":
+        assert "CUDA_VISIBLE_DEVICES is set in this shell; unset it: --gpu selects the GPU" in err
+    else:
+        assert "CUDA_VISIBLE_DEVICES is set in this shell; unset it: --gpus selects the GPUs" in err
+    assert seen == [] and not (tmp_path / "results").exists() and not (tmp_path / "tasks").exists()
+
+
+def test_shell_cuda_visible_devices_and_a_resolved_selection(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    seen = _capture_conditions(monkeypatch)
+    _gpus_visible(monkeypatch, 1)                 # the only GPU is selected without --gpus
+    assert main(["dry-run", "--kvs", "f16-f16"]) == 2
+    assert "CUDA_VISIBLE_DEVICES is set in this shell" in capsys.readouterr().err and seen == []
+    # no nvidia-smi (CPU at home) and no --gpus: no selection, nothing to contradict
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    assert main(["dry-run", "--kvs", "f16-f16"]) == 0 and len(seen) == 1
+
+
+def test_env_problems_leave_gpu_selection_to_the_gpus_option():
+    # several visible GPUs are refused by --gpus resolution before check runs; a shell
+    # CUDA_VISIBLE_DEVICES is no selection
+    two = [{"index": "0", "name": V100}, {"index": "1", "name": V100}]
+    assert cli._env_problems(_env(gpu=two, env_vars={})) == []
+    assert cli._env_problems(_env(gpu=two, env_vars={"CUDA_VISIBLE_DEVICES": "0"})) == []
+
+
+def test_second_command_on_same_job_folder_refused(world, tmp_path, monkeypatch, capsys):
+    w = world()
+    common = _small_phase_setup(monkeypatch, tmp_path)
+    phase1 = tmp_path / "results" / "run1" / "phase1"
+    phase1.mkdir(parents=True)
+    with open(phase1 / ".lock", "w") as held:     # the same --phase running on the other pair
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert main(["run", "--phase", "1", "--gpus", "2,3", "--port", "8091", *common]) == 2
+        err = capsys.readouterr().err
+        assert f"another memcliff command is writing {phase1}" in err
+        assert "same --phase on both pairs?" in err
+        assert w.servers == [] and [p.name for p in phase1.iterdir()] == [".lock"]
+        # another phase is another folder: it runs side by side
+        assert main(["run", "--phase", "2", *common]) == 0
+    # the command holds the lock while it runs ...
+    held_while_running = []
+    real = w.run_condition
+
+    def probing(*a, **k):
+        with open(phase1 / ".lock") as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held_while_running.append(False)
+            except BlockingIOError:
+                held_while_running.append(True)
+        return real(*a, **k)
+
+    monkeypatch.setattr(cli, "run_condition", probing)
+    assert main(["run", "--phase", "1", *common]) == 0
+    assert held_while_running == [True, True, True]
+
+    def lock_is_free() -> bool:
+        with open(phase1 / ".lock") as probe:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+        return True
+
+    # ... and releases it when it ends, also when it is interrupted
+    assert lock_is_free()
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "run_condition", interrupted)
+    (phase1 / "answers_C1_q4_0-q4_0.jsonl").unlink()
+    assert main(["run", "--phase", "1", *common]) == 130
+    assert lock_is_free()
+
+
+JOB_COMMANDS = [["run", "--phase", "1"], ["dry-run"], ["copy-check"], ["rerun-subset"],
+                ["placement-check", "--gpus", "0,1"]]
+
+
+@pytest.mark.parametrize("command", JOB_COMMANDS, ids=lambda c: c[0])
+def test_port_in_use_refused_at_start(monkeypatch, tmp_path, capsys, command):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    monkeypatch.setattr(cli, "_port_free", lambda port: port != 8090)
+    monkeypatch.setattr(cli, "LlamaServer", lambda *a, **k: pytest.fail("no server may start"))
+    assert main(command) == 2
+    assert "port 8090 is in use (pair B uses --port 8091)" in capsys.readouterr().err
+    assert seen == [] and not (tmp_path / "results").exists()
+
+
+def test_bundle_while_a_command_holds_a_job_folder(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    phase = tmp_path / "results" / "run1" / "phase2"
+    phase.mkdir(parents=True)
+    (phase / "status.jsonl").write_text("{}\n")
+    with open(phase / ".lock", "w") as held:      # pair B still running phase 2
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert main(["bundle"]) == 0
+    with tarfile.open(tmp_path / "memcliff_run1.tar.gz") as tar:
+        assert "results/run1/phase2/status.jsonl" in tar.getnames()

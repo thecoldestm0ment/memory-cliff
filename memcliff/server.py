@@ -13,6 +13,8 @@ GPU selection (design 12-A): with `gpus` (GPU numbers as nvidia-smi shows them)
 nvidia-smi numbers them, and `server_command` splits the model by layers evenly over two
 or more of them (`-sm layer -ts 1,1 --main-gpu 0`): each layer is computed on one GPU,
 as with a single GPU. Without `gpus` both are as before (no CUDA variable set, no split).
+Given their `uuids` as well (design 12-B, read from nvidia-smi), CUDA_VISIBLE_DEVICES names
+the GPUs by uuid, so a different reading of the numbers cannot pick other GPUs.
 
 The effective context is read from the log as well: llama.cpp caps the server slot
 (e.g. at the model's training context) without failing, so `check_ctx` compares the
@@ -27,7 +29,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Mapping
+from typing import IO, Mapping, Sequence
 
 import requests
 
@@ -125,17 +127,21 @@ def parse_help(text: str) -> ServerFeatures:
     )
 
 
-def server_env(environ: Mapping[str, str] | None = None,
-               gpus: tuple[int, ...] = ()) -> dict[str, str]:
+def server_env(environ: Mapping[str, str] | None = None, gpus: tuple[int, ...] = (),
+               uuids: Sequence[str] = ()) -> dict[str, str]:
     """A copy of `environ` (default: os.environ) without any LLAMA_ARG_* variable. With
     `gpus` (nvidia-smi GPU numbers) CUDA sees only those GPUs: CUDA_DEVICE_ORDER=PCI_BUS_ID
-    (CUDA's default order may differ from nvidia-smi's) and CUDA_VISIBLE_DEVICES=<gpus>,
-    replacing any value of these two in `environ`."""
+    (CUDA's default order may differ from nvidia-smi's) and CUDA_VISIBLE_DEVICES=<gpus>, or
+    the GPUs' `uuids` (same order) when given, replacing any value of these two in
+    `environ`. ValueError when `uuids` are given but not one per GPU."""
+    if uuids and len(uuids) != len(gpus):
+        raise ValueError(f"{len(uuids)} GPU uuid(s) for {len(gpus)} GPU(s) {tuple(gpus)}: "
+                         "one uuid per GPU")
     src = os.environ if environ is None else environ
     env = {k: v for k, v in src.items() if not k.startswith("LLAMA_ARG_")}
     if gpus:
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, gpus))
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(uuids) if uuids else ",".join(map(str, gpus))
     return env
 
 

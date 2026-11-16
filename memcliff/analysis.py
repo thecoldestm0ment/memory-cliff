@@ -19,8 +19,10 @@ Data rules (preregistration section 6):
   kv_mismatch, J's records and status lines for it come from the latest such run, which
   must have records of every scenario the primary J had for the condition (its records and
   the scenarios of J's phase), else AnalysisError. Everything else in a re-measure run is
-  ignored and listed. dry_run / copy_check folders (and folders moved aside, e.g.
-  dry_run.old) are not experiment jobs;
+  ignored and listed. dry_run / copy_check / placement_* folders (placement-check, design
+  12-B: they never enter a rate, a kv_mismatch exclusion or a re-measure), folders moved
+  aside (e.g. dry_run.old) and a job folder holding nothing but the command lock file
+  `.lock` (a command that stopped before the folder's first start) are not experiment jobs;
 - a (combo, kv, length) cell is out of memory iff it has no valid record and the length
   is in the oom_lengths of any status line of that condition; "error" and "oom" lines
   never drop a condition (they are listed with their detail);
@@ -91,6 +93,8 @@ MANIFEST = "manifest.json"
 JOB_META = "job_meta.json"
 STATUS_FILE = "status.jsonl"
 MEMORY_DIR = "memory"
+LOCK_FILE = ".lock"     # memcliff.cli: the lock a command holds on its job folder
+# experiment job folders; any other folder (dry_run*, copy_check, placement_*) is not read
 JOB_KINDS = {"phase": re.compile(r"phase(\d+)"), "rerun": re.compile(r"rerun")}
 TRIAL_COLS = ("combo", "kv", "scenario", "length", "depth_idx", "rep")
 _EPS = 1e-9
@@ -539,9 +543,11 @@ class _RunSet:
 
 
 def _experiment_jobs(run_dir: Path) -> dict[str, Path]:
-    """Experiment job folders (phase<N>, rerun) of a run, phases in number order."""
+    """Experiment job folders (phase<N>, rerun) of a run, phases in number order; a folder
+    holding only the lock file (its command stopped before writing job_meta.json) is none."""
     return {d.name: d for d in sorted(run_dir.iterdir(), key=lambda d: _job_order(d.name))
-            if d.is_dir() and _job_kind(d.name)}
+            if d.is_dir() and _job_kind(d.name)
+            and {p.name for p in d.iterdir()} != {LOCK_FILE}}
 
 
 def _status_lines(run_dir: Path, jobs: Mapping[str, Path]) -> list[dict]:

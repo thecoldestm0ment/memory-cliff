@@ -19,24 +19,37 @@ Commands, in the order docs/runbook.md uses them:
                 docs/preregistration.md is committed and unchanged
   rerun-subset  design 6-5 reproducibility: C1 f16-f16 and q4_0-q4_0 x S1-S3 x rep 0
                 (240 trials)
+  placement-check  design 12-B, on each pair before the phases: --combo C2 --kv f16-f16
+                --length 129024 (the defaults: the longest condition) x S1-S3, depth 0.5,
+                rep 0 into placement_<combo>_gpus<N-M> with GPU memory every 200 ms;
+                writes placement.json (memory per GPU, speed per trial). Passes if every
+                trial is valid and every GPU kept PLACEMENT_MIN_HEADROOM_MIB free at its peak
+                (-ts 1,1 splits the layers evenly, not the memory)
   memory-curve  design 6-4 memory curve for one combo on one GPU (needs nvidia-smi)
   bundle        memcliff_<run_id>.tar.gz of results/<run_id> and tasks/*/manifest.json
   analyze       at home: score results/<run_id> (+ --remeasure-run-id runs) against tasks/ and
                 write summary.json and CSV tables to analysis/<run_id>/ (memcliff/analysis.py)
 
-GPUs (design 12-A): check, gen-tasks, dry-run, copy-check, run and rerun-subset take
---gpus 0,1 (GPU numbers as nvidia-smi shows them). llama-server then sees only these GPUs
-(CUDA_DEVICE_ORDER=PCI_BUS_ID, CUDA_VISIBLE_DEVICES) and splits the layers evenly over two
-or more (-sm layer -ts 1,1 --main-gpu 0); GPU memory sampling and the check for other
-processes cover only them. Two commands on two pairs (with different --port) can so run
-side by side in one --run-id: each writes only its own job folder. memory-curve measures
-on one GPU, --gpu N (default 0). Without the option the only visible GPU is used; with
-several visible GPUs the command refuses to start; without nvidia-smi (CPU at home) no
-GPU is selected.
+GPUs (design 12-A): check, gen-tasks, dry-run, copy-check, run, rerun-subset and
+placement-check (required there) take --gpus 0,1 (GPU numbers as nvidia-smi shows them).
+llama-server then sees only these GPUs (CUDA_DEVICE_ORDER=PCI_BUS_ID, CUDA_VISIBLE_DEVICES
+= their uuids from nvidia-smi, design 12-B) and splits the layers evenly over two or more
+(-sm layer -ts 1,1 --main-gpu 0); GPU memory sampling and the check for other processes
+cover only them. Two commands on two pairs (with different --port) can so run side by
+side in one --run-id: each writes only its own job folder. memory-curve measures on one
+GPU, --gpu N (default 0). Without the option the only visible GPU is used; with several
+visible GPUs the command refuses to start; without nvidia-smi (CPU at home) no GPU is
+selected. With GPUs selected, a CUDA_VISIBLE_DEVICES set in the shell is refused (exit 2):
+the option selects the GPUs.
 
-One condition (dry-run, copy-check, run, rerun-subset): note other processes on its GPUs
--> sample GPU memory (when nvidia-smi exists) -> start llama-server down
-config.ctx_ladder() while it is out of memory -> check that its slot context is the
+One writer per job folder: dry-run, copy-check, run, rerun-subset and placement-check first
+check that --port is free (exit 2 before anything is written), then hold an exclusive lock
+on <job>/.lock (flock) until they end, however they end; a second command for the same
+folder (e.g. the same --phase on both pairs) exits 2 before starting any server.
+
+One condition (dry-run, copy-check, run, rerun-subset, placement-check): note other
+processes on its GPUs -> sample GPU memory (when nvidia-smi exists) -> start llama-server
+down config.ctx_ladder() while it is out of memory -> check that its slot context is the
 requested ctx (else status "error", detail "n_ctx mismatch ...") and the K/V types in its
 log -> run the pending trials that fit that server, re-checking the log after the first
 answer (llama.cpp prints the CUDA K/V fallback warning only at the first kernel call)
@@ -64,11 +77,13 @@ and dirty flag, `llama-server --version`, build options, model file, the names a
 values of all LLAMA_*, GGML_* and CUDA_* environment variables, and the selected GPUs:
 "gpus" numbers and "gpu_names"); resuming with any of these changed is refused, so one
 folder never mixes versions. Only the GPU numbers may differ while their count and names
-stay the same: a phase started on GPUs 0,1 may resume on 2,3. llama-server itself runs
-without any LLAMA_ARG_* variable. check, run, dry-run, copy-check, rerun-subset and
-memory-curve refuse to start while GGML_CUDA_ENABLE_UNIFIED_MEMORY is set to anything
-but "" or "0". "shared_gpu" is true, false, or null when the GPU state is unknown (no
-nvidia-smi, or it failed); a process on a GPU the command does not use does not count.
+stay the same: a phase started on GPUs 0,1 may resume on 2,3. job_meta also records the
+"gpu_uuids" it was started with, which a resume does not compare. llama-server itself
+runs without any LLAMA_ARG_* variable. check, run, dry-run, copy-check, rerun-subset,
+placement-check and memory-curve refuse to start while GGML_CUDA_ENABLE_UNIFIED_MEMORY
+is set to anything but "" or "0". "shared_gpu" is true, false, or null when the GPU state
+is unknown (no nvidia-smi, or it failed); a process on a GPU the command does not use does
+not count.
 
 SIGTERM and SIGHUP (unless already ignored, as under nohup) stop a command like Ctrl-C:
 llama-server and the GPU sampler are stopped and the same command resumes (`kill -INT
@@ -77,13 +92,15 @@ a one-paragraph message and exit code 2 instead of a traceback.
 
 Results layout, results/<run_id>/: env-*.json, env.json; <job>/job_meta.json,
 <job>/answers_<combo>_<kv>.jsonl, <job>/status.jsonl, <job>/server_logs/,
-<job>/gpu/<combo>_<kv>.csv for <job> = phase<N> | dry_run | dry_run_<combo> | copy_check |
-rerun;
-memory/<combo>.jsonl, memory/job_meta_<combo>.json and memory/logs/.
+<job>/gpu/<combo>_<kv>.csv, <job>/.lock for <job> = phase<N> | dry_run | dry_run_<combo> |
+copy_check | rerun | placement_<combo>_gpus<N-M> (+ placement.json);
+memory/<combo>.jsonl, memory/job_meta_<combo>.json and memory/logs/. Analysis reads only
+phase<N>, rerun and memory/.
 """
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import importlib.metadata
 import json
@@ -98,10 +115,11 @@ import sys
 import tarfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Iterable, Iterator, Sequence
 
 import requests
 
@@ -111,7 +129,7 @@ from memcliff.config import (
     Scenario, ctx_ladder, lengths_for_ctx, trial_key,
 )
 from memcliff.haystack import load_corpus
-from memcliff.memory import GpuSampler, measure_memory_curve
+from memcliff.memory import GpuSample, GpuSampler, measure_memory_curve
 from memcliff.runner import RunAborted, completed_keys, run_condition
 from memcliff.scoring import score
 from memcliff.server import (
@@ -130,7 +148,9 @@ DEFAULT_MODELS = "~/models"
 DEFAULT_PORT = 8090
 MANIFEST = "manifest.json"
 JOB_META = "job_meta.json"
-# job_meta.json entries that must not change while a job folder is resumed
+LOCK_FILE = ".lock"     # <job>/.lock: one command writes a job folder at a time
+# job_meta.json entries that must not change while a job folder is resumed ("gpu_uuids" is
+# recorded too but not compared: a phase may resume on another pair)
 JOB_META_KEYS = ("repo", "llama_server_version", "build_options", "model", "tasks", "env_vars",
                  "gpus", "gpu_names")
 # entries of which only a part must not change (default: all of it): "gpus" by its count,
@@ -142,7 +162,8 @@ JOB_META_COMPARED: dict[str, Callable] = {
 ENV_VAR_PREFIXES = ("LLAMA_", "GGML_", "CUDA_")
 UNIFIED_MEMORY_VAR = "GGML_CUDA_ENABLE_UNIFIED_MEMORY"
 # commands that refuse to start while UNIFIED_MEMORY_VAR is on
-GPU_COMMANDS = frozenset({"check", "run", "dry-run", "copy-check", "rerun-subset", "memory-curve"})
+GPU_COMMANDS = frozenset({"check", "run", "dry-run", "copy-check", "rerun-subset",
+                          "placement-check", "memory-curve"})
 
 # FlashAttention K/V combinations the CUDA build must contain (design 6-5)
 REQUIRED_FA_QUANTS = ("f16-f16", "q8_0-q8_0", "q4_0-q4_0", "q4_0-f16", "f16-q4_0", "q8_0-q4_0")
@@ -157,6 +178,11 @@ DRY_RUN_DEPTH_IDX = 2                  # DEPTHS[2] == 0.5
 COPY_CHECK_SCENARIOS = (Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S3C)
 COPY_CHECK_LENGTH = 2048
 COPY_CHECK_MIN_CORRECT = 24            # of 25 trials per scenario
+PLACEMENT_COMBO = "C2"                 # design 12-B: the largest condition, C2 f16-f16 ...
+PLACEMENT_LENGTH = LENGTHS[-1]         # ... at 129024 tokens
+PLACEMENT_SAMPLE_MS = 200              # GPU memory every 200 ms (1000 in the other commands)
+PLACEMENT_MIN_HEADROOM_MIB = 1024      # free memory every GPU must keep at its peak
+PLACEMENT_FILE = "placement.json"
 RERUN_KVS = (F16, Q4)
 GEN_TASKS_CTX = 4096                   # gen-tasks only tokenizes; ctx does not limit /tokenize
 DEFAULT_LOG_LINES = 20_000             # S6 rep r: consecutive lines from line r * 20000 // 5
@@ -168,7 +194,8 @@ BUILD_OPTIONS = ("GGML_CUDA", "GGML_CUDA_FA", "GGML_CUDA_FA_ALL_QUANTS", "GGML_C
 
 Cell = tuple  # (Scenario, length, depth_idx, rep)
 # job folder names under results/<run_id>/ (a folder moved aside, e.g. dry_run.old, is not one)
-JOB_NAME_RE = re.compile(r"phase\d+|rerun|copy_check|dry_run(?:_C\d+)?")
+JOB_NAME_RE = re.compile(r"phase\d+|rerun|copy_check|dry_run(?:_C\d+)?"
+                         r"|placement_C\d+_gpus\d+(?:-\d+)*")
 
 
 class SetupError(RuntimeError):
@@ -409,8 +436,10 @@ def _port_free(port: int) -> bool:
 
 
 def _port_busy_message(port: int) -> str:
-    return (f"port {port} is already in use (a llama-server left running? "
-            "`pkill -f llama-server`, or pass --port)")
+    # no `pkill -f llama-server` here: it would also stop the other pair's server
+    return (f"port {port} is in use (pair B uses --port 8091). If no other memcliff command "
+            "uses it, a llama-server was left running: `pgrep -u $USER -fa llama-server` shows "
+            f"each one's --port; stop only the one on {port} (`kill <pid>`)")
 
 
 # ---------------------------------------------------------------- GPUs (design 12-A)
@@ -450,21 +479,39 @@ def _select_gpus(requested: tuple[int, ...] | None, option: str,
 
 def _resolve_gpus(args: argparse.Namespace) -> None:
     """Replace --gpus (args.gpus) or memory-curve's --gpu (args.gpu, default 0) by the GPU
-    numbers the command uses (_select_gpus)."""
+    numbers the command uses (_select_gpus), and set args.gpu_uuids to their uuids for
+    llama-server (design 12-B; () without nvidia-smi). SetupError when GPUs are selected
+    while the shell sets CUDA_VISIBLE_DEVICES: the server gets its own value, but the shell's
+    would be recorded in job_meta's env_vars and refuse a resume on the other pair."""
     given = vars(args)
     if "gpus" in given:
-        args.gpus = _select_gpus(args.gpus, "--gpus", "0,1")
+        option, what = "--gpus", "GPUs"
+        chosen = args.gpus = _select_gpus(args.gpus, "--gpus", "0,1")
     elif "gpu" in given:
+        option, what = "--gpu", "GPU"
         chosen = _select_gpus(None if args.gpu is None else (args.gpu,), "--gpu", "0")
         args.gpu = chosen[0] if chosen else 0
+    else:
+        return
+    if chosen and "CUDA_VISIBLE_DEVICES" in os.environ:
+        raise SetupError(f"CUDA_VISIBLE_DEVICES is set in this shell; unset it: {option} selects "
+                         f"the {what} (`unset CUDA_VISIBLE_DEVICES`, then run the same command "
+                         "again)")
+    args.gpu_uuids = _nvidia_smi_call(memory.gpu_uuids, chosen, "find the uuid of")
+
+
+def _nvidia_smi_call(query: Callable[[Sequence[int]], list[str]], gpus: Sequence[int],
+                     what: str) -> tuple[str, ...]:
+    """`query(gpus)` (memory.gpu_names, gpu_uuids), an nvidia-smi failure as SetupError."""
+    try:
+        return tuple(query(gpus))
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        raise SetupError(f"nvidia-smi could not {what} {_gpu_text(gpus)}: {e}") from None
 
 
 def _gpu_names(gpus: Sequence[int]) -> list[str]:
     """memory.gpu_names, with an nvidia-smi failure as SetupError (job_meta needs the names)."""
-    try:
-        return memory.gpu_names(gpus)
-    except (OSError, subprocess.SubprocessError, ValueError) as e:
-        raise SetupError(f"nvidia-smi could not name {_gpu_text(gpus)}: {e}") from None
+    return list(_nvidia_smi_call(memory.gpu_names, gpus, "name"))
 
 
 def _write_manifest(model_dir: Path) -> dict[str, str]:
@@ -534,6 +581,8 @@ class Job:
     port: int
     retry_oom: bool = False   # also retry lengths an earlier "ok" line recorded as out of memory
     gpus: tuple[int, ...] = ()  # nvidia-smi numbers of the GPUs llama-server uses; () = any
+    gpu_uuids: tuple[str, ...] = ()  # their uuids, given to llama-server; () = by number
+    sample_ms: int = 1000     # GPU memory sampling interval (placement-check: 200)
     _tasks: list[Task] | None = field(default=None, repr=False)
     _feats: ServerFeatures | None = field(default=None, repr=False)
     _task_files: dict[str, str] = field(default_factory=dict, repr=False)  # name -> sha256
@@ -574,7 +623,8 @@ class Job:
         meta = {**_version_meta(self.binary, self.model_path),
                 "tasks": {"model_id": self.combo.model.id,
                           "files": dict(sorted(self._task_files.items()))},
-                "gpus": list(self.gpus), "gpu_names": _gpu_names(self.gpus)}
+                "gpus": list(self.gpus), "gpu_names": _gpu_names(self.gpus),
+                "gpu_uuids": list(self.gpu_uuids)}
         _ensure_job_meta(self.out_dir / JOB_META, meta)
         self._meta_checked = True
 
@@ -622,7 +672,29 @@ def _make_job(args: argparse.Namespace, name: str, phase: int | str, combo: Comb
                tasks_dir=Path(args.tasks_dir), binary=Path(args.binary).expanduser(),
                model_path=_model_path(args, combo), port=args.port,
                retry_oom=getattr(args, "retry_oom", False),
-               gpus=tuple(getattr(args, "gpus", None) or ()))
+               gpus=tuple(getattr(args, "gpus", None) or ()),
+               gpu_uuids=tuple(getattr(args, "gpu_uuids", None) or ()))
+
+
+@contextmanager
+def _sole_writer(job: Job) -> Iterator[None]:
+    """For the whole of a command that writes `job`'s folder: --port must be free (else
+    SetupError before anything is written), then an exclusive, non-waiting flock on
+    <job>/.lock (else SetupError: another command writes this folder). The lock goes with
+    the file descriptor, so it is released however the command ends (signals, kill -9)."""
+    if not _port_free(job.port):
+        raise SetupError(_port_busy_message(job.port))
+    job.out_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(job.out_dir / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SetupError(f"another memcliff command is writing {job.out_dir} (same --phase "
+                             "on both pairs?); nothing was started here") from None
+        yield
+    finally:
+        os.close(fd)
 
 
 # ---------------------------------------------------------------- one condition
@@ -666,7 +738,7 @@ def _start_server(job: Job, kv: KVSpec, ctx: int, feats: ServerFeatures,
     logs.append(log)
     srv = LlamaServer(server_command(job.binary, job.model_path, kv, ctx, job.port, feats,
                                      gpus=job.gpus),
-                      log, job.port, env=server_env(gpus=job.gpus))
+                      log, job.port, env=server_env(gpus=job.gpus, uuids=job.gpu_uuids))
     _say(f"    starting llama-server {kv.label} ctx {ctx}")
     info = srv.start()
     try:
@@ -772,7 +844,7 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
     sampler = None
     if memory.nvidia_smi_available():
         sampler = GpuSampler(_fresh_path(job.out_dir / "gpu" / f"{combo.id}_{kv.label}.csv"),
-                             gpus=job.gpus)
+                             interval_ms=job.sample_ms, gpus=job.gpus)
     t0 = time.monotonic()
     try:
         if sampler is not None:
@@ -959,14 +1031,20 @@ def cmd_dry_run(args: argparse.Namespace) -> int:
     job = _make_job(args, _dry_run_folder(combo.id), "dry_run", combo, BASIC, cells)
     _say(f"dry-run: {combo.id} x {', '.join(kv.label for kv in kvs)} x S1-S3 x {DRY_RUN_LENGTHS} "
          f"tokens, depth {DEPTHS[DRY_RUN_DEPTH_IDX]}, rep 0 ({len(cells) * len(kvs)} trials)")
-    return _run_job(job, kvs, capture_kv=CAPTURE_KV if args.capture_fallback else None,
-                    strict=True)
+    with _sole_writer(job):
+        return _run_job(job, kvs, capture_kv=CAPTURE_KV if args.capture_fallback else None,
+                        strict=True)
 
 
 def cmd_copy_check(args: argparse.Namespace) -> int:
     combo = COMBOS["C1"]
     cells = _cells(COPY_CHECK_SCENARIOS, (COPY_CHECK_LENGTH,), range(len(DEPTHS)), range(REPS))
     job = _make_job(args, "copy_check", "copy_check", combo, COPY_CHECK_SCENARIOS, cells)
+    with _sole_writer(job):
+        return _copy_check(combo, job)
+
+
+def _copy_check(combo: Combo, job: Job) -> int:
     status = _run_one_condition(combo, F16, job)
     table = copy_check_table(job.tasks(), _last_records(job.answers_path(F16)), combo.id, F16)
     _say(f"\ncopy check ({combo.id} {F16.label}, {COPY_CHECK_LENGTH} tokens; "
@@ -995,7 +1073,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     job = _make_job(args, f"phase{phase.number}", phase.number, combo, phase.scenarios, cells)
     _say(f"phase {phase.number}: {combo.id} ({combo.model.id}) x "
          f"{', '.join(kv.label for kv in phase.kvs)} x {', '.join(s.value for s in phase.scenarios)}")
-    return _run_job(job, phase.kvs)
+    with _sole_writer(job):
+        return _run_job(job, phase.kvs)
 
 
 def cmd_rerun_subset(args: argparse.Namespace) -> int:
@@ -1006,7 +1085,108 @@ def cmd_rerun_subset(args: argparse.Namespace) -> int:
     job = _make_job(args, "rerun", "rerun", combo, BASIC, cells)
     _say(f"rerun-subset: {combo.id} x {', '.join(kv.label for kv in RERUN_KVS)} x S1-S3 x rep 0 "
          f"({len(cells) * len(RERUN_KVS)} trials)")
-    return _run_job(job, RERUN_KVS)
+    with _sole_writer(job):
+        return _run_job(job, RERUN_KVS)
+
+
+# ---------------------------------------------------------------- placement check (12-B)
+def _placement_folder(combo_id: str, gpus: Sequence[int]) -> str:
+    """placement_<combo>_gpus<numbers joined by ->, e.g. placement_C2_gpus0-1: one per pair."""
+    return f"placement_{combo_id}_gpus{'-'.join(map(str, gpus))}"
+
+
+def _gpu_samples(job: Job, kv: KVSpec) -> list[GpuSample]:
+    """Rows of every GPU memory file of the condition in the job folder, in the order they
+    were written (<combo>_<kv>.csv, then .1.csv, ...: one per run of the command)."""
+    stem = f"{job.combo.id}_{kv.label}"
+    files = []
+    for path in (job.out_dir / "gpu").glob(f"{stem}*.csv"):
+        m = re.fullmatch(re.escape(stem) + r"(?:\.(\d+))?\.csv", path.name)
+        if m:
+            files.append((int(m.group(1) or 0), path))
+    samples: list[GpuSample] = []
+    for _, path in sorted(files):
+        samples += memory.parse_gpu_csv(path.read_text(errors="replace"))
+    return samples
+
+
+def placement_report(job: Job, kv: KVSpec, status: str) -> dict:
+    """The placement check of `job` (one KV condition; `status` is what the condition ended
+    with): GPU memory per selected GPU over every run of it (first and peak reading, total,
+    headroom = total - peak), and per trial its speed, validity and correctness. "ok": the
+    condition ended "ok", every trial is valid and every GPU kept at least
+    PLACEMENT_MIN_HEADROOM_MIB free; "problems" says what is not."""
+    peaks = memory.gpu_peaks(_gpu_samples(job, kv))
+    names = dict(zip(job.gpus, _gpu_names(job.gpus)))
+    uuids = dict(zip(job.gpus, job.gpu_uuids))
+    problems = [] if status == "ok" else [
+        f"the condition ended with status {status!r} (see {job.status_path})"]
+    gpus = []
+    for g in job.gpus:
+        first, peak, total = peaks.get(g, (None, None, None))
+        headroom = total - peak if peak is not None and total else None
+        gpus.append({"index": g, "uuid": uuids.get(g), "name": names.get(g),
+                     "total_mib": total or None, "first_mib": first, "peak_mib": peak,
+                     "headroom_mib": headroom})
+        if headroom is None:
+            problems.append(f"GPU {g}: no memory reading (nvidia-smi sampled nothing for it), so "
+                            "its headroom is unknown")
+        elif headroom < PLACEMENT_MIN_HEADROOM_MIB:
+            problems.append(f"GPU {g}: only {headroom} MiB free at its peak ({peak} of {total} "
+                            f"MiB used); each GPU must keep {PLACEMENT_MIN_HEADROOM_MIB} MiB")
+    last = _last_records(job.answers_path(kv))
+    trials = []
+    for t in job.tasks():
+        rec = last.get(_trial(job.combo, kv, t)) or {}
+        valid = bool(rec.get("valid"))
+        n, pps = rec.get("tokens_evaluated"), rec.get("prompt_per_second")
+        trials.append({"scenario": t.scenario.value, "prompt_tokens": t.prompt_tokens,
+                       "prompt_per_second": pps,
+                       "seconds": round(n / pps, 1) if n and pps else None, "valid": valid,
+                       "correct": valid and score(t.scenario, t.answer, rec.get("output") or "",
+                                                  t.distractors).correct})
+        if not valid:
+            why = rec.get("error") or ("not recorded" if not rec else rec.get("failure"))
+            problems.append(f"{t.scenario.value} trial ({t.length} tokens) is not valid: {why}")
+    return {"combo": job.combo.id, "kv": kv.label, "length": max(c[1] for c in job.cells),
+            "status": status, "min_headroom_mib": PLACEMENT_MIN_HEADROOM_MIB, "gpus": gpus,
+            "trials": trials, "ok": not problems, "problems": problems, "created": _now()}
+
+
+def cmd_placement_check(args: argparse.Namespace) -> int:
+    combo = COMBOS[args.combo]
+    cells = _cells(BASIC, (args.length,), (DRY_RUN_DEPTH_IDX,), (0,))
+    job = _make_job(args, _placement_folder(combo.id, args.gpus), "placement", combo, BASIC,
+                    cells)
+    job.sample_ms = PLACEMENT_SAMPLE_MS
+    _say(f"placement-check: {combo.id} {args.kv.label} x S1-S3 x {args.length} tokens, depth "
+         f"{DEPTHS[DRY_RUN_DEPTH_IDX]}, rep 0 on {_gpu_text(job.gpus)}, GPU memory every "
+         f"{job.sample_ms} ms -> {job.out_dir}")
+    with _sole_writer(job):
+        status = _run_one_condition(combo, args.kv, job)
+        report = placement_report(job, args.kv, status)
+        out = job.out_dir / PLACEMENT_FILE
+        out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    if report["gpus"]:
+        _say("\nGPU memory (MiB):")
+        _print_table(["gpu", "name", "total", "first", "peak", "headroom"],
+                     [[str(g["index"]), str(g["name"] or "-")]
+                      + [str("-" if g[k] is None else g[k])
+                         for k in ("total_mib", "first_mib", "peak_mib", "headroom_mib")]
+                      for g in report["gpus"]])
+    if report["trials"]:
+        _say("\ntrials:")
+        _print_table(["scenario", "tokens", "tokens/s", "seconds", "valid", "correct"],
+                     [[t["scenario"], str(t["prompt_tokens"]), _fmt(t["prompt_per_second"], ".1f"),
+                       _fmt(t["seconds"], ".1f"), str(t["valid"]), str(t["correct"])]
+                      for t in report["trials"]])
+    if report["ok"]:
+        _say(f"placement check OK: send {out} home (its speeds set the schedule)")
+        return 0
+    for p in report["problems"]:
+        _err(p)
+    _err(f"placement check FAILED: stop here and send placement.json home ({out})")
+    return 1
 
 
 def cmd_memory_curve(args: argparse.Namespace) -> int:
@@ -1045,8 +1225,9 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
     # a curve is never resumed (the file above must not exist): this records the versions
     # and the other GPU processes before and after the curve (each point records its own
     # check as shared_gpu)
+    uuids = args.gpu_uuids      # () without nvidia-smi: the server gets the GPU number
     meta = {**_version_meta(binary, model), "gpus": list(gpus), "gpu_names": _gpu_names(gpus),
-            "allow_shared": bool(args.allow_shared),
+            "gpu_uuids": list(uuids), "allow_shared": bool(args.allow_shared),
             "gpu_processes_before": _procs_json(others), "created": _now()}
 
     def write_meta() -> None:
@@ -1064,7 +1245,8 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
                                       feats=feats, port=args.port,
                                       log_dir=mem_dir / "logs" / combo.id,
                                       used_mib=None if has_gpu else (lambda: 0),
-                                      gpu_procs=lambda: _other_gpu_processes(gpus), gpus=gpus)
+                                      gpu_procs=lambda: _other_gpu_processes(gpus), gpus=gpus,
+                                      uuids=uuids)
     finally:
         meta["gpu_processes_after"] = _procs_json(_other_gpu_processes(gpus))
         write_meta()
@@ -1177,7 +1359,7 @@ def cmd_gen_tasks(args: argparse.Namespace) -> int:
         model_dir.mkdir(parents=True, exist_ok=True)
         cmd = server_command(binary, model, F16, GEN_TASKS_CTX, args.port, feats, gpus=args.gpus)
         with LlamaServer(cmd, model_dir / "gen_tasks_server.log", args.port,
-                         env=server_env(gpus=args.gpus)) as srv:
+                         env=server_env(gpus=args.gpus, uuids=args.gpu_uuids)) as srv:
             _say(f"starting llama-server with {model} (tokenizer only)")
             srv.start()
             tok = ServerTokenizer(f"http://127.0.0.1:{args.port}")
@@ -1370,12 +1552,7 @@ def _env_problems(env: dict) -> list[str]:
                             "was not found: GPU memory and other GPU processes could not be "
                             "recorded. Put nvidia-smi on PATH (ask the administrator) and run "
                             "check again")
-    listed = env.get("gpu") or []
-    if (len(listed) > 1 and not env.get("gpus")
-            and not (env.get("env_vars") or {}).get("CUDA_VISIBLE_DEVICES")):
-        problems.append(f"{len(listed)} GPUs are visible and neither --gpus nor "
-                        "CUDA_VISIBLE_DEVICES selects any: pass --gpus (e.g. --gpus 0,1) to "
-                        "check and to every later command")
+    # several visible GPUs without --gpus never get here: _resolve_gpus refuses them first
     src, pinned = env.get("llama_cpp_source"), env.get("llama_cpp_version")
     if src and src.get("describe") and pinned and src["describe"] != pinned:
         problems.append(f"llama.cpp source {src.get('dir')} is at {src['describe']}, expected "
@@ -1442,6 +1619,13 @@ def _length_list(text: str) -> tuple[int, ...]:
     if not values or any(n not in LENGTHS for n in values):
         raise argparse.ArgumentTypeError(f"lengths must be from {', '.join(map(str, LENGTHS))}")
     return values
+
+
+def _length(text: str) -> int:
+    values = _length_list(text)
+    if len(values) != 1:
+        raise argparse.ArgumentTypeError(f"one length from {', '.join(map(str, LENGTHS))}")
+    return values[0]
 
 
 def _scenario_list(text: str) -> tuple[Scenario, ...]:
@@ -1548,6 +1732,17 @@ def _parser() -> argparse.ArgumentParser:
     rr = sub.add_parser("rerun-subset", parents=[paths, server, resume, gpus],
                         help="240-trial reproducibility run")
     rr.set_defaults(func=cmd_rerun_subset)
+
+    pc = sub.add_parser("placement-check", parents=[paths, server, resume],
+                        help="the longest condition on one GPU pair: memory of each GPU")
+    pc.add_argument("--combo", choices=sorted(COMBOS), default=PLACEMENT_COMBO,
+                    help=f"default: {PLACEMENT_COMBO}")
+    pc.add_argument("--kv", type=_parse_kv, default=F16, help=f"default: {F16.label}")
+    pc.add_argument("--length", type=_length, default=PLACEMENT_LENGTH,
+                    help=f"document length in tokens (default: {PLACEMENT_LENGTH})")
+    pc.add_argument("--gpus", type=_gpu_list, required=True, metavar="LIST",
+                    help="the GPU pair, numbered as nvidia-smi shows it, e.g. 0,1")
+    pc.set_defaults(func=cmd_placement_check)
 
     m = sub.add_parser("memory-curve", parents=[paths, server], help="memory curve of one combo")
     m.add_argument("--combo", required=True, choices=sorted(COMBOS))

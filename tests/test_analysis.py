@@ -1031,6 +1031,63 @@ def test_versions_show_gpus_and_flag_another_gpu_setup(world):
     assert "memory/C1" not in flag
 
 
+def _write_placement(run_dir: Path, gpus: str, kv: str, st: str, records) -> Path:
+    """A placement-check folder (cli placement-check, design 12-B) with what that command
+    writes; built so that reading it would change the analysis: other task files, a
+    kv_mismatch line or another answer for a condition of the phases."""
+    jd = run_dir / f"placement_C1_gpus{gpus}"
+    jd.mkdir(parents=True)
+    (jd / "job_meta.json").write_text(json.dumps(
+        {"repo": {"commit": "elsewhere", "dirty": True}, "gpus": [0, 1], "gpu_names": ["x", "x"],
+         "tasks": {"model_id": MODEL, "files": {"S1.jsonl": "0" * 64}}}))
+    (jd / "status.jsonl").write_text(json.dumps(status(kv, st, phase="placement")) + "\n")
+    with open(jd / f"answers_C1_{kv}.jsonl", "w") as f:
+        for r in records:
+            f.write(json.dumps(r) + "\n")
+    (jd / "placement.json").write_text('{"ok": false}\n')
+    (jd / ".lock").write_text("")
+    return jd
+
+
+def _summary_without_time(s: dict) -> dict:
+    return {k: v for k, v in s.items() if k != "created"}
+
+
+def test_analysis_ignores_placement_folder(full_run, tmp_path):
+    results, tasks_dir = full_run
+    before = analyze_run(results, "run1", tasks_dir, tmp_path / "a")
+    _write_placement(results / "run1", "0-1", F16, "kv_mismatch",
+                     [rec(F16, "S1", 129024, 2, 0, WRONG["S1"])])
+    _write_placement(results / "run1", "2-3", Q4, "ok", grid(Q4, BASIC))
+    after = analyze_run(results, "run1", tasks_dir, tmp_path / "b")
+    assert _summary_without_time(after) == _summary_without_time(before)
+    assert all(not j["job"].startswith("placement") for j in after["versions"]["jobs"])
+    # nor is a placement folder a re-measure of a kv_mismatch (combo, kv, job folder) unit
+    with open(results / "run1" / "phase1" / "status.jsonl", "a") as f:
+        f.write(json.dumps(status(Q8, "kv_mismatch")) + "\n")
+    _write_placement(results / "run2", "0-1", Q8, "ok", grid(Q8, BASIC + ("S3c",)))
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "c", remeasure_run_ids=("run2",))
+    [row] = s["data"]["kv_mismatch"]
+    assert (row["kv"], row["job"], row["replaced_by"]) == (Q8, "phase1", None)
+    assert s["data"]["ignored_remeasure"] == []
+
+
+def test_analysis_skips_a_job_folder_holding_only_its_lock(full_run, tmp_path):
+    # cli takes <job>/.lock before anything else; a command refused or stopped before the
+    # folder's first start (e.g. task files missing) leaves the folder with only that file
+    results, tasks_dir = full_run
+    before = analyze_run(results, "run1", tasks_dir, tmp_path / "a")
+    (results / "run1" / "phase1" / ".lock").write_text("")
+    (results / "run1" / "phase5").mkdir()
+    (results / "run1" / "phase5" / ".lock").write_text("")
+    after = analyze_run(results, "run1", tasks_dir, tmp_path / "b")
+    assert _summary_without_time(after) == _summary_without_time(before)
+    # a folder with results but without job_meta.json is still an error
+    (results / "run1" / "phase5" / "status.jsonl").write_text(json.dumps(status(F16, phase=5)) + "\n")
+    with pytest.raises(AnalysisError, match="job_meta.json"):
+        analyze_run(results, "run1", tasks_dir, tmp_path / "c")
+
+
 def test_analyze_run_writes_tables(full_run, tmp_path):
     results, tasks_dir = full_run
     analyze_run(results, "run1", tasks_dir, tmp_path / "out")

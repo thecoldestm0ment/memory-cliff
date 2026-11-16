@@ -108,6 +108,22 @@ def test_server_env_gpus_override_the_shell_and_none_keep_it():
     assert server_env({"PATH": "/x"}) == {"PATH": "/x"}  # nothing added either
 
 
+def test_server_env_uses_uuids():
+    env = server_env({}, gpus=(0, 1), uuids=("GPU-a", "GPU-b"))
+    assert env["CUDA_VISIBLE_DEVICES"] == "GPU-a,GPU-b" and env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    # design 12-B: the uuids name the GPUs whatever order CUDA numbers them in
+    shell = {"CUDA_VISIBLE_DEVICES": "0", "PATH": "/x"}
+    assert server_env(shell, gpus=(3,), uuids=("GPU-d",))["CUDA_VISIBLE_DEVICES"] == "GPU-d"
+    assert server_env(shell, gpus=(3,), uuids=())["CUDA_VISIBLE_DEVICES"] == "3"   # no uuids
+
+
+def test_server_env_uuid_count_mismatch_raises():
+    with pytest.raises(ValueError, match="uuid"):
+        server_env({}, gpus=(0, 1), uuids=("GPU-a",))
+    with pytest.raises(ValueError, match="uuid"):
+        server_env({}, uuids=("GPU-a",))                 # uuids without GPU numbers
+
+
 def test_server_runs_with_the_given_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("LLAMA_ARG_CTX_SIZE", "512")
     seen = tmp_path / "env.txt"

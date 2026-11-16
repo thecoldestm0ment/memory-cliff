@@ -1,14 +1,16 @@
 """GPU memory recording (nvidia-smi) and the memory curve (design 6-4).
 
-`GpuSampler` logs GPU memory every second while trials run. `measure_memory_curve`
-starts llama-server at several max-context sizes per KV condition and records GPU
-memory before/after loading plus the KV and compute buffer sizes from the server log
-(device compute buffers in `compute_mib`, host ones in `host_compute_mib`).
+`GpuSampler` logs GPU memory every second (placement-check: every 200 ms) while trials
+run; `gpu_peaks` sums such a log up per GPU. `measure_memory_curve` starts llama-server at
+several max-context sizes per KV condition and records GPU memory before/after loading
+plus the KV and compute buffer sizes from the server log (device compute buffers in
+`compute_mib`, host ones in `host_compute_mib`).
 
 GPUs are named by the numbers nvidia-smi shows (`index`, PCI bus order). Given the
 selected GPUs, memory readings, the sampler and the check for other processes cover only
 them (design 12-A: a process on another GPU does not share our pair); the memory curve
-is measured on one GPU.
+is measured on one GPU. llama-server itself is given its GPUs by uuid (`gpu_uuids`,
+design 12-B).
 """
 from __future__ import annotations
 
@@ -100,6 +102,18 @@ def parse_gpu_csv(text: str) -> list[GpuSample]:
     return samples
 
 
+def gpu_peaks(samples: Sequence[GpuSample]) -> dict[int, tuple[int, int, int]]:
+    """GPU number -> (first used, largest used, total) MiB over `samples` in their order;
+    rows without a GPU number (files written before the index column) are left out."""
+    peaks: dict[int, tuple[int, int, int]] = {}
+    for s in samples:
+        if s.gpu_index is None:
+            continue
+        first, peak, total = peaks.get(s.gpu_index, (s.used_mib, s.used_mib, s.total_mib))
+        peaks[s.gpu_index] = (first, max(peak, s.used_mib), max(total, s.total_mib))
+    return dict(sorted(peaks.items()))
+
+
 def nvidia_smi_available() -> bool:
     return shutil.which(SMI) is not None
 
@@ -132,16 +146,27 @@ def gpu_uuid_map() -> dict[str, int]:
     return {uuid: index for index, uuid in _gpu_column("uuid").items()}
 
 
-def gpu_names(indices: Sequence[int]) -> list[str]:
-    """Names of the GPUs `indices`, in that order; [] when none is given or without
+def _selected(field: str, indices: Sequence[int]) -> list[str]:
+    """`field` of the GPUs `indices`, in that order; [] when none is given or without
     nvidia-smi (CPU at home). ValueError for a number nvidia-smi does not list."""
     if not indices or not nvidia_smi_available():
         return []
-    names = _gpu_column("name")
-    missing = [i for i in indices if i not in names]
+    column = _gpu_column(field)
+    missing = [i for i in indices if i not in column]
     if missing:
         raise ValueError(f"nvidia-smi lists no GPU {', '.join(map(str, missing))}")
-    return [names[i] for i in indices]
+    return [column[i] for i in indices]
+
+
+def gpu_names(indices: Sequence[int]) -> list[str]:
+    """Names of the GPUs `indices`, in that order (see _selected)."""
+    return _selected("name", indices)
+
+
+def gpu_uuids(indices: Sequence[int]) -> list[str]:
+    """UUIDs of the GPUs `indices`, in that order (see _selected): llama-server is given its
+    GPUs by uuid (design 12-B)."""
+    return _selected("uuid", indices)
 
 
 def _used_mib(indices: Sequence[int] = (0,)) -> int:
@@ -281,7 +306,8 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
                          sleep: Callable[[float], None] = time.sleep,
                          used_mib: Callable[[], int] | None = None,
                          gpu_procs: Callable[[], Sequence | None] | None = None,
-                         gpus: tuple[int, ...] = (0,)) -> list[MemPoint]:
+                         gpus: tuple[int, ...] = (0,),
+                         uuids: Sequence[str] = ()) -> list[MemPoint]:
     """Start the server for each kv × ctx and record GPU memory; appends JSON lines to out_path.
 
     Status: "ok"; "kv_mismatch" (K/V types differ from `kv` or a fallback warning was logged,
@@ -290,7 +316,8 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
     failed warm-up request — MiB values 0.0, loaded_mib = idle_mib).
 
     `gpus` is the GPU the curve is measured on (design 12-A: one GPU, default GPU 0):
-    llama-server sees only it (server_env) and the readings are its memory alone.
+    llama-server sees only it (server_env; by its uuid when `uuids` gives it, design 12-B)
+    and the readings are its memory alone.
     `used_mib` replaces the nvidia-smi GPU-memory reading; only for sanity runs on a
     machine without an NVIDIA GPU (the MiB columns are then meaningless).
     `gpu_procs` lists the other GPU processes (None: unknown); it is called right before
@@ -300,7 +327,7 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
         feats = probe_features(binary)
     gpus = tuple(gpus)
     read_used = used_mib if used_mib is not None else (lambda: _used_mib(gpus))
-    env = server_env(gpus=gpus)
+    env = server_env(gpus=gpus, uuids=tuple(uuids))
     out_path = Path(out_path)
     log_dir = Path(log_dir) if log_dir is not None else out_path.parent / "memory_logs"
     out_path.parent.mkdir(parents=True, exist_ok=True)
