@@ -42,6 +42,26 @@ def test_parse_gpu_csv_skips_comments_and_blanks():
         GpuSample("2026/11/13 10:00:01.124", 9876, 24564, 87),
         GpuSample("2026/11/13 10:00:02.125", 10240, 24564, 99),
     ]
+    assert all(x.gpu_index is None for x in s)          # older 4-column files: no GPU number
+
+
+def test_parse_gpu_csv_reads_the_gpu_number():
+    # GPU_QUERY rows of a pair sampled with -i 2,3: one row per GPU per sample
+    text = ("# SYNTHETIC\n2026/11/16 10:00:00.100, 2, 7000, 16384, 91\n"
+            "2026/11/16 10:00:00.100, 3, 6500, 16384, [N/A]\n")
+    assert parse_gpu_csv(text) == [
+        GpuSample("2026/11/16 10:00:00.100", 7000, 16384, 91, 2),
+        GpuSample("2026/11/16 10:00:00.100", 6500, 16384, 0, 3),
+    ]
+    assert memory.GPU_QUERY == ("--query-gpu=timestamp,index,memory.used,memory.total,"
+                                "utilization.gpu")
+    with pytest.raises(ValueError):
+        parse_gpu_csv("2026/11/16 10:00:00.100, 7000, 16384\n")
+
+
+def test_gpu_sample_index_is_the_last_field():
+    assert [f.name for f in fields(GpuSample)][-1] == "gpu_index"
+    assert GpuSample("t", 1, 2, 3).gpu_index is None
 
 
 def test_other_processes_excludes_own(monkeypatch):
@@ -69,19 +89,102 @@ def test_run_smi_apps_uses_query(monkeypatch):
     seen = []
     monkeypatch.setattr(memory, "_run_smi", lambda args: seen.append(args) or "")
     memory._run_smi_apps()
-    assert seen == [["--query-compute-apps=pid,process_name,used_memory",
+    assert seen == [["--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
                      "--format=csv,noheader,nounits"]]
 
 
-def test_used_mib_reads_gpu0(monkeypatch):
+# a 4-GPU server (synthetic): GPU number -> memory.used, name
+SMI_USED = "# comment\n0, 1000\n1, 2000\n2, 4000\n3, 8000\n"
+SMI_NAMES = ("0, Tesla V100-SXM2-16GB\n1, Tesla V100-SXM2-16GB\n2, Tesla V100-SXM2-16GB\n"
+             "3, Tesla V100-SXM2-16GB\n")
+
+
+def _fake_smi(monkeypatch, apps: str = "nvidia_smi_apps_uuid.csv") -> list:
+    """nvidia-smi on a 4-GPU server; returns the list of argument lists it was called with."""
+    outputs = {"--query-gpu=index,uuid": FIXTURES.joinpath("nvidia_smi_gpus_uuid.csv").read_text(),
+               "--query-gpu=index,memory.used": SMI_USED,
+               "--query-gpu=index,name": SMI_NAMES,
+               memory.APPS_QUERY: FIXTURES.joinpath(apps).read_text()}
     seen = []
 
     def fake(args):
         seen.append(args)
-        return "# comment\n2345\n6789\n"
+        return outputs[args[0]]
     monkeypatch.setattr(memory, "_run_smi", fake)
-    assert memory._used_mib() == 2345
-    assert seen == [["--query-gpu=memory.used", "--format=csv,noheader,nounits"]]
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
+    return seen
+
+
+def test_used_mib_reads_gpu0(monkeypatch):
+    seen = _fake_smi(monkeypatch)
+    assert memory._used_mib() == 1000
+    assert seen == [["--query-gpu=index,memory.used", "--format=csv,noheader,nounits"]]
+
+
+def test_used_mib_sums_selected(monkeypatch):   # fixture rows: "0, 1000" "1, 2000" "2, 4000" "3, 8000"
+    _fake_smi(monkeypatch)
+    assert memory._used_mib((0, 1)) == 3000 and memory._used_mib((3,)) == 8000
+    assert memory._used_mib((2, 3)) == 12000
+
+
+def test_used_mib_of_an_unlisted_gpu_fails(monkeypatch):
+    _fake_smi(monkeypatch)
+    with pytest.raises(RuntimeError, match="GPU 4"):
+        memory._used_mib((3, 4))
+
+
+def test_gpu_uuid_map_and_visible_gpus(monkeypatch):
+    _fake_smi(monkeypatch)
+    uuids = memory.gpu_uuid_map()
+    assert sorted(uuids.values()) == [0, 1, 2, 3]
+    assert uuids["GPU-6b1c3f0e-2a4d-4c55-9e10-7f00000000a3"] == 3
+    assert memory.visible_gpus() == [0, 1, 2, 3]
+
+
+def test_gpu_names_of_selected_gpus(monkeypatch):
+    seen = _fake_smi(monkeypatch)
+    assert memory.gpu_names((2, 3)) == ["Tesla V100-SXM2-16GB"] * 2
+    assert seen == [["--query-gpu=index,name", "--format=csv,noheader,nounits"]]
+    assert memory.gpu_names(()) == [] and len(seen) == 1     # nothing selected: no call
+    with pytest.raises(ValueError, match="GPU 7"):
+        memory.gpu_names((0, 7))
+
+
+def test_gpu_names_without_nvidia_smi_is_empty(monkeypatch):
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    monkeypatch.setattr(memory, "_run_smi", lambda args: pytest.fail("no nvidia-smi to call"))
+    assert memory.gpu_names((0, 1)) == []
+
+
+def test_other_processes_filtered_by_selected_gpus(monkeypatch):
+    # apps fixture: one foreign process on GPU uuid of index 3
+    _fake_smi(monkeypatch)
+    assert memory.other_gpu_processes(set(), indices=(0, 1)) == []
+    assert len(memory.other_gpu_processes(set(), indices=(2, 3))) == 1
+    assert memory.other_gpu_processes(set(), indices=(3,)) == [
+        (8811, "/home/other/venv/bin/python", 9000)]
+    assert len(memory.other_gpu_processes(set())) == 1          # no selection: every GPU
+
+
+def test_other_processes_on_an_unlisted_gpu_are_kept(monkeypatch, tmp_path):
+    # a uuid nvidia-smi does not list cannot be placed on another GPU: it is not ruled out
+    apps = tmp_path / "apps.csv"
+    apps.write_text("GPU-ffffffff-0000-0000-0000-000000000000, 77, ghost, 10\n")
+    seen = _fake_smi(monkeypatch)
+    monkeypatch.setattr(memory, "_run_smi_apps", lambda: apps.read_text())
+    assert memory.other_gpu_processes(set(), indices=(0, 1)) == [(77, "ghost", 10)]
+    assert seen == [["--query-gpu=index,uuid", "--format=csv,noheader,nounits"]]
+
+
+def test_other_processes_on_two_gpus_are_one_entry(monkeypatch, tmp_path):
+    # e.g. another user's llama-server split over GPUs 2 and 3: one process, memory summed
+    apps = tmp_path / "apps.csv"
+    apps.write_text("GPU-6b1c3f0e-2a4d-4c55-9e10-7f00000000a2, 900, llama-server, 7000\n"
+                    "GPU-6b1c3f0e-2a4d-4c55-9e10-7f00000000a3, 900, llama-server, 6500\n")
+    _fake_smi(monkeypatch)
+    monkeypatch.setattr(memory, "_run_smi_apps", lambda: apps.read_text())
+    assert memory.other_gpu_processes(set(), indices=(2, 3)) == [(900, "llama-server", 13500)]
+    assert memory.other_gpu_processes(set(), indices=(3,)) == [(900, "llama-server", 6500)]
 
 
 def _startup_log(ctx: int, k: str, v: str) -> str:
@@ -104,11 +207,13 @@ def _fake_server_class(fail: dict[int, BaseException] | None = None, seen: list 
     class FakeServer:
         last = None
         posts: list = []
+        envs: list = []
 
-        def __init__(self, cmd, log_path, port):
+        def __init__(self, cmd, log_path, port, kill_after_s=5.0, env=None):
             self.ctx = int(cmd[cmd.index("-c") + 1])
             self.k, self.v = cmd[cmd.index("-ctk") + 1], cmd[cmd.index("-ctv") + 1]
             self.log = ""
+            FakeServer.envs.append(env)
             if seen is not None:
                 seen.append((cmd, Path(log_path), port))
 
@@ -133,6 +238,7 @@ def _fake_server_class(fail: dict[int, BaseException] | None = None, seen: list 
             cls.last.log += after_warmup
             return _OkResponse()
     FakeServer.posts = []
+    FakeServer.envs = []
     return FakeServer
 
 
@@ -151,14 +257,14 @@ def _ok_post(url, json, timeout):
 
 def test_memory_curve_marks_oom(monkeypatch, tmp_path):
     class FakeServer:
-        def __init__(self, cmd, log_path, port): self.ctx = int(cmd[cmd.index("-c") + 1])
+        def __init__(self, cmd, log_path, port, env=None): self.ctx = int(cmd[cmd.index("-c") + 1])
         def start(self, timeout_s=600):
             if self.ctx == 131072: raise ServerOOM("out of memory")
             return LogInfo("f16", "f16", self.ctx / 8, 300.0, 1, False)
         def read_log(self): return _startup_log(self.ctx, "f16", "f16")
         def stop(self): pass
     monkeypatch.setattr(memory, "LlamaServer", FakeServer)
-    monkeypatch.setattr(memory, "_used_mib", lambda: 1000)
+    monkeypatch.setattr(memory, "_used_mib", lambda indices=(0,): 1000)
     pts = measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (KVSpec("f16", "f16"),), (65536, 131072),
                                tmp_path / "mem.jsonl", feats=NO_FEATS, post=_ok_post, sleep=NO_SLEEP)
     assert [(p.ctx, p.status) for p in pts] == [(65536, "ok"), (131072, "oom")]
@@ -170,7 +276,7 @@ def test_memory_curve_records_values_and_jsonl(monkeypatch, tmp_path):
     monkeypatch.setattr(memory, "LlamaServer", server_cls)
     # idle, three loaded readings (max is taken), idle (oom → no loaded reads)
     readings = iter([1000, 4800, 5000, 4900, 1100, 9999])
-    monkeypatch.setattr(memory, "_used_mib", lambda: next(readings))
+    monkeypatch.setattr(memory, "_used_mib", lambda indices=(0,): next(readings))
     sleeps = []
     out = tmp_path / "sub" / "mem.jsonl"
     kv = KVSpec("q8_0", "q4_0")
@@ -206,7 +312,7 @@ def test_memory_curve_records_values_and_jsonl(monkeypatch, tmp_path):
 def test_memory_curve_marks_error(monkeypatch, tmp_path, exc):
     server_cls = _fake_server_class(fail={4096: exc})
     monkeypatch.setattr(memory, "LlamaServer", server_cls)
-    monkeypatch.setattr(memory, "_used_mib", lambda: 700)
+    monkeypatch.setattr(memory, "_used_mib", lambda indices=(0,): 700)
     pts = measure_memory_curve(Path("bin"), "C1", Path("m.gguf"),
                                (KVSpec("f16", "f16"), KVSpec("q4_0", "q4_0")), (4096, 16384),
                                tmp_path / "mem.jsonl", feats=NO_FEATS, log_dir=tmp_path / "logs",
@@ -223,7 +329,7 @@ def test_memory_curve_probes_only_without_feats(monkeypatch, tmp_path):
     monkeypatch.setattr(memory, "probe_features", lambda b: calls.append(b) or NO_FEATS)
     server_cls = _fake_server_class()
     monkeypatch.setattr(memory, "LlamaServer", server_cls)
-    monkeypatch.setattr(memory, "_used_mib", lambda: 1)
+    monkeypatch.setattr(memory, "_used_mib", lambda indices=(0,): 1)
     fast = dict(post=server_cls.post, sleep=NO_SLEEP)
     measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (KVSpec("f16", "f16"),), (4096,),
                          tmp_path / "a.jsonl", feats=NO_FEATS, **fast)
@@ -236,7 +342,7 @@ def test_memory_curve_probes_only_without_feats(monkeypatch, tmp_path):
 def _curve(monkeypatch, tmp_path, server_cls, readings=(1000, 2000, 2000, 2000)):
     monkeypatch.setattr(memory, "LlamaServer", server_cls)
     it = iter(readings)
-    monkeypatch.setattr(memory, "_used_mib", lambda: next(it))
+    monkeypatch.setattr(memory, "_used_mib", lambda indices=(0,): next(it))
     return measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (KVSpec("q4_0", "q4_0"),),
                                 (4096,), tmp_path / "mem.jsonl", feats=NO_FEATS,
                                 post=server_cls.post, sleep=NO_SLEEP)
@@ -276,7 +382,7 @@ def test_memory_curve_checks_gpu_processes_right_before_each_point(monkeypatch, 
             return super().start(timeout_s)
 
     monkeypatch.setattr(memory, "LlamaServer", Server)
-    monkeypatch.setattr(memory, "_used_mib", lambda: 1000)
+    monkeypatch.setattr(memory, "_used_mib", lambda indices=(0,): 1000)
     found = iter([[], [(7, "blender", 900)], None])     # alone, shared, unknown
 
     def gpu_procs():
@@ -321,7 +427,7 @@ def test_memory_curve_used_mib_override_skips_nvidia_smi(monkeypatch, tmp_path):
     server_cls = _fake_server_class()
     monkeypatch.setattr(memory, "LlamaServer", server_cls)
 
-    def no_smi():
+    def no_smi(indices=(0,)):
         raise AssertionError("nvidia-smi must not be read")
 
     monkeypatch.setattr(memory, "_used_mib", no_smi)
@@ -329,6 +435,42 @@ def test_memory_curve_used_mib_override_skips_nvidia_smi(monkeypatch, tmp_path):
                                tmp_path / "mem.jsonl", feats=NO_FEATS, post=server_cls.post,
                                sleep=NO_SLEEP, used_mib=lambda: 0)
     assert pts == [MemPoint("C1", "f16-f16", 4096, 0, 0, 512.0, 300.0, "ok", 0.0)]
+
+
+def test_memory_curve_on_one_selected_gpu(monkeypatch, tmp_path):
+    # design 12-A: the curve is measured on one GPU; the server sees only it, memory is its own
+    seen = []
+    server_cls = _fake_server_class(seen=seen)
+    monkeypatch.setattr(memory, "LlamaServer", server_cls)
+    reads = []
+    monkeypatch.setattr(memory, "_used_mib", lambda indices=(0,): reads.append(tuple(indices)) or 900)
+    pts = measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (KVSpec("f16", "f16"),),
+                               (4096, 16384), tmp_path / "mem.jsonl", feats=NO_FEATS,
+                               post=server_cls.post, sleep=NO_SLEEP, gpus=(2,))
+    assert [p.status for p in pts] == ["ok", "ok"]
+    assert [env["CUDA_VISIBLE_DEVICES"] for env in server_cls.envs] == ["2", "2"]
+    assert {env["CUDA_DEVICE_ORDER"] for env in server_cls.envs} == {"PCI_BUS_ID"}
+    assert set(reads) == {(2,)} and len(reads) == 2 * (1 + 3)   # idle + three loaded readings
+    assert all("-sm" not in cmd and "-ts" not in cmd for cmd, _, _ in seen)
+
+
+def test_memory_curve_default_is_gpu_0(monkeypatch, tmp_path):
+    server_cls = _fake_server_class()
+    monkeypatch.setattr(memory, "LlamaServer", server_cls)
+    reads = []
+    monkeypatch.setattr(memory, "_used_mib", lambda indices=(0,): reads.append(tuple(indices)) or 1)
+    measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (KVSpec("f16", "f16"),), (4096,),
+                         tmp_path / "mem.jsonl", feats=NO_FEATS, post=server_cls.post,
+                         sleep=NO_SLEEP)
+    assert set(reads) == {(0,)} and server_cls.envs[0]["CUDA_VISIBLE_DEVICES"] == "0"
+
+
+def test_memory_curve_server_env_has_no_llama_arg_variables(monkeypatch, tmp_path):
+    monkeypatch.setenv("LLAMA_ARG_CTX_SIZE", "512")
+    server_cls = _fake_server_class()
+    monkeypatch.setattr(memory, "LlamaServer", server_cls)
+    _curve(monkeypatch, tmp_path, server_cls)
+    assert "LLAMA_ARG_CTX_SIZE" not in server_cls.envs[0]
 
 
 def _fake_smi_on_path(tmp_path: Path, monkeypatch) -> Path:
@@ -339,7 +481,7 @@ def _fake_smi_on_path(tmp_path: Path, monkeypatch) -> Path:
     smi.write_text(
         "#!/bin/sh\n"
         f'echo "$@" > "{args_file}"\n'
-        "while true; do echo '2026/11/13 10:00:00.123, 1234, 24564, 5'; sleep 0.05; done\n")
+        "while true; do echo '2026/11/13 10:00:00.123, 0, 1234, 24564, 5'; sleep 0.05; done\n")
     smi.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bindir}:/usr/bin:/bin")
     return args_file
@@ -357,9 +499,28 @@ def test_sampler_writes_and_stops(monkeypatch, tmp_path):
     assert sampler.proc.poll() is not None  # terminated
     sampler.stop()  # idempotent
     assert parse_gpu_csv(out.read_text())[0].used_mib == 1234
+    assert parse_gpu_csv(out.read_text())[0].gpu_index == 0
     args = args_file.read_text().split()
-    assert args == ["--query-gpu=timestamp,memory.used,memory.total,utilization.gpu",
+    assert args == ["--query-gpu=timestamp,index,memory.used,memory.total,utilization.gpu",
                     "--format=csv,noheader,nounits", "-lms", "250"]
+
+
+def test_sampler_selects_gpus(tmp_path):
+    assert "-i" in GpuSampler(tmp_path/"g.csv", gpus=(2, 3)).command()
+    cmd = GpuSampler(tmp_path / "g.csv", gpus=(2, 3)).command()
+    assert cmd[cmd.index("-i") + 1] == "2,3"
+    assert "-i" not in GpuSampler(tmp_path / "g.csv").command()     # no selection: every GPU
+
+
+def test_sampler_passes_the_selection_to_nvidia_smi(monkeypatch, tmp_path):
+    args_file = _fake_smi_on_path(tmp_path, monkeypatch)
+    out = tmp_path / "gpu.csv"
+    with GpuSampler(out, interval_ms=250, gpus=(2, 3)):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not parse_gpu_csv(out.read_text()):
+            time.sleep(0.05)
+    args = args_file.read_text().split()
+    assert args[args.index("-i") + 1] == "2,3"
 
 
 def test_sampler_unavailable(monkeypatch, tmp_path):

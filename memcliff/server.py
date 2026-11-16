@@ -8,6 +8,12 @@ llama-server runs with the caller's environment minus every `LLAMA_ARG_*` variab
 (`server_env`): llama.cpp reads those as defaults for its command-line options, so
 one left in the shell would silently change the configuration.
 
+GPU selection (design 12-A): with `gpus` (GPU numbers as nvidia-smi shows them)
+`server_env` lets llama-server see only those GPUs, numbered in PCI bus order as
+nvidia-smi numbers them, and `server_command` splits the model by layers evenly over two
+or more of them (`-sm layer -ts 1,1 --main-gpu 0`): each layer is computed on one GPU,
+as with a single GPU. Without `gpus` both are as before (no CUDA variable set, no split).
+
 The effective context is read from the log as well: llama.cpp caps the server slot
 (e.g. at the model's training context) without failing, so `check_ctx` compares the
 slot context with the requested `-c`.
@@ -119,10 +125,18 @@ def parse_help(text: str) -> ServerFeatures:
     )
 
 
-def server_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """A copy of `environ` (default: os.environ) without any LLAMA_ARG_* variable."""
+def server_env(environ: Mapping[str, str] | None = None,
+               gpus: tuple[int, ...] = ()) -> dict[str, str]:
+    """A copy of `environ` (default: os.environ) without any LLAMA_ARG_* variable. With
+    `gpus` (nvidia-smi GPU numbers) CUDA sees only those GPUs: CUDA_DEVICE_ORDER=PCI_BUS_ID
+    (CUDA's default order may differ from nvidia-smi's) and CUDA_VISIBLE_DEVICES=<gpus>,
+    replacing any value of these two in `environ`."""
     src = os.environ if environ is None else environ
-    return {k: v for k, v in src.items() if not k.startswith("LLAMA_ARG_")}
+    env = {k: v for k, v in src.items() if not k.startswith("LLAMA_ARG_")}
+    if gpus:
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, gpus))
+    return env
 
 
 def probe_features(binary: Path) -> ServerFeatures:
@@ -132,7 +146,9 @@ def probe_features(binary: Path) -> ServerFeatures:
 
 
 def server_command(binary: Path, model_path: Path, kv: KVSpec, ctx: int, port: int,
-                   feats: ServerFeatures) -> list[str]:
+                   feats: ServerFeatures, gpus: tuple[int, ...] = ()) -> list[str]:
+    """The llama-server command line. With two or more `gpus` (run with server_env(gpus=...)),
+    the layers are split evenly over them; --main-gpu counts within CUDA_VISIBLE_DEVICES."""
     cmd = [
         str(binary),
         "-m", str(model_path),
@@ -144,6 +160,8 @@ def server_command(binary: Path, model_path: Path, kv: KVSpec, ctx: int, port: i
         "-ngl", "999",
         "--port", str(port),
     ]
+    if len(gpus) >= 2:
+        cmd += ["-sm", "layer", "-ts", ",".join("1" for _ in gpus), "--main-gpu", "0"]
     if feats.cache_ram_flag:
         cmd += ["--cache-ram", "0"]
     if feats.context_shift_flag:
@@ -216,13 +234,16 @@ def _is_oom(text: str) -> bool:
 
 
 class LlamaServer:
-    """Run llama-server with stdout+stderr in `log_path`; use as a context manager."""
+    """Run llama-server with stdout+stderr in `log_path`; use as a context manager.
+    `env` is its environment (default: server_env() at launch)."""
 
-    def __init__(self, cmd: list[str], log_path: Path, port: int, kill_after_s: float = 5.0):
+    def __init__(self, cmd: list[str], log_path: Path, port: int, kill_after_s: float = 5.0,
+                 env: dict[str, str] | None = None):
         self.cmd = list(cmd)
         self.log_path = Path(log_path)
         self.port = port
         self.kill_after_s = kill_after_s
+        self.env = None if env is None else dict(env)
         self.proc: subprocess.Popen | None = None
         self._log_file: IO[bytes] | None = None
 
@@ -237,7 +258,7 @@ class LlamaServer:
         self._log_file = open(self.log_path, "wb")
         self.proc = subprocess.Popen(self.cmd, stdout=self._log_file, stderr=subprocess.STDOUT,
                                      stdin=subprocess.DEVNULL, start_new_session=True,
-                                     env=server_env())
+                                     env=server_env() if self.env is None else self.env)
 
     def read_log(self) -> str:
         try:

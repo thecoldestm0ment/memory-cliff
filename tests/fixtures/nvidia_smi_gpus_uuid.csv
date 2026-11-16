@@ -1,0 +1,5 @@
+# SYNTHETIC — replace with real output from the lab server (--query-gpu=index,uuid)
+0, GPU-6b1c3f0e-2a4d-4c55-9e10-7f00000000a0
+1, GPU-6b1c3f0e-2a4d-4c55-9e10-7f00000000a1
+2, GPU-6b1c3f0e-2a4d-4c55-9e10-7f00000000a2
+3, GPU-6b1c3f0e-2a4d-4c55-9e10-7f00000000a3

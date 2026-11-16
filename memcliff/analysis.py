@@ -490,7 +490,10 @@ class _RunSet:
     def versions(self) -> dict:
         """Repository commit of each experiment job and memory curve against the registered
         commit (the primary run's phase1/job_meta.json); differences are flagged, not errors.
-        (Task files are checked strictly when loading.)"""
+        Each job also shows its GPUs (job_meta "gpus", "gpu_names"); experiment jobs whose
+        GPU count or GPU model differ are flagged (the GPU numbers may differ: two pairs run
+        side by side; memory curves run on one GPU by design). (Task files are checked
+        strictly when loading.)"""
         primary = self.runs[0]
         registered = ((primary.metas.get("phase1") or {}).get("repo") or {}).get("commit")
         flags, jobs = [], []
@@ -498,24 +501,36 @@ class _RunSet:
             flags.append(f"{primary.path / 'phase1' / JOB_META} has no commit: the registered "
                          "code version is unknown")
         servers: dict = {}
+        gpu_setups: dict = {}
         for run in self.runs:
             for name, meta in {**run.metas, **run.memory_metas}.items():
                 repo = meta.get("repo") or {}
                 commit, dirty = repo.get("commit"), repo.get("dirty")
                 version = meta.get("llama_server_version")
+                gpus, gpu_names = meta.get("gpus"), meta.get("gpu_names")
                 jobs.append({"run_id": run.run_id, "job": name, "commit": commit, "dirty": dirty,
                              "llama_server_version": version,
                              "model_file": (meta.get("model") or {}).get("file"),
-                             "created": meta.get("created")})
+                             "gpus": gpus, "gpu_names": gpu_names,
+                             "created": meta.get("created"), "source": MEASURED})
                 if registered is not None and commit != registered:
                     flags.append(f"{run.run_id}/{name}: commit {commit} differs from the registered "
                                  f"commit {registered}")
                 if dirty:
                     flags.append(f"{run.run_id}/{name}: run with uncommitted changes (repo.dirty)")
                 servers.setdefault(version, []).append(f"{run.run_id}/{name}")
+                if name in run.metas:
+                    setup = (len(gpus) if isinstance(gpus, list) else None,
+                             json.dumps(gpu_names, ensure_ascii=False))
+                    gpu_setups.setdefault(setup, []).append(f"{run.run_id}/{name}")
         if len(servers) > 1:
             flags.append("llama-server --version differs between jobs: " + "; ".join(
                 f"{v!r}: {', '.join(js)}" for v, js in servers.items()))
+        if len(gpu_setups) > 1:
+            flags.append("GPU count or GPU model (job_meta gpus, gpu_names) differs between "
+                         "experiment jobs: " + "; ".join(
+                             f"{n} GPU(s) {names}: {', '.join(js)}"
+                             for (n, names), js in gpu_setups.items()))
         return {"registered_commit": registered, "jobs": jobs, "flags": flags}
 
     def memory(self) -> tuple[list[MemPoint], dict]:

@@ -26,6 +26,14 @@ C1 = COMBOS["C1"]
 F16 = KVSpec("f16", "f16")
 NO_FEATS = ServerFeatures(False, None)
 S1, S2, S3, S3C = Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S3C
+V100 = "Tesla V100-SXM2-16GB"
+
+
+def _gpus_visible(monkeypatch, n: int, name: str = V100) -> None:
+    """nvidia-smi present and listing GPUs 0 .. n-1, all of model `name`."""
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
+    monkeypatch.setattr(memory, "visible_gpus", lambda: list(range(n)))
+    monkeypatch.setattr(memory, "gpu_names", lambda indices: [name] * len(indices))
 
 
 # ---------------------------------------------------------------- brief tests
@@ -41,8 +49,8 @@ def test_check_fails_on_shared_gpu(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cli, "_missing_inputs", lambda args: [])
     monkeypatch.setattr(cli, "_collect_env", lambda args: {})
     monkeypatch.setattr(cli, "_env_problems", lambda env: [])
-    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
-    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: [(42, "python", 3000)])
+    _gpus_visible(monkeypatch, 1)
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids, indices=None: [(42, "python", 3000)])
     assert main(["check", "--binary", "x", "--models", "y"]) != 0
     err = capsys.readouterr().err
     assert "python" in err and "pid 42" in err
@@ -148,8 +156,9 @@ class World:
         world = self
 
         class FakeServer:
-            def __init__(self, cmd, log_path, port):
+            def __init__(self, cmd, log_path, port, kill_after_s=5.0, env=None):
                 self.cmd, self.log_path, self.port = cmd, Path(log_path), port
+                self.env = env
                 self.ctx = int(cmd[cmd.index("-c") + 1])
                 k, v = world.log_kv or (cmd[cmd.index("-ctk") + 1], cmd[cmd.index("-ctv") + 1])
                 slot = self.ctx if world.slot_cap is None else min(self.ctx, world.slot_cap)
@@ -245,7 +254,8 @@ def test_condition_ok_writes_status_line(world, tmp_path):
     assert cli._run_one_condition(C1, F16, job) == "ok"
     [rec] = _status_lines(job)
     assert set(rec) == {"phase", "combo", "kv", "status", "ctx_used", "oom_lengths",
-                        "shared_gpu", "log", "ts"}
+                        "shared_gpu", "gpus", "log", "ts"}
+    assert rec["gpus"] == []                  # no GPU selected (CPU at home)
     assert rec["phase"] == 1 and rec["combo"] == "C1" and rec["kv"] == "f16-f16"
     assert rec["status"] == "ok" and rec["ctx_used"] == 131072 and rec["oom_lengths"] == []
     assert rec["shared_gpu"] is None          # this world has no nvidia-smi: unknown
@@ -388,8 +398,9 @@ def test_no_nvidia_smi_means_no_sampler_and_unknown_sharing(world, tmp_path, mon
 
 
 class _FakeSampler:
-    def __init__(self, out_csv):
+    def __init__(self, out_csv, gpus=()):
         self.out_csv = Path(out_csv)
+        self.gpus = gpus
 
     def start(self):
         pass
@@ -403,7 +414,7 @@ def test_failed_gpu_process_listing_is_unknown_sharing(world, tmp_path, monkeypa
     monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
     monkeypatch.setattr(cli, "GpuSampler", _FakeSampler)
 
-    def broken(own_pids):
+    def broken(own_pids, indices=None):
         raise OSError("nvidia-smi: driver not loaded")
 
     monkeypatch.setattr(memory, "other_gpu_processes", broken)
@@ -422,11 +433,11 @@ def test_shared_flag_three_states():
 def test_with_nvidia_smi_samples_gpu_and_records_sharing(world, tmp_path, monkeypatch):
     world()
     monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
-    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: [(7, "blender", 900)])
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids, indices=None: [(7, "blender", 900)])
     samplers = []
 
     class FakeSampler:
-        def __init__(self, out_csv):
+        def __init__(self, out_csv, gpus=()):
             self.out_csv, self.started, self.stopped = Path(out_csv), False, False
             samplers.append(self)
 
@@ -501,7 +512,7 @@ def _fresh_job(job: cli.Job) -> cli.Job:
     return cli.Job(name=job.name, phase=job.phase, combo=job.combo, scenarios=job.scenarios,
                    cells=job.cells, out_dir=job.out_dir, tasks_dir=job.tasks_dir,
                    binary=job.binary, model_path=job.model_path, port=job.port,
-                   _tasks=list(job.tasks()), _feats=NO_FEATS)
+                   gpus=job.gpus, _tasks=list(job.tasks()), _feats=NO_FEATS)
 
 
 def test_records_carry_the_server_ctx(world, tmp_path):
@@ -943,6 +954,7 @@ def test_memory_curve_kvs_and_ctxs(monkeypatch, tmp_path, combo, n_kvs):
     assert combo_id == combo and len(kvs) == n_kvs and tuple(ctxs) == MEMORY_CURVE_CTXS
     assert out == Path("results") / "run1" / "memory" / f"{combo}.jsonl"
     assert k["used_mib"]() == 0
+    assert k["gpus"] == (0,)                    # --gpu defaults to 0
     meta = json.loads((tmp_path / "results" / "run1" / "memory" / f"job_meta_{combo}.json").read_text())
     assert {"repo", "llama_server_version", "build_options", "model", "created"} <= set(meta)
 
@@ -951,11 +963,11 @@ def _memory_curve_env(monkeypatch, tmp_path, procs_seq):
     """memory-curve with nvidia-smi present; other_gpu_processes returns procs_seq in turn."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
-    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
+    _gpus_visible(monkeypatch, 1)
     monkeypatch.setattr(cli, "probe_features", lambda b: NO_FEATS)
     monkeypatch.setattr(cli, "_port_free", lambda port: True)
     found = iter(procs_seq)
-    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: next(found))
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids, indices=None: next(found))
     job = _job(tmp_path, [_task(S1, 2048)])
     return ["memory-curve", "--combo", "C2", "--binary", str(job.binary),
             "--model-path", str(job.model_path)]
@@ -1007,8 +1019,8 @@ def test_memory_curve_existing_file_says_how_to_move_it(monkeypatch, tmp_path, c
 def test_memory_curve_refuses_shared_gpu(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
-    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
-    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: [(5, "jupyter", 2000)])
+    _gpus_visible(monkeypatch, 1)
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids, indices=None: [(5, "jupyter", 2000)])
     monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: [])
     assert main(["memory-curve", "--combo", "C2"]) != 0
     assert "jupyter" in capsys.readouterr().err
@@ -1090,13 +1102,13 @@ def test_ignored_sighup_stays_ignored(monkeypatch):
 def test_sigterm_during_a_condition_stops_server_and_sampler(world, tmp_path, monkeypatch):
     w = world()
     monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
-    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: [])
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids, indices=None: [])
     samplers = []
 
     class Sampler(_FakeSampler):
         stopped = False
 
-        def __init__(self, out_csv):
+        def __init__(self, out_csv, gpus=()):
             super().__init__(out_csv)
             samplers.append(self)
 
@@ -1211,6 +1223,7 @@ def test_check_writes_env_json_without_gpu(monkeypatch, lab):
     # without nvidia-smi the GPU state is unknown: null, not "alone"
     assert env["shared_gpu"] is None and env["gpu_processes"] is None
     assert env["nvidia_smi_available"] is False
+    assert env["gpus"] == [] and env["gpu_names"] == []     # no GPU selected (CPU at home)
     assert {"LLAMA_ARG_CTX_SIZE": "512", "GGML_CUDA_FORCE_MMQ": "1"}.items() <= env["env_vars"].items()
     assert "PATH" not in env["env_vars"]
     assert "version: 9" in env["llama_server_version"]
@@ -1263,8 +1276,8 @@ def test_check_allow_shared(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "_missing_inputs", lambda args: [])
     monkeypatch.setattr(cli, "_collect_env", lambda args: {})
     monkeypatch.setattr(cli, "_env_problems", lambda env: [])
-    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
-    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: [(42, "python", 3000)])
+    _gpus_visible(monkeypatch, 1)
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids, indices=None: [(42, "python", 3000)])
     assert main(["check", "--allow-shared"]) == 0
     env = json.loads((tmp_path / "results" / "run1" / "env.json").read_text())
     assert env["shared_gpu"] is True and env["gpu_processes"][0]["name"] == "python"
@@ -1319,22 +1332,31 @@ def test_env_problems_cuda_build_without_nvidia_smi():
 def test_env_problems_several_gpus_need_cuda_visible_devices():
     two = [{"index": "0", "name": "RTX 3090"}, {"index": "1", "name": "RTX 3090"}]
     [problem] = cli._env_problems(_env(gpu=two, env_vars={}))
-    assert "CUDA_VISIBLE_DEVICES" in problem and "2 GPUs" in problem
+    assert "CUDA_VISIBLE_DEVICES" in problem and "2 GPUs" in problem and "--gpus" in problem
     assert cli._env_problems(_env(gpu=two, env_vars={"CUDA_VISIBLE_DEVICES": "0"})) == []
     assert cli._env_problems(_env(gpu=two[:1], env_vars={})) == []
+    # only without --gpus: GPUs selected with it are not "several visible GPUs"
+    assert cli._env_problems(_env(gpu=two, env_vars={}, gpus=[0, 1])) == []
+    assert cli._env_problems(_env(gpu=two, env_vars={}, gpus=[1])) == []
 
 
-def test_check_fails_with_two_gpus_and_no_cuda_visible_devices(monkeypatch, lab, capsys):
-    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
-    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids: [])
+def test_check_with_two_gpus_needs_the_gpus_option(monkeypatch, lab, capsys):
+    _gpus_visible(monkeypatch, 2)
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids, indices=None: [])
     monkeypatch.setattr(cli, "_gpu_info", lambda: [{"index": "0"}, {"index": "1"}])
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    assert main(_check_args(lab)) == 1
-    assert "CUDA_VISIBLE_DEVICES" in capsys.readouterr().err
+    assert main(_check_args(lab)) == 2
+    assert "several GPUs are visible: pass --gpus, e.g. --gpus 0,1" in capsys.readouterr().err
+    assert not (lab["results"] / "run1").exists()
+    # CUDA_VISIBLE_DEVICES in the shell does not stand in for --gpus (nvidia-smi ignores it)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    assert main(_check_args(lab)) == 2
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+    assert main(_check_args(lab, "--gpus", "0,1")) == 0
     env = json.loads((lab["results"] / "run1" / "env.json").read_text())
     assert env["shared_gpu"] is False and env["gpu_processes"] == []
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
-    assert main(_check_args(lab)) == 0
+    assert env["gpus"] == [0, 1] and env["gpu_names"] == [V100, V100]
+    assert len(env["gpu"]) == 2                         # every GPU is still recorded
 
 
 def test_env_problems_wrong_llama_cpp_tag():
@@ -1343,3 +1365,340 @@ def test_env_problems_wrong_llama_cpp_tag():
            "llama_cpp_source": {"commit": "x", "describe": "b12000"}}
     [problem] = cli._env_problems(env)
     assert "b12000" in problem and "b12342" in problem
+
+
+# ---------------------------------------------------------------- GPU selection (design 12-A)
+GPUS_COMMANDS = [["check"], ["run", "--phase", "1"], ["dry-run"], ["copy-check"],
+                 ["rerun-subset"], ["gen-tasks", "--model-id", "llama31-8b-q4km"]]
+
+
+def test_multi_gpu_without_gpus_option_refused(monkeypatch, tmp_path, capsys):   # 4 GPUs visible
+    monkeypatch.chdir(tmp_path)
+    _gpus_visible(monkeypatch, 4)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(cli, "_run_one_condition", lambda *a, **k: pytest.fail("must not run"))
+    assert main(["run", "--phase", "1"]) == 2 and "--gpus" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", GPUS_COMMANDS, ids=lambda c: c[0])
+def test_every_gpu_command_refuses_several_gpus_without_option(monkeypatch, tmp_path, capsys,
+                                                               command):
+    monkeypatch.chdir(tmp_path)
+    _gpus_visible(monkeypatch, 4)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    monkeypatch.setattr(cli, "_collect_env", lambda args: pytest.fail("check must not start"))
+    monkeypatch.setattr(cli, "LlamaServer", lambda *a, **k: pytest.fail("no server may start"))
+    assert main(command) == 2
+    err = capsys.readouterr().err
+    assert "several GPUs are visible: pass --gpus, e.g. --gpus 0,1" in err
+    assert "0, 1, 2, 3" in err                  # what nvidia-smi lists
+    assert seen == [] and not (tmp_path / "results").exists() and not (tmp_path / "tasks").exists()
+
+
+def test_memory_curve_with_several_gpus_needs_the_gpu_option(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    _gpus_visible(monkeypatch, 4)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: pytest.fail("must not start"))
+    assert main(["memory-curve", "--combo", "C1"]) == 2
+    assert "several GPUs are visible: pass --gpu, e.g. --gpu 0" in capsys.readouterr().err
+    assert not (tmp_path / "results").exists()
+    assert main(["memory-curve", "--combo", "C1", "--gpu", "4"]) == 2      # not listed
+    assert "no GPU 4" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("visible, option, expected", [
+    (None, [], ()),                      # no nvidia-smi (CPU at home): nothing selected
+    (None, ["--gpus", "0,1"], (0, 1)),   # ... unless asked (cannot be checked)
+    (1, [], (0,)),                       # the only GPU
+    (1, ["--gpus", "0"], (0,)),
+    (4, ["--gpus", "2,3"], (2, 3)),
+    (4, ["--gpus", " 1 "], (1,)),
+], ids=["no-smi", "no-smi-gpus", "one", "one-gpus", "four-pair", "four-single"])
+def test_selected_gpus_reach_the_job(monkeypatch, tmp_path, visible, option, expected):
+    monkeypatch.chdir(tmp_path)
+    if visible is None:
+        monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    else:
+        _gpus_visible(monkeypatch, visible)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["dry-run", "--kvs", "f16-f16", *option]) == 0
+    [(_, _, _, job)] = seen
+    assert job.gpus == expected
+
+
+@pytest.mark.parametrize("option", [["--gpus", "0,4"], ["--gpus", "4"]])
+def test_gpus_nvidia_smi_does_not_list_are_refused(monkeypatch, tmp_path, capsys, option):
+    monkeypatch.chdir(tmp_path)
+    _gpus_visible(monkeypatch, 4)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["dry-run", *option]) == 2
+    err = capsys.readouterr().err
+    assert "no GPU 4" in err and "0, 1, 2, 3" in err and seen == []
+
+
+@pytest.mark.parametrize("bad", ["", "0,0", "a", "-1", "0,,1", "1.5"])
+def test_bad_gpu_list_rejected(monkeypatch, tmp_path, bad):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["dry-run", f"--gpus={bad}"]) == 2 and seen == []
+
+
+def test_failing_nvidia_smi_stops_before_anything_runs(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
+
+    def broken():
+        raise subprocess.CalledProcessError(9, ["nvidia-smi"], stderr="NVIDIA-SMI has failed")
+
+    monkeypatch.setattr(memory, "visible_gpus", broken)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["dry-run", "--gpus", "0,1"]) == 2
+    err = capsys.readouterr().err
+    assert "nvidia-smi" in err and "Traceback" not in err and seen == []
+
+
+def test_condition_runs_the_server_on_the_selected_pair(world, tmp_path, monkeypatch):
+    w = world()
+    _gpus_visible(monkeypatch, 4)
+    asked = []
+    monkeypatch.setattr(memory, "other_gpu_processes",
+                        lambda own_pids, indices=None: asked.append(indices) or [])
+    samplers = []
+
+    def sampler(out_csv, gpus=()):
+        samplers.append(gpus)
+        return _FakeSampler(out_csv, gpus)
+
+    monkeypatch.setattr(cli, "GpuSampler", sampler)
+    job = _job(tmp_path, [_task(S1, 2048)])
+    job.gpus = (2, 3)
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    [srv] = w.servers
+    assert srv.env["CUDA_VISIBLE_DEVICES"] == "2,3" and srv.env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    assert srv.cmd[srv.cmd.index("-sm") + 1] == "layer" and srv.cmd[srv.cmd.index("-ts") + 1] == "1,1"
+    assert srv.cmd[srv.cmd.index("--main-gpu") + 1] == "0"
+    assert asked == [(2, 3), (2, 3)]            # before and after the condition, the pair only
+    assert samplers == [(2, 3)]
+    [rec] = _status_lines(job)
+    assert rec["gpus"] == [2, 3] and rec["shared_gpu"] is False
+    meta = json.loads((job.out_dir / "job_meta.json").read_text())
+    assert meta["gpus"] == [2, 3] and meta["gpu_names"] == [V100, V100]
+
+
+def test_condition_without_gpus_runs_the_server_unrestricted(world, tmp_path):
+    w = world()
+    job = _job(tmp_path, [_task(S1, 2048)])
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    [srv] = w.servers
+    # the shell's environment minus LLAMA_ARG_*, nothing added: as before GPU selection existed
+    assert srv.env == {k: v for k, v in os.environ.items() if not k.startswith("LLAMA_ARG_")}
+    assert "-sm" not in srv.cmd
+    meta = json.loads((job.out_dir / "job_meta.json").read_text())
+    assert meta["gpus"] == [] and meta["gpu_names"] == []
+
+
+def test_other_users_process_on_the_other_pair_does_not_share_ours(world, tmp_path, monkeypatch):
+    # review focus 3: the real process filter with nvidia-smi output of a 4-GPU server where
+    # another user's process runs on GPU 3
+    world()
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: True)
+    outputs = {"--query-gpu=index,uuid": (FIXTURES / "nvidia_smi_gpus_uuid.csv").read_text(),
+               "--query-gpu=index,name": "".join(f"{i}, {V100}\n" for i in range(4)),
+               memory.APPS_QUERY: (FIXTURES / "nvidia_smi_apps_uuid.csv").read_text()}
+    monkeypatch.setattr(memory, "_run_smi", lambda args: outputs[args[0]])
+    monkeypatch.setattr(cli, "GpuSampler", _FakeSampler)
+    ours = _job(tmp_path, [_task(S1, 2048)], name="phase1", phase=1)
+    ours.gpus = (0, 1)
+    theirs = _job(tmp_path, [_task(S1, 2048)], name="phase2", phase=2)
+    theirs.gpus = (2, 3)
+    assert cli._run_one_condition(C1, F16, ours) == "ok"
+    assert cli._run_one_condition(C1, F16, theirs) == "ok"
+    assert _status_lines(ours)[0]["shared_gpu"] is False
+    assert _status_lines(theirs)[0]["shared_gpu"] is True
+
+
+def test_two_pairs_write_separate_job_folders(world, tmp_path, monkeypatch, capsys):
+    # phase 1 on 0,1 and phase 2 on 2,3 in one run-id: each phase folder has its own
+    # job_meta.json (gpus recorded) and status.jsonl; env.json untouched by run
+    w = world()
+    _gpus_visible(monkeypatch, 4)
+    monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids, indices=None: [])
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(cli, "probe_features", lambda b: NO_FEATS)
+    monkeypatch.setattr(cli, "LENGTHS", (2048,))        # a small grid: 1 length, 1 rep
+    monkeypatch.setattr(cli, "REPS", 1)
+    samplers = []
+
+    class Sampler(_FakeSampler):
+        def start(self):                                 # writes its CSV like the real one
+            samplers.append(self.gpus)
+            self.out_csv.parent.mkdir(parents=True, exist_ok=True)
+            self.out_csv.write_text("")
+
+    monkeypatch.setattr(cli, "GpuSampler", Sampler)
+    _write_task_files(tmp_path / "tasks", _grid((S1, S2, S3, S3C), (2048,), reps=range(1)))
+    files = _job(tmp_path, [_task(S1, 2048)])            # for its binary and model files
+    run_dir = tmp_path / "results" / "run1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "env.json").write_text('{"written by": "check"}\n')
+    (run_dir / "env-20261116T000000Z.json").write_text('{"written by": "check"}\n')
+    common = ["--binary", str(files.binary), "--model-path", str(files.model_path),
+              "--tasks-dir", str(tmp_path / "tasks"), "--results-dir", str(tmp_path / "results")]
+
+    def snapshot() -> dict:
+        return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in run_dir.rglob("*") if p.is_file()}
+
+    def written(old: dict, new: dict) -> set:
+        assert set(old) <= set(new)                      # nothing removed
+        return {p for p in new if old.get(p) != new[p]}
+
+    before = snapshot()
+    assert main(["run", "--phase", "1", "--gpus", "0,1", *common]) == 0
+    after_a = snapshot()
+    assert main(["run", "--phase", "2", "--gpus", "2,3", "--port", "8091", *common]) == 0
+    after_b = snapshot()
+    by_a, by_b = written(before, after_a), written(after_a, after_b)
+    assert by_a and all(run_dir / "phase1" in p.parents for p in by_a)
+    assert by_b and all(run_dir / "phase2" in p.parents for p in by_b)
+    assert (run_dir / "env.json").read_text() == '{"written by": "check"}\n'
+    assert sorted(p.name for p in run_dir.iterdir()) == [
+        "env-20261116T000000Z.json", "env.json", "phase1", "phase2"]
+    for name, gpus in (("phase1", [0, 1]), ("phase2", [2, 3])):
+        meta = json.loads((run_dir / name / "job_meta.json").read_text())
+        assert meta["gpus"] == gpus and meta["gpu_names"] == [V100, V100]
+        lines = [json.loads(x) for x in (run_dir / name / "status.jsonl").read_text().splitlines()]
+        assert len(lines) == 3 and all(x["gpus"] == gpus and x["status"] == "ok" for x in lines)
+    envs: dict = {}
+    for s in w.servers:
+        envs.setdefault(s.port, set()).add(s.env["CUDA_VISIBLE_DEVICES"])
+        assert s.cmd[s.cmd.index("-ts") + 1] == "1,1"
+    assert envs == {8090: {"0,1"}, 8091: {"2,3"}}
+    assert samplers == [(0, 1)] * 3 + [(2, 3)] * 3
+    # phase 1 resumed on the other pair (same GPU model): allowed, nothing left to run
+    n_servers = len(w.servers)
+    assert main(["run", "--phase", "1", "--gpus", "2,3", "--port", "8091", *common]) == 0
+    assert len(w.servers) == n_servers
+    # ... but not on one GPU
+    capsys.readouterr()
+    assert main(["run", "--phase", "1", "--gpus", "0", *common]) == 2
+    assert "gpus: [0, 1] -> [0]" in capsys.readouterr().err
+
+
+def test_resume_on_other_pair_allowed_same_model(world, tmp_path, monkeypatch):
+    # start phase on (0,1), resume on (2,3), same gpu_names -> ok
+    w = world()
+    monkeypatch.setattr(memory, "gpu_names", lambda indices: [V100] * len(indices))
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 8192)])
+    job.gpus = (0, 1)
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    other = _fresh_job(job)
+    other.gpus = (2, 3)
+    assert cli._run_one_condition(C1, KVSpec("q8_0", "q8_0"), other) == "ok"
+    assert [x["gpus"] for x in _status_lines(job)] == [[0, 1], [2, 3]]
+    assert w.servers[-1].env["CUDA_VISIBLE_DEVICES"] == "2,3"
+    # job_meta keeps what the folder was started with
+    assert json.loads((job.out_dir / "job_meta.json").read_text())["gpus"] == [0, 1]
+
+
+def test_resume_with_different_gpu_count_refused(world, tmp_path, monkeypatch):
+    # start on (0,1), resume on (0,) -> SetupError naming gpus
+    world()
+    monkeypatch.setattr(memory, "gpu_names", lambda indices: [V100] * len(indices))
+    job = _job(tmp_path, [_task(S1, 2048)])
+    job.gpus = (0, 1)
+    cli._run_one_condition(C1, F16, job)
+    single = _fresh_job(job)
+    single.gpus = (0,)
+    with pytest.raises(cli.SetupError, match="gpus") as e:
+        cli._run_one_condition(C1, KVSpec("q8_0", "q8_0"), single)
+    assert "[0, 1] -> [0]" in str(e.value) and "--run-id" in str(e.value)
+
+
+def test_resume_on_another_gpu_model_refused(world, tmp_path, monkeypatch):
+    world()
+    model = {"name": V100}
+    monkeypatch.setattr(memory, "gpu_names", lambda indices: [model["name"]] * len(indices))
+    job = _job(tmp_path, [_task(S1, 2048)])
+    job.gpus = (0, 1)
+    cli._run_one_condition(C1, F16, job)
+    model["name"] = "Tesla P100-PCIE-16GB"
+    other = _fresh_job(job)
+    other.gpus = (2, 3)
+    with pytest.raises(cli.SetupError, match="gpu_names") as e:
+        cli._run_one_condition(C1, KVSpec("q8_0", "q8_0"), other)
+    assert "P100" in str(e.value)
+
+
+def test_job_meta_compares_gpus_by_count_only():
+    meta = {"repo": {"commit": "c"}, "gpus": [0, 1], "gpu_names": [V100, V100]}
+    assert cli._job_meta_changes(meta, {**meta, "gpus": [2, 3]}) == []
+    assert cli._job_meta_changes(meta, {**meta, "gpus": [0]}) == ["gpus"]
+    assert cli._job_meta_changes(meta, {**meta, "gpu_names": [V100, "Tesla P100"]}) == ["gpu_names"]
+    assert cli._job_meta_changes(meta, {**meta, "repo": {"commit": "d"}}) == ["repo"]
+    # a folder started before GPU selection existed has no gpus entry: not the same
+    old = {"repo": {"commit": "c"}}
+    assert cli._job_meta_changes(old, meta) == ["gpus", "gpu_names"]
+
+
+class _OkResponse:
+    def raise_for_status(self):
+        pass
+
+
+def test_memory_curve_uses_one_gpu(monkeypatch, tmp_path):
+    # --gpu 1 -> server env CUDA_VISIBLE_DEVICES == "1", _used_mib called with (1,)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    _gpus_visible(monkeypatch, 4)
+    monkeypatch.setattr(cli, "probe_features", lambda b: NO_FEATS)
+    monkeypatch.setattr(cli, "_port_free", lambda port: True)
+    asked = []
+    monkeypatch.setattr(memory, "other_gpu_processes",
+                        lambda own_pids, indices=None: asked.append(indices) or [])
+    w = World()
+    monkeypatch.setattr(memory, "LlamaServer", w.server_cls)
+    reads = []
+    monkeypatch.setattr(memory, "_used_mib",
+                        lambda indices=(0,): reads.append(tuple(indices)) or 5000)
+    real = memory.measure_memory_curve
+    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: real(
+        *a, post=lambda *pa, **pk: _OkResponse(), sleep=lambda s: None, **k))
+    job = _job(tmp_path, [_task(S1, 2048)])
+    assert main(["memory-curve", "--combo", "C2", "--gpu", "1", "--binary", str(job.binary),
+                 "--model-path", str(job.model_path)]) == 0
+    assert len(w.servers) == 3 * len(MEMORY_CURVE_CTXS)
+    assert {s.env["CUDA_VISIBLE_DEVICES"] for s in w.servers} == {"1"}
+    assert all("-sm" not in s.cmd and "-ts" not in s.cmd for s in w.servers)
+    assert set(reads) == {(1,)}
+    assert set(asked) == {(1,)}                 # before, every point, after: GPU 1 only
+    meta = json.loads((tmp_path / "results" / "run1" / "memory" / "job_meta_C2.json").read_text())
+    assert meta["gpus"] == [1] and meta["gpu_names"] == [V100]
+
+
+def test_check_with_gpus_looks_only_at_the_selected_gpus(monkeypatch, lab, capsys):
+    _gpus_visible(monkeypatch, 4)
+    monkeypatch.setattr(cli, "_gpu_info", lambda: [{"index": str(i)} for i in range(4)])
+
+    def procs(own_pids, indices=None):          # another user's job on GPU 3
+        return [(8811, "python", 9000)] if indices is None or 3 in indices else []
+
+    monkeypatch.setattr(memory, "other_gpu_processes", procs)
+    assert main(_check_args(lab, "--gpus", "0,1")) == 0
+    env = json.loads((lab["results"] / "run1" / "env.json").read_text())
+    assert env["gpus"] == [0, 1] and env["shared_gpu"] is False and env["problems"] == []
+    assert main(_check_args(lab, "--gpus", "2,3")) == 1
+    assert "python" in capsys.readouterr().err
+    env = json.loads((lab["results"] / "run1" / "env.json").read_text())
+    assert env["gpus"] == [2, 3] and env["shared_gpu"] is True
+
+
+def test_gen_tasks_runs_its_server_on_the_selected_gpus(gen_env, monkeypatch):
+    w, args, _ = gen_env
+    monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    assert main(args + ["--lengths", "2048", "--reps", "1", "--scenarios", "S1",
+                        "--gpus", "0,1"]) == 0
+    [srv] = w.servers
+    assert srv.env["CUDA_VISIBLE_DEVICES"] == "0,1" and srv.cmd[srv.cmd.index("-ts") + 1] == "1,1"

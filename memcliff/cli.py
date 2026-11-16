@@ -5,9 +5,8 @@ Commands, in the order docs/runbook.md uses them:
   check         record the environment in results/<run_id>/env-<UTC time>.json (env.json is
                 a copy of the latest). Fails on a missing binary/model/essays, a CUDA build
                 without the needed FlashAttention K/V combinations, with GGML_CUDA_FA off or
-                without nvidia-smi, several visible GPUs without CUDA_VISIBLE_DEVICES, a
-                llama.cpp checkout other than LLAMA_CPP_VERSION, or other processes on the
-                GPU (unless --allow-shared)
+                without nvidia-smi, a llama.cpp checkout other than LLAMA_CPP_VERSION, or
+                other processes on the selected GPUs (unless --allow-shared)
   gen-tasks     tasks/<model_id>/<scenario>.jsonl + manifest.json (file -> sha256), built
                 with the model's own tokenizer through a short-lived llama-server
   dry-run       --combo C1 (default) | C2 | C3: that combo's model and phase KV conditions,
@@ -20,13 +19,23 @@ Commands, in the order docs/runbook.md uses them:
                 docs/preregistration.md is committed and unchanged
   rerun-subset  design 6-5 reproducibility: C1 f16-f16 and q4_0-q4_0 x S1-S3 x rep 0
                 (240 trials)
-  memory-curve  design 6-4 memory curve for one combo (needs nvidia-smi)
+  memory-curve  design 6-4 memory curve for one combo on one GPU (needs nvidia-smi)
   bundle        memcliff_<run_id>.tar.gz of results/<run_id> and tasks/*/manifest.json
   analyze       at home: score results/<run_id> (+ --remeasure-run-id runs) against tasks/ and
                 write summary.json and CSV tables to analysis/<run_id>/ (memcliff/analysis.py)
 
-One condition (dry-run, copy-check, run, rerun-subset): note other GPU processes ->
-sample GPU memory (when nvidia-smi exists) -> start llama-server down
+GPUs (design 12-A): check, gen-tasks, dry-run, copy-check, run and rerun-subset take
+--gpus 0,1 (GPU numbers as nvidia-smi shows them). llama-server then sees only these GPUs
+(CUDA_DEVICE_ORDER=PCI_BUS_ID, CUDA_VISIBLE_DEVICES) and splits the layers evenly over two
+or more (-sm layer -ts 1,1 --main-gpu 0); GPU memory sampling and the check for other
+processes cover only them. Two commands on two pairs (with different --port) can so run
+side by side in one --run-id: each writes only its own job folder. memory-curve measures
+on one GPU, --gpu N (default 0). Without the option the only visible GPU is used; with
+several visible GPUs the command refuses to start; without nvidia-smi (CPU at home) no
+GPU is selected.
+
+One condition (dry-run, copy-check, run, rerun-subset): note other processes on its GPUs
+-> sample GPU memory (when nvidia-smi exists) -> start llama-server down
 config.ctx_ladder() while it is out of memory -> check that its slot context is the
 requested ctx (else status "error", detail "n_ctx mismatch ...") and the K/V types in its
 log -> run the pending trials that fit that server, re-checking the log after the first
@@ -34,7 +43,7 @@ answer (llama.cpp prints the CUDA K/V fallback warning only at the first kernel 
 and at the end -> stop -> append one line to <job>/status.jsonl:
 
   {"phase", "combo", "kv", "status": "ok"|"oom"|"kv_mismatch"|"error", "ctx_used",
-   "oom_lengths": [...], "shared_gpu", "log", "ts"}   (+ "detail" when not ok)
+   "oom_lengths": [...], "shared_gpu", "gpus": [...], "log", "ts"}   (+ "detail" when not ok)
 
 "ok" means the trials that fit a server were run; "oom" that no server could start at
 any size. "oom_lengths" are the document lengths left unmeasured for lack of memory,
@@ -51,13 +60,15 @@ kv_mismatch line in a job folder is not run again in that folder (re-measure it 
 warning before it runs (analysis excludes per job folder).
 
 Every job folder gets job_meta.json at its first start (task file sha256s, repo commit
-and dirty flag, `llama-server --version`, build options, model file, and the names and
-values of all LLAMA_*, GGML_* and CUDA_* environment variables); resuming with any of
-these changed is refused, so one folder never mixes versions. llama-server itself runs
+and dirty flag, `llama-server --version`, build options, model file, the names and
+values of all LLAMA_*, GGML_* and CUDA_* environment variables, and the selected GPUs:
+"gpus" numbers and "gpu_names"); resuming with any of these changed is refused, so one
+folder never mixes versions. Only the GPU numbers may differ while their count and names
+stay the same: a phase started on GPUs 0,1 may resume on 2,3. llama-server itself runs
 without any LLAMA_ARG_* variable. check, run, dry-run, copy-check, rerun-subset and
 memory-curve refuse to start while GGML_CUDA_ENABLE_UNIFIED_MEMORY is set to anything
 but "" or "0". "shared_gpu" is true, false, or null when the GPU state is unknown (no
-nvidia-smi, or it failed).
+nvidia-smi, or it failed); a process on a GPU the command does not use does not count.
 
 SIGTERM and SIGHUP (unless already ignored, as under nohup) stop a command like Ctrl-C:
 llama-server and the GPU sampler are stopped and the same command resumes (`kill -INT
@@ -106,7 +117,7 @@ from memcliff.scoring import score
 from memcliff.server import (
     FALLBACK_RE, CtxMismatch, KVMismatch, LlamaServer, LogParseError, ServerFeatures, ServerOOM,
     ServerStartError, _is_oom, check_ctx, check_kv, parse_server_log, probe_features,
-    server_command,
+    server_command, server_env,
 )
 from memcliff.tasks import Task, build_tasks, read_tasks, write_tasks
 from memcliff.tokenizer import ServerTokenizer
@@ -120,7 +131,13 @@ DEFAULT_PORT = 8090
 MANIFEST = "manifest.json"
 JOB_META = "job_meta.json"
 # job_meta.json entries that must not change while a job folder is resumed
-JOB_META_KEYS = ("repo", "llama_server_version", "build_options", "model", "tasks", "env_vars")
+JOB_META_KEYS = ("repo", "llama_server_version", "build_options", "model", "tasks", "env_vars",
+                 "gpus", "gpu_names")
+# entries of which only a part must not change (default: all of it): "gpus" by its count,
+# so a phase can resume on another pair of the same GPU model ("gpu_names")
+JOB_META_COMPARED: dict[str, Callable] = {
+    "gpus": lambda value: len(value) if isinstance(value, list) else value,
+}
 # environment variables recorded in env-*.json and every job_meta.json (names and values)
 ENV_VAR_PREFIXES = ("LLAMA_", "GGML_", "CUDA_")
 UNIFIED_MEMORY_VAR = "GGML_CUDA_ENABLE_UNIFIED_MEMORY"
@@ -396,6 +413,60 @@ def _port_busy_message(port: int) -> str:
             "`pkill -f llama-server`, or pass --port)")
 
 
+# ---------------------------------------------------------------- GPUs (design 12-A)
+def _gpu_text(gpus: Sequence[int]) -> str:
+    """'the GPU' (none selected), 'GPU 1' or 'GPUs 0,1' for messages."""
+    if not gpus:
+        return "the GPU"
+    return f"GPU{'s' if len(gpus) > 1 else ''} {','.join(map(str, gpus))}"
+
+
+def _select_gpus(requested: tuple[int, ...] | None, option: str,
+                 example: str) -> tuple[int, ...]:
+    """The GPUs a command uses (nvidia-smi numbers): `requested`, each listed by nvidia-smi;
+    else the only visible GPU. Without nvidia-smi (CPU at home) `requested` unchecked, or ().
+    SetupError when several GPUs are visible and none is requested (llama-server would
+    spread over all of them, and memory and other processes would be read from all)."""
+    if not memory.nvidia_smi_available():
+        return requested or ()
+    try:
+        visible = memory.visible_gpus()
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        raise SetupError(f"nvidia-smi could not list the GPUs ({e}), so the GPUs for {option} "
+                         "cannot be checked. Run `nvidia-smi` in this shell to see why") from None
+    listed = ", ".join(map(str, visible)) or "none"
+    if requested is None:
+        if len(visible) > 1:
+            raise SetupError(f"several GPUs are visible: pass {option}, e.g. {option} {example} "
+                             f"(nvidia-smi lists GPUs {listed}); without it llama-server would "
+                             "spread over all of them")
+        return tuple(visible)
+    missing = [g for g in requested if g not in visible]
+    if missing:
+        raise SetupError(f"{option} {','.join(map(str, requested))}: nvidia-smi lists no GPU "
+                         f"{', '.join(map(str, missing))} (it lists GPUs {listed})")
+    return requested
+
+
+def _resolve_gpus(args: argparse.Namespace) -> None:
+    """Replace --gpus (args.gpus) or memory-curve's --gpu (args.gpu, default 0) by the GPU
+    numbers the command uses (_select_gpus)."""
+    given = vars(args)
+    if "gpus" in given:
+        args.gpus = _select_gpus(args.gpus, "--gpus", "0,1")
+    elif "gpu" in given:
+        chosen = _select_gpus(None if args.gpu is None else (args.gpu,), "--gpu", "0")
+        args.gpu = chosen[0] if chosen else 0
+
+
+def _gpu_names(gpus: Sequence[int]) -> list[str]:
+    """memory.gpu_names, with an nvidia-smi failure as SetupError (job_meta needs the names)."""
+    try:
+        return memory.gpu_names(gpus)
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        raise SetupError(f"nvidia-smi could not name {_gpu_text(gpus)}: {e}") from None
+
+
 def _write_manifest(model_dir: Path) -> dict[str, str]:
     manifest = {p.name: _sha256_file(p) for p in sorted(model_dir.glob("*.jsonl"))}
     (model_dir / MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -416,20 +487,32 @@ def _short(value) -> str:
     return text if len(text) <= 160 else text[:157] + "..."
 
 
+def _job_meta_changes(old: dict, new: dict) -> list[str]:
+    """JOB_META_KEYS of `new` whose compared part (JOB_META_COMPARED) differs in `old`."""
+    def part(key: str, value):
+        return JOB_META_COMPARED.get(key, lambda v: v)(value)
+    return [k for k in JOB_META_KEYS if k in new and part(k, old.get(k)) != part(k, new.get(k))]
+
+
 def _ensure_job_meta(path: Path, meta: dict) -> None:
     """Write `path` at a job folder's first start; later, refuse if anything differs."""
     if path.exists():
         old = _read_json_file(path, "job_meta", f"It is written at the folder's first start and "
                               f"only compared afterwards: restore it from a bundle, or move "
                               f"{path.parent} aside to start this step again (docs/runbook.md)")
-        changed = [k for k in JOB_META_KEYS if k in meta and old.get(k) != meta.get(k)]
+        changed = _job_meta_changes(old, meta)
         if changed:
             details = "; ".join(f"{k}: {_short(old.get(k))} -> {_short(meta.get(k))}"
                                 for k in changed)
+            gpu_hint = ""
+            if {"gpus", "gpu_names"} & set(changed) and isinstance(old.get("gpus"), list):
+                gpu_hint = (f" To resume here, pass --gpus with {len(old['gpus'])} GPU(s) of the "
+                            f"model it was started on ({_short(old.get('gpu_names'))}); the GPU "
+                            "numbers may differ.")
             raise SetupError(
                 f"{path.parent} was started with a different {', '.join(changed)} ({details}). "
                 "Resuming would mix versions in one result folder: use a new --run-id "
-                f"(or move {path.parent} aside to start this step again)")
+                f"(or move {path.parent} aside to start this step again).{gpu_hint}")
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({**meta, "created": _now()}, indent=2, ensure_ascii=False) + "\n")
@@ -450,6 +533,7 @@ class Job:
     model_path: Path
     port: int
     retry_oom: bool = False   # also retry lengths an earlier "ok" line recorded as out of memory
+    gpus: tuple[int, ...] = ()  # nvidia-smi numbers of the GPUs llama-server uses; () = any
     _tasks: list[Task] | None = field(default=None, repr=False)
     _feats: ServerFeatures | None = field(default=None, repr=False)
     _task_files: dict[str, str] = field(default_factory=dict, repr=False)  # name -> sha256
@@ -489,7 +573,8 @@ class Job:
             return
         meta = {**_version_meta(self.binary, self.model_path),
                 "tasks": {"model_id": self.combo.model.id,
-                          "files": dict(sorted(self._task_files.items()))}}
+                          "files": dict(sorted(self._task_files.items()))},
+                "gpus": list(self.gpus), "gpu_names": _gpu_names(self.gpus)}
         _ensure_job_meta(self.out_dir / JOB_META, meta)
         self._meta_checked = True
 
@@ -536,7 +621,8 @@ def _make_job(args: argparse.Namespace, name: str, phase: int | str, combo: Comb
                out_dir=Path(args.results_dir) / args.run_id / name,
                tasks_dir=Path(args.tasks_dir), binary=Path(args.binary).expanduser(),
                model_path=_model_path(args, combo), port=args.port,
-               retry_oom=getattr(args, "retry_oom", False))
+               retry_oom=getattr(args, "retry_oom", False),
+               gpus=tuple(getattr(args, "gpus", None) or ()))
 
 
 # ---------------------------------------------------------------- one condition
@@ -560,12 +646,13 @@ def _start_with_ladder(start: Callable[[int], object],
     return {"status": "oom", "ctx_used": None, "oom_lengths": list(LENGTHS), "server": None}
 
 
-def _other_gpu_processes() -> list[tuple[int, str, int]] | None:
-    """Other compute processes on the GPU; None when unknown (no nvidia-smi, or it failed)."""
+def _other_gpu_processes(gpus: Sequence[int] = ()) -> list[tuple[int, str, int]] | None:
+    """Other compute processes on the GPUs `gpus` (every GPU when none is selected); None
+    when unknown (no nvidia-smi, or it failed)."""
     if not memory.nvidia_smi_available():
         return None
     try:
-        return memory.other_gpu_processes(own_pids={os.getpid()})
+        return memory.other_gpu_processes(own_pids={os.getpid()}, indices=tuple(gpus) or None)
     except (OSError, subprocess.SubprocessError, ValueError) as e:
         _warn(f"could not list GPU processes: {e}")
         return None
@@ -577,8 +664,9 @@ def _start_server(job: Job, kv: KVSpec, ctx: int, feats: ServerFeatures,
         raise ServerStartError(_port_busy_message(job.port))
     log = _fresh_path(job.out_dir / "server_logs" / f"{job.combo.id}_{kv.label}_ctx{ctx}.log")
     logs.append(log)
-    srv = LlamaServer(server_command(job.binary, job.model_path, kv, ctx, job.port, feats),
-                      log, job.port)
+    srv = LlamaServer(server_command(job.binary, job.model_path, kv, ctx, job.port, feats,
+                                     gpus=job.gpus),
+                      log, job.port, env=server_env(gpus=job.gpus))
     _say(f"    starting llama-server {kv.label} ctx {ctx}")
     info = srv.start()
     try:
@@ -667,9 +755,10 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
         _warn(f"[{label}] another job folder of this --run-id has a kv_mismatch line for this "
               f"condition: {', '.join(map(str, elsewhere))}. This job runs it anyway (analysis "
               "excludes only that folder's data for it); mention it when sending the results home")
-    before = _other_gpu_processes()
+    before = _other_gpu_processes(job.gpus)
     if before:
-        _warn(f"other processes on the GPU: {_describe_procs(before)} (recorded as shared_gpu)")
+        _warn(f"other processes on {_gpu_text(job.gpus)}: {_describe_procs(before)} (recorded "
+              "as shared_gpu)")
     if kept_oom:
         _say(f"    lengths {sorted(kept_oom)} stay unmeasured (out of memory in an earlier run; "
              "--retry-oom tries them again)")
@@ -682,7 +771,8 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
     remaining = pending
     sampler = None
     if memory.nvidia_smi_available():
-        sampler = GpuSampler(_fresh_path(job.out_dir / "gpu" / f"{combo.id}_{kv.label}.csv"))
+        sampler = GpuSampler(_fresh_path(job.out_dir / "gpu" / f"{combo.id}_{kv.label}.csv"),
+                             gpus=job.gpus)
     t0 = time.monotonic()
     try:
         if sampler is not None:
@@ -732,10 +822,10 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
     finally:
         if sampler is not None:
             sampler.stop()
-    after = _other_gpu_processes()
+    after = _other_gpu_processes(job.gpus)
     rec = {"phase": job.phase, "combo": combo.id, "kv": kv.label, "status": status,
            "ctx_used": ctx_used, "oom_lengths": sorted(oom), "shared_gpu": _shared_flag(before, after),
-           "log": str(logs[-1]) if logs else None, "ts": _now()}
+           "gpus": list(job.gpus), "log": str(logs[-1]) if logs else None, "ts": _now()}
     if capture:
         rec["fallback_warning"] = fallback
     if detail:
@@ -928,10 +1018,11 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
         _err("memory-curve needs nvidia-smi (an NVIDIA GPU). --allow-no-gpu runs it with "
              "every GPU reading 0, for a sanity run at home only")
         return 2
-    others = _other_gpu_processes()
+    gpus = (args.gpu,)          # design 12-A: the curve is measured on one GPU
+    others = _other_gpu_processes(gpus)
     if others and not args.allow_shared:
-        _err(f"other processes are using the GPU: {_describe_procs(others)}. The memory curve "
-             "must run alone (stop them, or pass --allow-shared)")
+        _err(f"other processes are using {_gpu_text(gpus)}: {_describe_procs(others)}. The "
+             "memory curve must run alone (stop them, or pass --allow-shared)")
         return 2
     mem_dir = Path(args.results_dir) / args.run_id / "memory"
     out = mem_dir / f"{combo.id}.jsonl"
@@ -954,7 +1045,8 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
     # a curve is never resumed (the file above must not exist): this records the versions
     # and the other GPU processes before and after the curve (each point records its own
     # check as shared_gpu)
-    meta = {**_version_meta(binary, model), "allow_shared": bool(args.allow_shared),
+    meta = {**_version_meta(binary, model), "gpus": list(gpus), "gpu_names": _gpu_names(gpus),
+            "allow_shared": bool(args.allow_shared),
             "gpu_processes_before": _procs_json(others), "created": _now()}
 
     def write_meta() -> None:
@@ -963,18 +1055,18 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
 
     write_meta()
     if others:
-        _warn(f"other processes on the GPU: {_describe_procs(others)} (--allow-shared; recorded "
-              f"in {meta_path} and as shared_gpu of each point)")
+        _warn(f"other processes on {_gpu_text(gpus)}: {_describe_procs(others)} (--allow-shared; "
+              f"recorded in {meta_path} and as shared_gpu of each point)")
     _say(f"memory-curve: {combo.id} x {', '.join(kv.label for kv in kvs)} x ctx "
-         f"{', '.join(map(str, MEMORY_CURVE_CTXS))} -> {out}")
+         f"{', '.join(map(str, MEMORY_CURVE_CTXS))} on {_gpu_text(gpus)} -> {out}")
     try:
         points = measure_memory_curve(binary, combo.id, model, kvs, MEMORY_CURVE_CTXS, out,
                                       feats=feats, port=args.port,
                                       log_dir=mem_dir / "logs" / combo.id,
                                       used_mib=None if has_gpu else (lambda: 0),
-                                      gpu_procs=_other_gpu_processes)
+                                      gpu_procs=lambda: _other_gpu_processes(gpus), gpus=gpus)
     finally:
-        meta["gpu_processes_after"] = _procs_json(_other_gpu_processes())
+        meta["gpu_processes_after"] = _procs_json(_other_gpu_processes(gpus))
         write_meta()
     rows = [[p.kv, str(p.ctx), p.status, str(p.idle_mib), str(p.loaded_mib),
              f"{p.kv_mib:.0f}", f"{p.compute_mib:.0f}", f"{p.host_compute_mib or 0:.0f}"]
@@ -1083,8 +1175,9 @@ def cmd_gen_tasks(args: argparse.Namespace) -> int:
         if not _port_free(args.port):
             raise SetupError(_port_busy_message(args.port))
         model_dir.mkdir(parents=True, exist_ok=True)
-        cmd = server_command(binary, model, F16, GEN_TASKS_CTX, args.port, feats)
-        with LlamaServer(cmd, model_dir / "gen_tasks_server.log", args.port) as srv:
+        cmd = server_command(binary, model, F16, GEN_TASKS_CTX, args.port, feats, gpus=args.gpus)
+        with LlamaServer(cmd, model_dir / "gen_tasks_server.log", args.port,
+                         env=server_env(gpus=args.gpus)) as srv:
             _say(f"starting llama-server with {model} (tokenizer only)")
             srv.start()
             tok = ServerTokenizer(f"http://127.0.0.1:{args.port}")
@@ -1213,10 +1306,17 @@ def _collect_env(args: argparse.Namespace) -> dict:
             packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
             packages[name] = None
+    gpus = tuple(getattr(args, "gpus", None) or ())
+    try:
+        names = memory.gpu_names(gpus)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        names = None
     return {
         "created": _now(),
         "run_id": args.run_id,
         "gpu": _gpu_info(),
+        "gpus": list(gpus),            # selected with --gpus (or the only GPU); [] = none
+        "gpu_names": names,
         "llama_server_version": _cmd_output([str(binary), "--version"]),
         "llama_cpp_version": LLAMA_CPP_VERSION_FILE.read_text().strip(),
         "llama_cpp_source": _llama_source(build_dir.parent),
@@ -1270,12 +1370,12 @@ def _env_problems(env: dict) -> list[str]:
                             "was not found: GPU memory and other GPU processes could not be "
                             "recorded. Put nvidia-smi on PATH (ask the administrator) and run "
                             "check again")
-    gpus = env.get("gpu") or []
-    if len(gpus) > 1 and not (env.get("env_vars") or {}).get("CUDA_VISIBLE_DEVICES"):
-        problems.append(f"{len(gpus)} GPUs are visible and CUDA_VISIBLE_DEVICES is not set: the "
-                        "experiment is designed for a single GPU. Choose one in this shell, e.g. "
-                        "`export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0` (memory "
-                        "readings come from GPU 0), and run check and every later command there")
+    listed = env.get("gpu") or []
+    if (len(listed) > 1 and not env.get("gpus")
+            and not (env.get("env_vars") or {}).get("CUDA_VISIBLE_DEVICES")):
+        problems.append(f"{len(listed)} GPUs are visible and neither --gpus nor "
+                        "CUDA_VISIBLE_DEVICES selects any: pass --gpus (e.g. --gpus 0,1) to "
+                        "check and to every later command")
     src, pinned = env.get("llama_cpp_source"), env.get("llama_cpp_version")
     if src and src.get("describe") and pinned and src["describe"] != pinned:
         problems.append(f"llama.cpp source {src.get('dir')} is at {src['describe']}, expected "
@@ -1290,16 +1390,18 @@ def cmd_check(args: argparse.Namespace) -> int:
     problems += _env_problems(env)
     procs: list[tuple[int, str, int]] | None = None     # None: unknown
     if memory.nvidia_smi_available():
-        try:
-            procs = memory.other_gpu_processes(own_pids={os.getpid()})
+        try:   # only the selected GPUs: another pair's processes do not share them
+            procs = memory.other_gpu_processes(own_pids={os.getpid()},
+                                               indices=tuple(args.gpus) or None)
         except (OSError, subprocess.SubprocessError, ValueError) as e:
             problems.append(f"could not list GPU processes with nvidia-smi: {e}")
     env["gpu_processes"] = _procs_json(procs)
     env["shared_gpu"] = _shared_flag(procs)
     if procs and not args.allow_shared:
-        problems.append(f"other processes are using the GPU: {_describe_procs(procs)}. The GPU "
-                        "must be used alone during measurements (stop them, or pass "
-                        "--allow-shared to go on anyway; conditions record shared_gpu)")
+        problems.append(f"other processes are using {_gpu_text(args.gpus)}: "
+                        f"{_describe_procs(procs)}. The GPUs must be used alone during "
+                        "measurements (stop them, or pass --allow-shared to go on anyway; "
+                        "conditions record shared_gpu)")
     env["problems"] = problems
     run_dir = Path(args.results_dir) / args.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1350,6 +1452,28 @@ def _scenario_list(text: str) -> tuple[Scenario, ...]:
             f"scenarios must be from {', '.join(s.value for s in Scenario)}") from None
 
 
+def _gpu_number(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        n = -1
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"bad GPU number {text!r}: a number as nvidia-smi "
+                                         "shows it, e.g. 0")
+    return n
+
+
+def _gpu_list(text: str) -> tuple[int, ...]:
+    try:
+        gpus = tuple(_gpu_number(x) for x in text.split(","))
+    except argparse.ArgumentTypeError:
+        gpus = ()
+    if not gpus or len(set(gpus)) != len(gpus):
+        raise argparse.ArgumentTypeError(f"bad GPU list {text!r}: different GPU numbers as "
+                                         "nvidia-smi shows them, comma-separated, e.g. 0,1")
+    return gpus
+
+
 def _parser() -> argparse.ArgumentParser:
     paths = argparse.ArgumentParser(add_help=False)
     paths.add_argument("--results-dir", default="results", help="default: results")
@@ -1368,19 +1492,26 @@ def _parser() -> argparse.ArgumentParser:
     resume.add_argument("--retry-oom", action="store_true",
                         help="also retry the lengths an earlier run of a condition recorded as "
                              "out of memory (default: they stay unmeasured)")
+    gpus = argparse.ArgumentParser(add_help=False)
+    gpus.add_argument("--gpus", type=_gpu_list, default=None, metavar="LIST",
+                      help="GPUs for llama-server, numbered as nvidia-smi shows them, e.g. 0,1 "
+                           "(two or more: layers split evenly). Needed when several GPUs are "
+                           "visible; default: the only GPU")
 
     p = argparse.ArgumentParser(prog="python -m memcliff",
                                 description="Memory Cliff experiment commands (docs/runbook.md)")
     sub = p.add_subparsers(dest="command", required=True, metavar="command")
 
-    c = sub.add_parser("check", parents=[paths, server], help="record env.json, check inputs")
+    c = sub.add_parser("check", parents=[paths, server, gpus],
+                       help="record env.json, check inputs")
     c.add_argument("--allow-shared", action="store_true", help="pass despite other GPU processes")
     c.add_argument("--llama-build-dir", default=None,
                    help="llama.cpp build folder with CMakeCache.txt (default: <binary>/../..)")
     c.add_argument("--essays", default="data/essays")
     c.set_defaults(func=cmd_check)
 
-    g = sub.add_parser("gen-tasks", parents=[paths, server], help="build the task files of a model")
+    g = sub.add_parser("gen-tasks", parents=[paths, server, gpus],
+                       help="build the task files of a model")
     g.add_argument("--model-id", required=True,
                    choices=sorted({c.model.id for c in COMBOS.values()}))
     g.add_argument("--lengths", type=_length_list, default=None,
@@ -1395,7 +1526,8 @@ def _parser() -> argparse.ArgumentParser:
     g.add_argument("--force", action="store_true", help="rebuild existing scenario files")
     g.set_defaults(func=cmd_gen_tasks)
 
-    d = sub.add_parser("dry-run", parents=[paths, server, resume], help="short end-to-end run")
+    d = sub.add_parser("dry-run", parents=[paths, server, resume, gpus],
+                       help="short end-to-end run")
     d.add_argument("--combo", choices=sorted(COMBOS), default="C1",
                    help="model and KV conditions of this combo (default: C1); results go to "
                         "dry_run (C1) or dry_run_<combo>")
@@ -1405,20 +1537,23 @@ def _parser() -> argparse.ArgumentParser:
                    help=f"add {CAPTURE_KV.label} to capture the FlashAttention fallback warning")
     d.set_defaults(func=cmd_dry_run)
 
-    cc = sub.add_parser("copy-check", parents=[paths, server, resume],
+    cc = sub.add_parser("copy-check", parents=[paths, server, resume, gpus],
                         help="design 6-5 copy ability check")
     cc.set_defaults(func=cmd_copy_check)
 
-    r = sub.add_parser("run", parents=[paths, server, resume], help="run one phase")
+    r = sub.add_parser("run", parents=[paths, server, resume, gpus], help="run one phase")
     r.add_argument("--phase", type=int, required=True, choices=[ph.number for ph in PHASES])
     r.set_defaults(func=cmd_run)
 
-    rr = sub.add_parser("rerun-subset", parents=[paths, server, resume],
+    rr = sub.add_parser("rerun-subset", parents=[paths, server, resume, gpus],
                         help="240-trial reproducibility run")
     rr.set_defaults(func=cmd_rerun_subset)
 
     m = sub.add_parser("memory-curve", parents=[paths, server], help="memory curve of one combo")
     m.add_argument("--combo", required=True, choices=sorted(COMBOS))
+    m.add_argument("--gpu", type=_gpu_number, default=None, metavar="N",
+                   help="the one GPU to measure on, numbered as nvidia-smi shows it (default 0; "
+                        "needed when several GPUs are visible)")
     m.add_argument("--allow-shared", action="store_true", help="measure despite other GPU processes")
     m.add_argument("--allow-no-gpu", action="store_true",
                    help="run without nvidia-smi, every reading 0 (home sanity run only)")
@@ -1493,6 +1628,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     previous = _install_signal_handlers()
     try:
+        _resolve_gpus(args)     # several visible GPUs and no --gpus: SetupError, nothing written
         return args.func(args)
     except (SetupError, ServerStartError, LogParseError) as e:
         _err(str(e))

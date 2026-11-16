@@ -4,6 +4,11 @@
 starts llama-server at several max-context sizes per KV condition and records GPU
 memory before/after loading plus the KV and compute buffer sizes from the server log
 (device compute buffers in `compute_mib`, host ones in `host_compute_mib`).
+
+GPUs are named by the numbers nvidia-smi shows (`index`, PCI bus order). Given the
+selected GPUs, memory readings, the sampler and the check for other processes cover only
+them (design 12-A: a process on another GPU does not share our pair); the memory curve
+is measured on one GPU.
 """
 from __future__ import annotations
 
@@ -32,11 +37,12 @@ from memcliff.server import (
     parse_server_log,
     probe_features,
     server_command,
+    server_env,
 )
 
 SMI = "nvidia-smi"
-GPU_QUERY = "--query-gpu=timestamp,memory.used,memory.total,utilization.gpu"
-APPS_QUERY = "--query-compute-apps=pid,process_name,used_memory"
+GPU_QUERY = "--query-gpu=timestamp,index,memory.used,memory.total,utilization.gpu"
+APPS_QUERY = "--query-compute-apps=gpu_uuid,pid,process_name,used_memory"
 CSV_FORMAT = "--format=csv,noheader,nounits"
 
 
@@ -46,6 +52,7 @@ class GpuSample:
     used_mib: int
     total_mib: int
     util_pct: int
+    gpu_index: int | None = None   # nvidia-smi GPU number; None in files without it. Keep last.
 
 
 @dataclass(frozen=True)
@@ -77,10 +84,19 @@ def _int_or_zero(value: str) -> int:
 
 
 def parse_gpu_csv(text: str) -> list[GpuSample]:
+    """Rows of a GpuSampler CSV: "ts, index, used, total, util" (GPU_QUERY: one row per GPU
+    per sample), or "ts, used, total, util" of files written before the index column."""
     samples = []
     for line in _data_lines(text):
-        ts, used, total, util = [f.strip() for f in line.rsplit(",", 3)]
-        samples.append(GpuSample(ts, _int_or_zero(used), _int_or_zero(total), _int_or_zero(util)))
+        fields = [f.strip() for f in line.rsplit(",", 4)]
+        if len(fields) == 5:
+            ts, index, used, total, util = fields
+            gpu: int | None = int(index)
+        else:
+            ts, used, total, util = fields      # ValueError for any other number of fields
+            gpu = None
+        samples.append(GpuSample(ts, _int_or_zero(used), _int_or_zero(total), _int_or_zero(util),
+                                 gpu))
     return samples
 
 
@@ -97,39 +113,85 @@ def _run_smi_apps() -> str:
     return _run_smi([APPS_QUERY, CSV_FORMAT])
 
 
-def _used_mib() -> int:
-    """Total used memory of GPU 0 in MiB."""
-    lines = _data_lines(_run_smi(["--query-gpu=memory.used", CSV_FORMAT]))
-    if not lines:
-        raise RuntimeError("nvidia-smi returned no GPU memory reading")
-    return int(lines[0])
+def _gpu_column(field: str) -> dict[int, str]:
+    """GPU number -> `field` for every GPU nvidia-smi lists (`--query-gpu=index,<field>`)."""
+    column: dict[int, str] = {}
+    for line in _data_lines(_run_smi([f"--query-gpu=index,{field}", CSV_FORMAT])):
+        index, value = line.split(",", 1)
+        column[int(index)] = value.strip()
+    return column
 
 
-def other_gpu_processes(own_pids: set[int]) -> list[tuple[int, str, int]]:
-    """(pid, name, used_mib) of compute processes on the GPU that are not ours."""
-    procs = []
+def visible_gpus() -> list[int]:
+    """Numbers of the GPUs nvidia-smi lists, in order."""
+    return sorted(_gpu_column("uuid"))
+
+
+def gpu_uuid_map() -> dict[str, int]:
+    """GPU uuid -> GPU number (`--query-compute-apps` names a process's GPU by its uuid)."""
+    return {uuid: index for index, uuid in _gpu_column("uuid").items()}
+
+
+def gpu_names(indices: Sequence[int]) -> list[str]:
+    """Names of the GPUs `indices`, in that order; [] when none is given or without
+    nvidia-smi (CPU at home). ValueError for a number nvidia-smi does not list."""
+    if not indices or not nvidia_smi_available():
+        return []
+    names = _gpu_column("name")
+    missing = [i for i in indices if i not in names]
+    if missing:
+        raise ValueError(f"nvidia-smi lists no GPU {', '.join(map(str, missing))}")
+    return [names[i] for i in indices]
+
+
+def _used_mib(indices: Sequence[int] = (0,)) -> int:
+    """Used memory in MiB of the GPUs `indices` together (default: GPU 0)."""
+    used = _gpu_column("memory.used")
+    missing = [i for i in indices if i not in used]
+    if missing:
+        raise RuntimeError(f"nvidia-smi returned no memory reading for GPU "
+                           f"{', '.join(map(str, missing))}")
+    return sum(int(used[i]) for i in indices)
+
+
+def other_gpu_processes(own_pids: set[int], indices: Sequence[int] | None = None
+                        ) -> list[tuple[int, str, int]]:
+    """(pid, name, used_mib) of compute processes that are not ours, on any GPU or, with
+    `indices`, only on those GPUs. A process on several of these GPUs is one entry (memory
+    summed). A process on a GPU whose uuid nvidia-smi does not list is kept: it cannot be
+    ruled out."""
+    uuid_index = gpu_uuid_map() if indices is not None else {}
+    procs: dict[int, tuple[str, int]] = {}
     for line in _data_lines(_run_smi_apps()):
-        pid_s, rest = line.split(",", 1)          # names may contain commas:
-        name, mem_s = rest.rsplit(",", 1)         # pid from the left, memory from the right
+        uuid, pid_s, rest = line.split(",", 2)    # names may contain commas: uuid and pid
+        name, mem_s = rest.rsplit(",", 1)         # from the left, memory from the right
         pid = int(pid_s.strip())
         if pid in own_pids:
             continue
-        procs.append((pid, name.strip(), _int_or_zero(mem_s)))
-    return procs
+        gpu = uuid_index.get(uuid.strip())
+        if indices is not None and gpu is not None and gpu not in indices:
+            continue
+        old_name, old_mib = procs.get(pid, (name.strip(), 0))
+        procs[pid] = (old_name, old_mib + _int_or_zero(mem_s))
+    return [(pid, name, mib) for pid, (name, mib) in procs.items()]
 
 
 class GpuSampler:
-    """Run `nvidia-smi ... -lms <interval>` writing CSV rows to `out_csv`; a context manager."""
+    """Run `nvidia-smi ... -lms <interval>` writing CSV rows to `out_csv` (one row per GPU
+    per sample; with `gpus` only those GPUs); a context manager."""
 
-    def __init__(self, out_csv: Path, interval_ms: int = 1000, kill_after_s: float = 5.0):
+    def __init__(self, out_csv: Path, interval_ms: int = 1000, kill_after_s: float = 5.0,
+                 gpus: tuple[int, ...] = ()):
         self.out_csv = Path(out_csv)
         self.interval_ms = interval_ms
         self.kill_after_s = kill_after_s
+        self.gpus = tuple(gpus)
         self.proc: subprocess.Popen | None = None
         self._file: IO[bytes] | None = None
 
     def command(self) -> list[str]:
-        return [SMI, GPU_QUERY, CSV_FORMAT, "-lms", str(self.interval_ms)]
+        select = ["-i", ",".join(map(str, self.gpus))] if self.gpus else []
+        return [SMI, GPU_QUERY, CSV_FORMAT, *select, "-lms", str(self.interval_ms)]
 
     def start(self) -> None:
         if not nvidia_smi_available():
@@ -218,7 +280,8 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
                          log_dir: Path | None = None, post: Callable = requests.post,
                          sleep: Callable[[float], None] = time.sleep,
                          used_mib: Callable[[], int] | None = None,
-                         gpu_procs: Callable[[], Sequence | None] | None = None) -> list[MemPoint]:
+                         gpu_procs: Callable[[], Sequence | None] | None = None,
+                         gpus: tuple[int, ...] = (0,)) -> list[MemPoint]:
     """Start the server for each kv × ctx and record GPU memory; appends JSON lines to out_path.
 
     Status: "ok"; "kv_mismatch" (K/V types differ from `kv` or a fallback warning was logged,
@@ -226,6 +289,8 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
     configuration llama.cpp actually used); "oom"; "error" (start failure, unparsable log or
     failed warm-up request — MiB values 0.0, loaded_mib = idle_mib).
 
+    `gpus` is the GPU the curve is measured on (design 12-A: one GPU, default GPU 0):
+    llama-server sees only it (server_env) and the readings are its memory alone.
     `used_mib` replaces the nvidia-smi GPU-memory reading; only for sanity runs on a
     machine without an NVIDIA GPU (the MiB columns are then meaningless).
     `gpu_procs` lists the other GPU processes (None: unknown); it is called right before
@@ -233,7 +298,9 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
     """
     if feats is None:
         feats = probe_features(binary)
-    read_used = used_mib if used_mib is not None else _used_mib
+    gpus = tuple(gpus)
+    read_used = used_mib if used_mib is not None else (lambda: _used_mib(gpus))
+    env = server_env(gpus=gpus)
     out_path = Path(out_path)
     log_dir = Path(log_dir) if log_dir is not None else out_path.parent / "memory_logs"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -244,8 +311,9 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
             for ctx in ctxs:
                 shared = _shared_now(gpu_procs)
                 idle = read_used()
-                cmd = server_command(binary, model_path, kv, ctx, port, feats)
-                server = LlamaServer(cmd, log_dir / f"{combo}_{kv.label}_{ctx}.log", port)
+                cmd = server_command(binary, model_path, kv, ctx, port, feats, gpus=gpus)
+                server = LlamaServer(cmd, log_dir / f"{combo}_{kv.label}_{ctx}.log", port,
+                                     env=env)
                 try:
                     info = server.start()
                     loaded, info, status = _warm_and_read(server, info, kv, port, post, sleep,

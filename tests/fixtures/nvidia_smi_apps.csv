@@ -1,5 +1,5 @@
 # SYNTHETIC — replace with real output from the lab server
-1234, /root/llama.cpp/build/bin/llama-server, 9000
-4321, /usr/bin/python3, 3000
-5555, /opt/app/worker, with comma, 512
-6666, /usr/bin/Xorg, [N/A]
+GPU-6b1c3f0e-2a4d-4c55-9e10-7f00000000a0, 1234, /root/llama.cpp/build/bin/llama-server, 9000
+GPU-6b1c3f0e-2a4d-4c55-9e10-7f00000000a0, 4321, /usr/bin/python3, 3000
+GPU-6b1c3f0e-2a4d-4c55-9e10-7f00000000a0, 5555, /opt/app/worker, with comma, 512
+GPU-6b1c3f0e-2a4d-4c55-9e10-7f00000000a0, 6666, /usr/bin/Xorg, [N/A]

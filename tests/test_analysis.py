@@ -994,6 +994,43 @@ def test_analyze_run_every_number_has_a_source(full_run, tmp_path):
     assert on_disk["confirmatory"]["tests"][0]["hypothesis"] == "H2"
 
 
+V100 = "Tesla V100-SXM2-16GB"
+
+
+def _set_gpus(job_dir: Path, gpus, names) -> None:
+    path = job_dir / "job_meta.json"
+    meta = json.loads(path.read_text())
+    meta.update(gpus=gpus, gpu_names=names)
+    path.write_text(json.dumps(meta))
+
+
+def test_versions_show_gpus_and_flag_another_gpu_setup(world):
+    from memcliff.analysis import _RunSet
+
+    results, tasks_dir, files = world
+    run = results / "run1"
+    # the two pairs of design 12-A, and a memory curve on one GPU (by design, not flagged)
+    _set_gpus(write_job(run, "phase1", [], [], files), [0, 1], [V100, V100])
+    _set_gpus(write_job(run, "phase2", [], [], phase2_files(files)), [2, 3], [V100, V100])
+    (run / "memory").mkdir()
+    (run / "memory" / "job_meta_C1.json").write_text(json.dumps(
+        {"repo": {"commit": "c0ffee", "dirty": False}, "llama_server_version": "version: b12342",
+         "gpus": [0], "gpu_names": [V100]}))
+    versions = _RunSet([run], tasks_dir).versions()
+    jobs = {j["job"]: j for j in versions["jobs"]}
+    assert (jobs["phase1"]["gpus"], jobs["phase2"]["gpus"], jobs["memory/C1"]["gpus"]) == (
+        [0, 1], [2, 3], [0])
+    assert jobs["phase2"]["gpu_names"] == [V100, V100]
+    assert versions["flags"] == []
+    assert numbers_without_source(versions) == []
+    # a phase run on one GPU, or on another GPU model, is flagged (not an error)
+    _set_gpus(write_job(run, "phase3", [], [], files), [0], [V100])
+    _set_gpus(write_job(run, "phase5", [], [], phase2_files(files)), [2, 3], ["Tesla P100", "Tesla P100"])
+    [flag] = _RunSet([run], tasks_dir).versions()["flags"]
+    assert "GPU" in flag and "run1/phase3" in flag and "run1/phase5" in flag and "P100" in flag
+    assert "memory/C1" not in flag
+
+
 def test_analyze_run_writes_tables(full_run, tmp_path):
     results, tasks_dir = full_run
     analyze_run(results, "run1", tasks_dir, tmp_path / "out")

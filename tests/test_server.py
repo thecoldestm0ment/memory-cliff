@@ -26,6 +26,9 @@ FIXTURES = Path(__file__).parent / "fixtures"
 EXPECTED_ISWA_SUM = 8192.00 + 480.00
 
 FULL_FEATS = ServerFeatures(cache_ram_flag=True, context_shift_flag="--no-context-shift")
+BIN, MODEL = Path("llama-server"), Path("m.gguf")
+KV = KVSpec("f16", "f16")
+FEATS = parse_help((FIXTURES / "llama_server_help.txt").read_text())
 
 
 def _fake(tmp_path: Path, body: str) -> Path:
@@ -61,6 +64,61 @@ def test_command_uses_probed_extras():
     s = " ".join(cmd)
     for f in ["--cache-ram 0", "--no-context-shift", "--no-cache-prompt", "-fit off", "-lv 4"]:
         assert f in s
+
+
+# --- GPU selection (design 12-A) -------------------------------------------------
+
+def test_server_command_pair_split():
+    cmd = server_command(BIN, MODEL, KVSpec("f16", "f16"), 131072, 8090, FEATS, gpus=(0, 1))
+    s = " ".join(cmd)
+    assert "-sm layer" in s and "-ts 1,1" in s and "--main-gpu 0" in s
+    # the split flags are pairs of tokens, not glued strings
+    assert cmd[cmd.index("-sm") + 1] == "layer" and cmd[cmd.index("-ts") + 1] == "1,1"
+    assert cmd[cmd.index("--main-gpu") + 1] == "0"
+
+
+def test_server_command_split_has_one_share_per_gpu():
+    cmd = server_command(BIN, MODEL, KV, 4096, 8090, FEATS, gpus=(0, 1, 2, 3))
+    assert cmd[cmd.index("-ts") + 1] == "1,1,1,1"
+    # --main-gpu counts within CUDA_VISIBLE_DEVICES: the first selected GPU, whatever its number
+    cmd = server_command(BIN, MODEL, KV, 4096, 8091, FEATS, gpus=(2, 3))
+    assert cmd[cmd.index("--main-gpu") + 1] == "0" and cmd[cmd.index("-ts") + 1] == "1,1"
+
+
+def test_server_command_single_unchanged():
+    assert server_command(BIN, MODEL, KV, 4096, 8090, FEATS) == server_command(BIN, MODEL, KV, 4096, 8090, FEATS, gpus=(0,))
+    assert server_command(BIN, MODEL, KV, 4096, 8090, FEATS, gpus=(3,)) == server_command(
+        BIN, MODEL, KV, 4096, 8090, FEATS)
+    s = " ".join(server_command(BIN, MODEL, KV, 4096, 8090, FEATS))
+    assert "-sm" not in s and "-ts" not in s and "--main-gpu" not in s
+
+
+def test_server_env_sets_visible_devices():
+    env = server_env({"LLAMA_ARG_UBATCH": "8", "PATH": "/x"}, gpus=(2, 3))
+    assert env["CUDA_VISIBLE_DEVICES"] == "2,3" and env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    assert "LLAMA_ARG_UBATCH" not in env
+    assert env["PATH"] == "/x"
+
+
+def test_server_env_gpus_override_the_shell_and_none_keep_it():
+    shell = {"CUDA_VISIBLE_DEVICES": "0", "CUDA_DEVICE_ORDER": "FASTEST_FIRST", "PATH": "/x"}
+    assert server_env(shell, gpus=(1,))["CUDA_VISIBLE_DEVICES"] == "1"
+    assert server_env(shell, gpus=(1,))["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    assert server_env(shell) == shell                    # no GPU selected: unchanged
+    assert server_env({"PATH": "/x"}) == {"PATH": "/x"}  # nothing added either
+
+
+def test_server_runs_with_the_given_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLAMA_ARG_CTX_SIZE", "512")
+    seen = tmp_path / "env.txt"
+    fake = _fake(tmp_path, f'env > "{seen}"\n')
+    srv = LlamaServer([str(fake)], tmp_path / "log.txt", 9999, env=server_env(gpus=(2, 3)))
+    srv._launch()
+    srv.proc.wait(timeout=10)
+    srv.stop()
+    env = dict(line.split("=", 1) for line in seen.read_text().splitlines() if "=" in line)
+    assert env["CUDA_VISIBLE_DEVICES"] == "2,3" and env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    assert "LLAMA_ARG_CTX_SIZE" not in env
 
 
 # --- --help probing -----------------------------------------------------------
