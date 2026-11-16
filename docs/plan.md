@@ -26,7 +26,7 @@ tags:
 - 위치 `0.0, 0.25, 0.5, 0.75, 1.0`, 반복 `5`
 - 생성: `temperature 0`, `top_k 1`, 시드 고정, `n_predict 64`, `n_probs 2`, `cache_prompt false`. 서버: `--parallel 1`, `-fa on`, 모든 층 GPU
 - 숨기는 것: 해시 = 소문자 16진 32자, 숫자 = 7자리. 숨기는 것은 (시나리오, 위치 번호, 반복 번호)로만 정해지고 길이·조건과 무관
-- 판정: 믿을 수 있는 길이 90%(+80%·95% 민감도), 절벽 50%p, 길이별 25회 합산, 맥니마 정확 검정, 확증 가설 4개(C1의 H1~H4) Holm 보정 α = 0.05
+- 판정: 믿을 수 있는 길이 90%(+80%·95% 민감도), 절벽 50%p, 길이별 25회 합산, 맥니마 정확 검정, 확증 검정 3개(C1의 H2·H3·H4, 2026-11-13 결정; 12-B에서 칸 단위 검정으로) Holm 보정 α = 0.05
 - 작은 GPU 환산: 화면·운영체제 여유 1 GB (0.5~1.5 GB 범위도 계산)
 - 실행 순서: 설계 6-1-1의 1~7. 모든 숫자에 출처 종류(실측 / 계산 / 논문) 표시
 - **연구실 서버에는 AI 에이전트를 설치하지 않는다.** 서버에서 도는 것은 이 저장소의 Python·셸 스크립트와 llama.cpp뿐
@@ -547,7 +547,7 @@ def test_oom_falls_back_to_smaller_ctx(monkeypatch, tmp_path):
   - `mcnemar_exact(b: int, c: int) -> float` (양측, `scipy.stats.binomtest`)
   - `paired_compare(df, cond_a: dict, cond_b: dict, lengths: tuple[int, ...] | None = None) -> PairedResult(b: int, c: int, p: float, diff: float, diff_ci: tuple[float, float])` — 같은 (시나리오, 길이, 위치, 반복)끼리 짝지음
   - `onset_length(df, cond: dict, baseline: dict, alpha: float = 0.05) -> int | None`
-  - `confirmatory_tests(df) -> pd.DataFrame` — C1의 H1~H4 검정 4개와 Holm 보정 p값
+  - `confirmatory_tests(df) -> pd.DataFrame` — C1의 H2·H3·H4 검정 3개와 Holm 보정 p값 (2026-11-13 결정)
   - `fit_length(points: list[MemPoint], gpu_gib: float, reserve_gib: float) -> int` — `status="ok"` 점들로 `loaded_mib`를 길이에 대해 직선으로 맞추고 (gpu_gib − reserve_gib)×1024 MiB에 닿는 길이를 1024 단위로 내림, 0 ~ 131072로 자름
   - `h6_ratio(points: list[MemPoint], kv_label: str, ctx: int) -> float` — (압축 없음 대비 전체 절감 MiB) ÷ (KV 캐시 이론 절감 MiB). 이론 비율은 q8_0 = 8.5/16, q4_0 = 4.5/16, 섞은 조합은 K·V 각각 반씩
   - `reproducibility(original: pd.DataFrame, rerun: pd.DataFrame) -> float` — 같은 시도의 출력이 글자까지 같은 비율
@@ -634,7 +634,6 @@ def test_oom_cells_appear_as_null(sample_df, sample_mem, tmp_path):
 - S6에 쓸 공개 로그 데이터셋과 사용 조건
 - 에세이 원본 위치(기존 찾기 연구 저장소의 Paul Graham 에세이 폴더)와 저장소 커밋 고정
 
-
 ---
 
 # 추가 계획 (2026-11-16): GPU 서버(V100 16 GB × 4, POWER) 대응
@@ -647,15 +646,18 @@ def test_oom_cells_appear_as_null(sample_df, sample_mem, tmp_path):
 
 **Tech Stack:** 기존과 같음 + conda-forge(ppc64le), CUDA 12.4 nvcc, conda의 gcc 12
 
-**Spec:** `docs/design.md` 12-A절 (승인 2026-11-16), `docs/preregistration.md`
+**Spec:** `docs/design.md` 12-A절·12-B절 (승인 2026-11-16), `docs/preregistration.md`
 
 ## Global Constraints (추가분)
-- 모든 실험 조건(dry-run, copy-check, run, rerun-subset)은 **GPU 2장 한 쌍**: 서버 환경 `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `CUDA_VISIBLE_DEVICES=<선택한 번호들>`, 명령에 `-sm layer -ts 1,1`(GPU 수만큼 1)과 `--main-gpu 0`
+- 모든 실험 조건(dry-run, copy-check, run, rerun-subset, placement-check)은 **GPU 2장 한 쌍**: 서버 환경 `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `CUDA_VISIBLE_DEVICES=<선택한 GPU들>`, 명령에 `-sm layer -ts 1,1`(GPU 수만큼 1)과 `--main-gpu 0`
+- (12-B) `--gpus`의 번호는 nvidia-smi가 보여 주는 번호. 서버에는 **UUID로** 넘긴다 (`CUDA_VISIBLE_DEVICES=GPU-…,GPU-…`, Task 15). 메모리 기록·`-i` 선택은 nvidia-smi 번호 그대로
+- (12-B) 서버의 모든 명령은 `conda activate "$PWD/.venv"` 뒤에 실행한다 (빌드와 사전 등록 확인이 `git`을 이름으로 부름)
+- (12-B) 확증 검정은 **3개(H2, H3, H4)**, 칸(위치 × 반복) 25개 단위의 부호 뒤집기 정확 검정, 같은 `ctx`끼리만 짝짓기 (Task 17). 문서에 "확증 4개"가 남아 있으면 안 된다
 - 두 쌍: A = GPU `0,1` · 포트 `8090`, B = GPU `2,3` · 포트 `8091`. A는 단계 1 → 3 → 5, B는 단계 2 → 4 → 6
 - **메모리 곡선은 GPU 한 장**(`--gpu`, 기본 0)
 - GPU가 2장 이상 보이는데 `--gpus`(메모리 곡선은 `--gpu`)를 주지 않으면 실행하지 않는다
 - 서버 설치는 sudo 없이 conda-forge로, 저장소 안 `.venv`에 (`python=3.11`, `git`, `cmake>=3.24`, `make`, `gxx=12`, numpy·pandas·scipy·matplotlib·requests·pytest·requests-mock)
-- llama.cpp 빌드: CUDA 12.4 (`/usr/local/cuda-12.4`), 호스트 컴파일러는 `.venv`의 gcc 12, `CMAKE_CUDA_ARCHITECTURES`는 `nvidia-smi --query-gpu=compute_cap`로 자동(V100 = `70`), 못 찾으면 `86`
+- llama.cpp 빌드: CUDA 12.4 (`/usr/local/cuda-12.4`), 호스트 컴파일러는 `.venv`의 gcc 12. `CMAKE_CUDA_ARCHITECTURES`: `CUDA_ARCHITECTURES`가 있으면 그 값, 없으면 `nvidia-smi --query-gpu=compute_cap`로 자동(V100 = `70`). **nvidia-smi가 있는데 값을 못 읽으면 오류로 멈춘다**; `86`은 nvidia-smi가 없을 때(집 WSL 확인용)만. 실행 순서서는 `CUDA_ARCHITECTURES=70`을 명시 (12-B)
 - **커밋 메시지에 Claude 공동 작성자 줄(`Co-Authored-By: Claude ...`)을 넣지 않는다** (사용자 지시, 2026-11-13). 위 원래 계획의 해당 줄은 이것으로 대체된다
 - 기존 Global Constraints(엔진, 모델, KV 조건, 길이, 위치, 반복, 생성 설정, 판정, 서버 AI 에이전트 금지)는 그대로
 
@@ -665,6 +667,11 @@ def test_oom_cells_appear_as_null(sample_df, sample_mem, tmp_path):
 3. **다른 GPU의 다른 사용자 프로세스**가 우리 쌍을 "함께 사용"으로 표시하지 않는다 (Task 12 `test_other_processes_filtered_by_selected_gpus`)
 4. **빌드가 시스템 gcc 8.5를 집어 들어** nvcc와 맞지 않는 일 (Task 13 `test_print_config_uses_env_compiler_and_detected_arch`)
 5. **`--gpus` 없이 4장 서버에서 실행**하면 4장에 몰래 퍼지지 않고 분명한 오류 (Task 12 `test_multi_gpu_without_gpus_option_refused`)
+6. **한 카드만 거의 꽉 찬 배치**(`-ts 1,1`이어도 카드별 메모리가 반반이 아님): 긴 요청 점검이 그 카드를 이름으로 짚고 실패로 끝난다 (Task 15 `test_placement_report_flags_low_headroom`)
+7. **서버는 뜨지만 긴 문서 처리 중 메모리 부족**: 메모리 곡선 점이 `long_status = "oom"`이 되고 들어가는 길이 계산에 쓰이지 않는다 (Task 16 `test_long_request_oom_marks_point`, `test_fit_uses_peak_and_skips_long_oom`)
+8. **두 시도의 서버 최대 길이(`ctx`)가 다른 쌍**: 확증·탐색 비교에서 빠지고 수와 길이가 보고된다 (Task 17 `test_pairs_with_different_ctx_dropped_and_counted`)
+9. **칸마다 다른 글이지만 길이끼리는 같은 판**: 같은 칸은 모든 길이에서 같은 에세이로 시작한다 (Task 17 `test_same_slot_same_start_across_lengths`)
+10. **git이 PATH에 없는 서버 셸**(conda 환경을 안 켬): `check`와 빌드가 "conda activate"를 알려 주며 멈춘다 (Task 13 `test_build_without_git_says_activate`, Task 14 `test_check_without_git_names_conda_activate`)
 
 ---
 
@@ -740,9 +747,10 @@ def test_memory_curve_uses_one_gpu(...):   # --gpu 1 -> server env CUDA_VISIBLE_
 
 **Interfaces:**
 - Produces:
-  - `scripts/setup_server_env.sh [--env-dir DIR] [--update]`: sudo 없이 `conda create -y -p "${ENV_DIR:-<repo>/.venv}" -c conda-forge --override-channels python=3.11 git "cmake>=3.24" make "gxx=12" numpy pandas scipy matplotlib requests pytest requests-mock pip`. 이미 있으면 `--update` 없이는 멈춤. 마지막에 확인: `.venv/bin/python -c "import numpy, pandas, scipy, matplotlib, requests"`, `.venv/bin/git --version`, `.venv/bin/cmake --version`, 환경의 g++ 버전 출력. `conda`가 없으면 분명한 메시지
+  - `scripts/setup_server_env.sh [--env-dir DIR] [--update]`: sudo 없이 `conda create -y -p "${ENV_DIR:-<repo>/.venv}" -c conda-forge --override-channels python=3.11 git "cmake>=3.24" make "gxx=12" numpy pandas scipy matplotlib requests pytest requests-mock pip`. 이미 있으면 `--update` 없이는 멈춤. 마지막에 확인: `.venv/bin/python -c "import numpy, pandas, scipy, matplotlib, requests"`, `.venv/bin/git --version`, `.venv/bin/cmake --version`, 환경의 g++ 버전 출력, 그리고 **다음에 칠 줄 `conda activate "<환경 경로>"`를 출력** (12-B). `conda`가 없으면 분명한 메시지
   - `scripts/build_llamacpp.sh`에 `--print-config` (빌드하지 않고 정해진 값만 출력: `CUDA_ARCHITECTURES=`, `CMAKE=`, `CXX=`, `CUDA_HOST_COMPILER=`, `NVCC=`), 그리고:
-    - `CUDA_ARCHITECTURES`가 비어 있으면 `nvidia-smi --query-gpu=compute_cap --format=csv,noheader`의 첫 줄에서 점을 빼서 사용 (`7.0` → `70`), 실패하면 `86`
+    - 아키텍처 (12-B): `CUDA_ARCHITECTURES`가 있으면 그대로. 없고 `nvidia-smi`가 PATH에 있으면 `nvidia-smi --query-gpu=compute_cap --format=csv,noheader`의 첫 줄에서 점을 빼서 사용 (`7.0` → `70`). **nvidia-smi가 있는데 실패하거나 빈 값·숫자가 아닌 값이면 종료 코드 1**과 "could not read the GPU compute capability; set CUDA_ARCHITECTURES (V100: 70)". nvidia-smi가 없을 때만 `86` (출력에 "no nvidia-smi: defaulting to 86" 한 줄)
+    - 빌드할 때(`--print-config`가 아닐 때) 처음에 `git`이 PATH에 없으면 종료 코드 1과 `conda activate "$PWD/.venv"`를 알려 주는 메시지 (12-B)
     - `.venv/bin`에 conda gcc(`*-conda-linux-gnu-g++` 또는 `g++`)가 있으면 그걸 `CMAKE_CXX_COMPILER`·`CMAKE_CUDA_HOST_COMPILER`로, `*-gcc`를 `CMAKE_C_COMPILER`로. 없으면 지금처럼 시스템 컴파일러
     - cmake는 지금처럼 `.venv/bin/cmake` (conda 환경이면 이미 있음, pip 설치는 없을 때만)
 - 둘 다 `set -euo pipefail`, sudo·apt·yum·dnf 없음
@@ -756,7 +764,13 @@ def test_print_config_uses_env_compiler_and_detected_arch(tmp_path):
     out = run(["bash", "scripts/build_llamacpp.sh", "--print-config"], env=...)
     assert "CUDA_ARCHITECTURES=70" in out and "conda-linux-gnu-g++" in out
 def test_print_config_falls_back_to_86_without_nvidia_smi(tmp_path): ...
+def test_print_config_env_arch_wins(tmp_path):            # CUDA_ARCHITECTURES=70, fake nvidia-smi prints "8.6" -> "CUDA_ARCHITECTURES=70"
+def test_print_config_fails_when_nvidia_smi_gives_no_cap(tmp_path):
+    # fake nvidia-smi on PATH that prints nothing (and one that exits 1): exit != 0, message names CUDA_ARCHITECTURES, no "=86"
+def test_build_without_git_says_activate(tmp_path):      # PATH = temp dir with only the tools the script needs before its git check
+    # exit != 0 and "conda activate" in the output; nothing built
 def test_setup_refuses_existing_env_without_update(tmp_path): # fake conda on PATH; existing dir -> exit != 0, message mentions --update
+def test_setup_prints_activate_line(tmp_path):           # fake conda that creates the dir -> output has 'conda activate "<dir>"'
 ```
 - [ ] **Step 2:** `pytest tests/test_scripts.py -q` → FAIL
 - [ ] **Step 3:** 구현
@@ -768,27 +782,32 @@ def test_setup_refuses_existing_env_without_update(tmp_path): # fake conda on PA
 ### Task 14: 사전 등록·실행 순서서 수정과 남은 작은 수정 2개
 
 **Files:**
-- Modify: `memcliff/runner.py` (`completed_keys`), `docs/preregistration.md`, `docs/runbook.md`
+- Modify: `memcliff/runner.py` (`completed_keys`), `memcliff/cli.py` (`check`의 git 확인), `docs/preregistration.md`, `docs/runbook.md`
 - Test: `tests/test_runner.py`, `tests/test_cli.py`, `tests/test_docs.py` (새로)
 
 **Interfaces / 내용:**
 - `completed_keys(path)`: **줄바꿈으로 끝나지 않은 마지막 줄은 내용이 온전한 JSON이어도 끝나지 않은 것으로 본다** (그 시도를 다시 돌림). CLI가 남은 시도를 셀 때와 `run_condition`이 같은 판단을 하게 된다 (최종 검토의 B8 잔여)
+- (12-B) `check`: `shutil.which("git")`이 없으면 문제 목록에 `git is not on PATH: activate the conda env first (conda activate "$PWD/.venv")` (사전 등록 커밋 확인이 git을 부르므로). 다른 명령은 그대로
+- 이 작업은 Task 15~17 뒤에 한다. 사전 등록의 2·3-5·3-6·4·9절은 Task 16·17이 이미 고쳤으므로 여기서는 7절과 **변경 기록 한 줄**(12-A와 12-B 전체, 날짜 2026-11-16, "서버 실행 전")만 쓰고, 다른 절과 어긋나는 데가 없는지 읽어 본다
 - `docs/preregistration.md` (한국어, 기존 문체):
   - 5절 알려진 한계: 정답을 포함한 더 긴 16진 문자열은 `char_match = 1 − 넘친 글자 수/32`이고 0.5 이상이면 `partial`, 아니면 `wrong_value` → **49자 이상이면 `wrong_value`** 로 고침
   - 7절 고정 조건: 서버(v1005, POWER ppc64le, AlmaLinux 8.10, Tesla V100-SXM2 16 GB × 4, 드라이버 550.54.15, CUDA 12.4), 빌드(conda gcc 12 호스트 컴파일러, `CMAKE_CUDA_ARCHITECTURES=70`), **모든 실험 조건은 GPU 2장 한 쌍**(`CUDA_VISIBLE_DEVICES`로 두 장만, `-sm layer -ts 1,1 --main-gpu 0`), 두 쌍 동시 실행과 단계 배정(A: 1→3→5, B: 2→4→6), 메모리 곡선은 GPU 한 장. 32 GB 쌍에서는 모든 조건이 128K에 들어갈 것으로 보지만 서버 최대 길이 줄이기 규칙은 안전장치로 유지
   - 3-5절: 들어가는 길이는 한 장으로 잰 메모리 곡선에서 계산
   - 한계: V100은 2017년 데이터센터 GPU(Volta)라 소비자용 GPU와 계산 커널이 다를 수 있음
-  - 변경 기록에 한 줄
+  - (12-B) 7절에 GPU는 UUID로 넘기고 기록함, 본 실험 전 두 쌍의 긴 요청 배치 점검(`placement-check`, C2 f16-f16 129,024토큰, 카드별 여유 1,024 MiB 이상)
+  - 변경 기록에 한 줄 (위 참고)
 - `docs/runbook.md` (한국어): 이 서버 기준으로 다시 쓰기
   - 0단계: `uname -m`(ppc64le), `conda --version`, `nvidia-smi`(4장), `nvcc` 확인
-  - 1단계: git이 없으므로 먼저 `conda create -y -p ~/mc-tools -c conda-forge git`, 그다음 `~/mc-tools/bin/git clone https://github.com/thecoldestm0ment/memory-cliff.git` (비밀번호 자리에 **이 저장소만 읽을 수 있는 fine-grained 토큰**, 토큰 만드는 법 3줄), `bash scripts/setup_server_env.sh`, `.venv/bin/python -m pytest -q`
-  - 2·3단계: 데이터·모델 받기는 그대로, 빌드는 `bash scripts/build_llamacpp.sh` (아키텍처 70 자동, conda 컴파일러)
+  - 1단계: git이 없으므로 먼저 `conda create -y -p ~/mc-tools -c conda-forge git`, 그다음 `~/mc-tools/bin/git clone https://github.com/thecoldestm0ment/memory-cliff.git` (비밀번호 자리에 **이 저장소만 읽을 수 있는 fine-grained 토큰**, 토큰 만드는 법 3줄), `bash scripts/setup_server_env.sh`, 그리고 **`conda activate "$PWD/.venv"`** — 이후 모든 단계는 이 줄을 친 셸에서 (새 ssh 접속·tmux 창마다 `cd ~/memory-cliff && conda activate "$PWD/.venv"` 다시). 확인: `which git python` 이 `.venv` 안을 가리킴, `python -m pytest -q`
+  - 이후 명령은 `python -m memcliff …` (활성화한 환경의 python)
+  - 2·3단계: 데이터·모델 받기는 그대로, 빌드는 **`CUDA_ARCHITECTURES=70 bash scripts/build_llamacpp.sh`** (conda 컴파일러). 먼저 `--print-config`로 `CUDA_ARCHITECTURES=70`과 conda g++를 확인
   - 4~8단계: 모든 명령에 `--gpus 0,1` (점검 단계는 한 쌍으로 충분). dry-run C3(Gemma)에서 빠른 주의 연산이 안 되면(오류·kv_mismatch) **멈추고 결과를 집으로**
+  - (12-B) 8-1단계: 긴 요청 배치 점검을 **두 쌍 모두**: `python -m memcliff placement-check --combo C2 --kv f16-f16 --length 129024 --gpus 0,1 --port 8090`, 이어서 `--gpus 2,3 --port 8091`. 실패(종료 코드 1)면 멈춤. 성공해도 `results/<run-id>/placement_*/placement.json`과 dry-run 폴더들을 집으로 보내고, **집에서 다시 계산한 일정을 받은 뒤** 9단계 시작
   - 9단계: 두 쌍 동시 실행 — tmux 창 두 개(또는 nohup)로 A `--gpus 0,1 --port 8090`: `run --phase 1`, 끝나면 3, 5 / B `--gpus 2,3 --port 8091`: 2, 4, 6. 각자 로그 파일 분리. 멈추는 법(`kill -INT`)
-  - 10단계: 메모리 곡선 `memory-curve --combo C1 --gpu 0` (C2, C3 차례로), 두 쌍 실행이 끝난 뒤
+  - 10단계: 메모리 곡선 `memory-curve --combo C1 --gpu 0` (C2, C3 차례로), 두 쌍 실행이 끝난 뒤. 점마다 긴 요청을 하나씩 처리하므로 조합당 30~60분 (12-B)
   - 11·12단계: `rerun-subset --gpus 0,1`, `bundle`, 집에서 가져오기: Windows PowerShell에서 `scp cpsgpu:~/memory-cliff/memcliff_run1.tar.gz .`
   - VS Code Remote-SSH는 이 서버(POWER)에서 동작하지 않으므로 터미널 ssh만 쓴다는 한 줄
-- `tests/test_docs.py`: 실행 순서서에 `--gpus 0,1`, `--gpus 2,3`, `--port 8091`, `setup_server_env.sh`, `memory-curve --combo C1 --gpu 0`이 있고, `sudo`가 없음. 사전 등록에 `-sm layer`, `V100`, `49`가 있음
+- `tests/test_docs.py`: 실행 순서서에 `conda activate "$PWD/.venv"`, `CUDA_ARCHITECTURES=70`, `placement-check`, `--gpus 0,1`, `--gpus 2,3`, `--port 8091`, `setup_server_env.sh`, `memory-curve --combo C1 --gpu 0`이 있고, `sudo`가 없음. 사전 등록에 `-sm layer`, `V100`, `49`, `UUID`, `부호 뒤집기`, `외삽`이 있음. `docs/*.md` 어디에도 확증 검정 수를 4로 적은 문구가 없음 (금지 문구 목록은 `tests/test_docs.py`에: "확증 가설 4"·"검정 4" 뒤에 "개")
 
 - [ ] **Step 1: 실패하는 테스트**
 ```python
@@ -798,6 +817,7 @@ def test_newline_less_last_line_is_not_completed(tmp_path):
     assert completed_keys(p) == {"A"}
 
 def test_cli_pending_matches_runner_after_cut_line(...):   # CLI-level: the cut trial is re-run, not skipped
+def test_check_without_git_names_conda_activate(monkeypatch, capsys):  # shutil.which("git") -> None: problem line has "conda activate"
 ```
   + `tests/test_docs.py`의 문자열 확인
 - [ ] **Step 2:** FAIL 확인
@@ -805,5 +825,138 @@ def test_cli_pending_matches_runner_after_cut_line(...):   # CLI-level: the cut 
 - [ ] **Step 4:** PASS, 전체 `pytest -q -W error` → PASS
 - [ ] **Step 5:** 커밋 `fix: newline-less last line is unfinished; docs for the V100 pair server` (Claude 줄 없음)
 
+---
+
+### Task 15: GPU UUID와 긴 요청 배치 점검 (12-B)
+
+**Files:**
+- Modify: `memcliff/memory.py` (`gpu_uuids`, `gpu_peaks`), `memcliff/server.py` (`server_env`), `memcliff/cli.py` (UUID 해석, job_meta, `placement-check`), `memcliff/analysis.py` (배치 점검 폴더 무시만)
+- Test: `tests/test_memory.py`, `tests/test_server.py`, `tests/test_cli.py`, `tests/test_analysis.py`
+
+**Interfaces:**
+- Consumes (Task 12): `gpu_names`, `_gpu_column`, `GpuSample.gpu_index`, `GpuSampler(..., gpus=)`, CLI `--gpus` 해석, job_meta `gpus`/`gpu_names`
+- Produces:
+  - `memory.gpu_uuids(indices: Sequence[int]) -> list[str]` — 고른 GPU의 UUID를 그 순서로 (`_gpu_column("uuid")`). 번호가 없거나 nvidia-smi가 없으면 `[]`, 모르는 번호는 `ValueError`
+  - `server_env(environ=None, gpus: tuple[int, ...] = (), uuids: Sequence[str] = ()) -> dict[str, str]` — `uuids`가 있으면 `CUDA_VISIBLE_DEVICES = ",".join(uuids)` (길이가 `gpus`와 다르면 `ValueError`), 없으면 Task 12처럼 번호. `CUDA_DEVICE_ORDER=PCI_BUS_ID`는 그대로
+  - CLI: `--gpus`를 해석한 뒤 nvidia-smi가 있으면 `gpu_uuids(gpus)`로 UUID를 얻어 서버 환경에 넘긴다 (모든 조건 실행과 `memory-curve --gpu`). job_meta에 `gpu_uuids` 기록 (**재개 비교에는 넣지 않음**: 다른 쌍에서 이어 하기 허용은 그대로)
+  - `memory.gpu_peaks(samples: Sequence[GpuSample]) -> dict[int, tuple[int, int, int]]` — GPU 번호 → (첫 used, 최대 used, total). `gpu_index`가 없는 행은 무시
+  - CLI `placement-check [--combo C2] [--kv f16-f16] [--length 129024] --gpus … [--port …] [--run-id …]`: 그 조합·KV 조건으로 S1·S2·S3 세 시도(길이 `--length`, 위치 인덱스 2, 반복 0)를 결과 폴더 `placement_<combo>_gpus<번호들을 -로>` (예 `placement_C2_gpus0-1`)에 실행. dry-run과 같은 실행 장치(job_meta 잠금, 서버 점검, K/V 확인, 잘림 확인)를 쓰고, GPU 기록만 **200 ms** 간격. 끝나면 `placement.json`을 쓰고 출력:
+    - `gpus`: 번호마다 `{index, uuid, name, total_mib, first_mib, peak_mib, headroom_mib = total − peak}`
+    - `trials`: 시도마다 `{scenario, prompt_tokens, prompt_per_second, seconds = tokens_evaluated / prompt_per_second, valid, correct}`
+    - `ok` = 세 시도 모두 유효하고 모든 카드의 `headroom_mib ≥ PLACEMENT_MIN_HEADROOM_MIB (1024)`. 종료 코드: `ok`면 0, 아니면 1 (메시지에 여유가 모자란 GPU 번호 또는 실패한 시도, 그리고 "send placement.json home")
+  - 분석은 `placement_*` 폴더를 읽지 않는다 (`kv_mismatch` 다시 재기 규칙에도 안 들어감)
+
+- [ ] **Step 1: 실패하는 테스트**
+```python
+def test_gpu_uuids_in_selected_order(monkeypatch):        # fixture nvidia_smi_gpus_uuid.csv
+    assert memory.gpu_uuids((2, 0)) == [UUID_2, UUID_0]
+def test_server_env_uses_uuids():
+    env = server_env({}, gpus=(0, 1), uuids=("GPU-a", "GPU-b"))
+    assert env["CUDA_VISIBLE_DEVICES"] == "GPU-a,GPU-b" and env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+def test_server_env_uuid_count_mismatch_raises(): ...
+def test_run_passes_uuids_and_records_them(...):          # fake server env captured: CUDA_VISIBLE_DEVICES == UUIDs of 0,1; job_meta gpu_uuids; resume on (2,3) still allowed
+def test_gpu_peaks_per_gpu():                             # rows for GPU 0 and 1 interleaved -> {0: (first, peak, total), 1: ...}
+def test_placement_report_flags_low_headroom(tmp_path):   # GPU 1 peak = total - 500 -> ok False, message names GPU 1
+def test_placement_check_cli_three_trials_on_pair(...):   # fake server; folder placement_C2_gpus0-1; placement.json; sampler interval 200; exit 0
+def test_analysis_ignores_placement_folder(...)
+```
+- [ ] **Step 2:** 새 테스트 FAIL 확인
+- [ ] **Step 3:** 구현
+- [ ] **Step 4:** PASS, 전체 `pytest -q -W error` → PASS
+- [ ] **Step 5:** 커밋 `feat: pass GPUs by UUID; placement-check for the longest condition` (Claude 줄 없음)
+
+---
+
+### Task 16: 메모리 곡선을 실험 단계와 실제 긴 요청의 최대치로 (12-B)
+
+**Files:**
+- Modify: `memcliff/config.py` (`MEMORY_CURVE_CTXS` 등), `memcliff/memory.py` (`MemPoint`, `measure_memory_curve`), `memcliff/cli.py` (`memory-curve`가 과제 파일을 읽음), `memcliff/analysis.py` (맞춤 직선·H5·H6), `docs/preregistration.md` (3-5, 3-6절)
+- Test: `tests/test_memory.py`, `tests/test_cli.py`, `tests/test_analysis.py`
+
+**Interfaces:**
+- config: `MEMORY_CURVE_CTXS = tuple(sorted(ctx_ladder()))` = `(4096, 6144, 10240, 18432, 34816, 67584, 100352, 131072)` (실험의 서버 최대 길이 단계 = 문서 길이 + 2,048). `MEMORY_LONG_SCENARIO = Scenario.S1`, `MEMORY_LONG_DEPTH_IDX = 2`, `MEMORY_LONG_REP = 0`, `PEAK_SAMPLE_MS = 200`, `MEMORY_LONG_N_PREDICT = 8`
+- `MemPoint`에 필드 4개를 **맨 뒤에** 추가 (기본 None, 옛 파일도 읽힘): `peak_mib: int | None` (긴 요청 동안과 직후의 GPU 사용 최대치), `long_status: str | None` (`"ok"` | `"oom"` | `"error"` | `"kv_mismatch"`; 서버가 안 뜬 점은 None), `long_tokens: int | None` (`tokens_evaluated`), `long_seconds: float | None`
+- `measure_memory_curve(..., long_prompts: Mapping[int, tuple[str, int]] | None = None, sampler: Callable[[Path], ContextManager[GpuSampler]] | None = None)` — `long_prompts[ctx] = (prompt, prompt_tokens)`. 점의 `status == "ok"`이고 그 ctx의 프롬프트가 있으면, 기존 3회 읽기 뒤에 곡선 GPU의 200 ms 기록을 `log_dir/<combo>_<kv>_<ctx>.gpu.csv`로 켜고 `/completion`(그 프롬프트, `n_predict = MEMORY_LONG_N_PREDICT`, temperature 0, `cache_prompt: false`)을 한 번 보낸 뒤 기록을 끄고, 기록의 최대치와 직후 한 번 읽은 값 중 큰 값을 `peak_mib`로. `long_status`: 2xx이고 잘리지 않았고 `tokens_evaluated`가 `prompt_tokens ± PROMPT_TOLERANCE`이면 `"ok"`; 요청 실패 뒤 서버 로그에 메모리 부족 문구가 있거나(기존 OOM 판정 문구) 서버 프로세스가 죽었으면 `"oom"`; 요청 뒤 K/V 재확인이 어긋나면 `"kv_mismatch"`; 그 밖은 `"error"`. 점의 `status`(서버 띄우기 결과)는 바꾸지 않는다
+- CLI `memory-curve`: `--tasks-dir`(조건 실행과 같은 기본값)의 그 모델 과제 파일에서 `(S1, 길이 = ctx − CTX_HEADROOM, 위치 2, 반복 0)` 과제를 찾아 `long_prompts`를 만든다. 과제 파일이 없거나 길이가 빠졌으면 `SetupError("… run gen-tasks first")`
+- analysis:
+  - 맞춤 직선·H6에 쓰는 점: `status == "ok"` **그리고** `long_status == "ok"`; 사용량 = `peak_mib − idle_mib` (`loaded_mib`는 표에만)
+  - `fit_length_detail(points, gpu_gib, reserve_gib) -> tuple[int, bool]` — (ctx, extrapolated). `extrapolated`는 자른 뒤의 ctx가 맞춤에 쓴 점들의 ctx 범위 [최소, 최대] 밖이면 True. `fit_length`는 ctx만 돌려주는 기존 함수로 유지
+  - 맞춤 표와 H5 표의 행마다 `extrapolated` 열. 요약에서 True인 행은 "외삽 / extrapolated"로 표시
+  - 메모리 절에 `long_oom` 목록: `status == "ok"`인데 `long_status == "oom"`인 점 ("서버는 뜨지만 그 길이 문서를 처리하지 못함")
+- 사전 등록 3-5절: 점은 서버 최대 길이 단계 8개, 각 점에서 실제 긴 요청 1회의 최대 사용량을 쓴다, 측정한 ctx 범위 밖의 값은 "외삽"으로 표시. 3-6절(H6): 같은 최대 사용량 기준
+
+- [ ] **Step 1: 실패하는 테스트**
+```python
+def test_memory_curve_ctxs_are_the_ladder():
+    assert MEMORY_CURVE_CTXS == (4096, 6144, 10240, 18432, 34816, 67584, 100352, 131072)
+def test_long_request_records_peak(tmp_path):     # fake post 200 + fake sampler rows 5000, 7200, 6100 (GPU 0) -> peak_mib 7200, long_status "ok"
+def test_long_request_oom_marks_point(tmp_path):   # post raises, log gets the OOM text -> long_status "oom", status "ok"
+def test_long_request_truncated_is_error(tmp_path)
+def test_no_long_request_when_load_failed(tmp_path):  # status "oom" at load -> long_status None, post not called for it
+def test_cli_memory_curve_builds_prompts_from_tasks(...):   # S1, depth 2, rep 0 at each ctx - 2048
+def test_cli_memory_curve_without_tasks_says_gen_tasks(...)
+def test_fit_uses_peak_and_skips_long_oom():
+def test_fit_extrapolated_flag():   # ok points up to 67584: 24 GiB -> extrapolated True; a size inside -> False
+def test_h6_uses_peak():
+```
+- [ ] **Step 2:** FAIL 확인
+- [ ] **Step 3:** 구현과 사전 등록 3-5·3-6절 수정
+- [ ] **Step 4:** PASS, 전체 `pytest -q -W error` → PASS
+- [ ] **Step 5:** 커밋 `feat: memory curve on the ctx ladder with a real long request and peak memory` (Claude 줄 없음)
+
+---
+
+### Task 17: 칸 단위 확증 검정, H3 상호작용, 같은 ctx 짝짓기, 칸마다 다른 글 (12-B)
+
+**Files:**
+- Modify: `memcliff/haystack.py`, `memcliff/special_docs.py`, `memcliff/tasks.py`, `memcliff/analysis.py`, `docs/preregistration.md` (2절 표, 3-1, 4-1, 4-2, 9절, 5절 알려진 한계 뒤 한계 한 줄)
+- Test: `tests/test_haystack.py`, `tests/test_special_docs.py`, `tests/test_tasks.py`, `tests/test_analysis.py`
+
+**Interfaces:**
+- 문서 시작점:
+  - `haystack.slot_start(depth_idx: int, rep: int, n_sources: int) -> int` = `(depth_idx * REPS + rep) * n_sources // (len(DEPTHS) * REPS)`
+  - `Haystack.filler(start, n_tokens)`, `Haystack.build(needle_sentence, target, depth, start, wrap=…, extra=…)`, `build_document(essays, needle_sentence, body_tokens, depth, start, tok)`: 네 번째 인자는 이제 **시작 소스 번호** `start` (반복 번호가 아님)
+  - `build_lookalike_document(essays, target, body_tokens, depth, start, tok, seed=SEED, hay=None)`, `build_log_document(log_lines, target_line, body_tokens, depth, start, tok, hay=None)` (로그는 시작 줄 번호). `log_start_line`은 없앤다
+  - `build_tasks`: 에세이 문서(S1·S2·S3·S3c·S4)는 `slot_start(d, r, len(essay_hay.sources))`, 로그 문서(S6)는 `slot_start(d, r, len(log_hay.sources))`. 같은 칸은 모든 길이에서 같은 시작점 ("같은 판")
+- 검정 (analysis):
+  - `sign_flip_p(d: Sequence[int]) -> float` — 칸별 합 dᵢ에 대해 S = Σεᵢdᵢ (εᵢ = ±1 같은 확률)의 정확 분포로 양측 p = P(|S| ≥ |Σdᵢ|). 정수 합 분포를 차례로 합성해서 계산 (2²⁵ 열거 없이). 비었거나 모두 0이면 1.0
+  - `slot_bootstrap_ci(d: Sequence[int], n: Sequence[int], reps: int = 10_000, seed: int = SEED) -> tuple[float, float]` — 칸을 복원 추출해 Σd/Σn의 2.5·97.5 백분위. `np.random.default_rng(seed)`. 칸이 없으면 (nan, nan)
+  - `_pairs`: `ctx` 열이 있으면 두 시도의 `ctx`가 다른 쌍은 뺀다 (한쪽이라도 비었으면 다름으로 봄). `run_comparison` 결과에 `dropped_ctx_mismatch: int`, `ctx_mismatch_lengths: list[int]`
+  - `run_comparison` 결과: `p` = 칸(`depth_idx`, `rep`)별 Σ(correct_a − correct_b)의 `sign_flip_p`, `n_slots`, `diff` = 성공률 차이(쌍 기준), `diff_ci_low/high` = `slot_bootstrap_ci`, `p_pairs_mcnemar` = 쌍을 독립으로 본 맥니마 (참고용, 판정에 안 씀). `b`, `c`, `rate_a`, `rate_b`는 그대로
+  - `InteractionComparison(name, combo, kv_base, kv_test, scen_x, scen_y, direction, description)`와 `run_interaction(df, cmp, oom=None, lengths=LENGTHS) -> dict` — 같은 (길이, 위치, 반복)의 네 시도(scen_x·scen_y × kv_base·kv_test)가 모두 유효하고 `ctx`가 하나로 같은 묶음만. x = (x_base − x_test) − (y_base − y_test). 칸별 Σx로 `sign_flip_p`, `diff` = x의 평균(= 해시 하락 − 구절 하락)과 `slot_bootstrap_ci`, `drop_x`, `drop_y`(하락률), `n_quads`, `n_expected` (200), 빠진 수(메모리 부족·무효·ctx 불일치). `direction_ok` = 평균 x의 부호가 `direction`과 같음
+  - `CONFIRMATORY`: H2(쌍, 600), **H3 = `InteractionComparison("H3", "C1", "f16-f16", "q4_0-q4_0", "S3", "S3c", +1, …)`** (200묶음), H4(쌍, 200). `confirmatory_tests`는 평가 불가 규칙(등록 수의 절반 미만)·Holm·판정을 지금처럼
+  - 탐색에 `H3 level [q4_0-q4_0]: S3c vs S3` (예전 H3 비교) 추가. 탐색 비교도 같은 `run_comparison`(칸 단위 p, 참고 맥니마)
+  - `onset_length`는 길이 하나(칸마다 쌍 1개)에서 맥니마 그대로 (이때 칸 단위 검정과 같음), 같은 ctx 규칙 적용
+- 사전 등록 (한국어, 기존 문체):
+  - 2절 표: H2 가설 "4비트 압축은 성공률을 낮춘다 (S1·S2·S3, 모든 길이 합산)", 믿을 수 있는 길이의 순서(4비트 ≤ 8비트 ≤ 압축 없음)는 기술. H3 가설 "4비트 압축은 무작위 값(해시)을 같은 토큰 수의 구절보다 더 크게 해친다", 판정은 상호작용 검정
+  - 4-1: 칸 단위 부호 뒤집기 정확 검정(양측)으로 다시 쓰기. 등록 단위 H2 600쌍, H3 200묶음, H4 200쌍, 칸 25개. 같은 ctx끼리만. 맥니마는 참고. 평가 불가·Holm·판정 규칙은 그대로
+  - 4-2: 효과 크기 신뢰구간 = 칸 부트스트랩 (10,000회, 시드 20261208). Agresti–Min은 길이별 비교에만
+  - 3-1: 위치별 지도는 칸마다 다른 글 위의 비교라 기술로만
+  - 9절: 문서 시작점 = 칸 번호(위치 × 5 + 반복) × 소스 수 ÷ 25 (에세이: 에세이 번호, S6: 로그 줄 번호)
+  - 한계: 128K 문서는 말뭉치(에세이 49편, 약 11만 단어) 대부분을 읽으므로 긴 길이에서는 칸끼리 글이 겹친다; 남은 의존성은 검정이 다 없애지 못한다
+
+- [ ] **Step 1: 실패하는 테스트**
+```python
+def test_slot_start_distinct_and_spread():   # n_sources=49: 25 distinct, slot 0 -> 0, increasing
+def test_same_slot_same_start_across_lengths(...):   # build_tasks S1: (d=1, r=2) at 2048 and 8192 begin with the same text; (d=0, r=2) begins differently
+def test_log_document_starts_at_slot_line(...)
+def test_sign_flip_exact_small():
+    assert sign_flip_p([1, 1, 1]) == pytest.approx(0.25)
+    assert sign_flip_p([2, 1]) == pytest.approx(0.5)
+    assert sign_flip_p([]) == 1.0 and sign_flip_p([0, 0]) == 1.0
+def test_sign_flip_matches_enumeration():    # 12 random ints in [-24, 24] vs brute force over 2**12
+def test_slot_bootstrap_deterministic_and_covers_estimate():
+def test_pairs_with_different_ctx_dropped_and_counted():
+def test_h2_slot_p_larger_than_pair_mcnemar():   # all failures inside 3 slots: slot-level p > p_pairs_mcnemar
+def test_h3_interaction_supported_when_hash_drops_more():   # S3 1->0, S3c 1->1 in every quad: p tiny, direction_ok, n_quads 200
+def test_h3_interaction_null_when_both_drop_equally():      # x = 0 everywhere -> p == 1.0
+def test_old_h3_level_is_exploratory():
+def test_confirmatory_rows_and_holm():        # H2, H3, H4; not-evaluable rule unchanged
+```
+- [ ] **Step 2:** FAIL 확인
+- [ ] **Step 3:** 구현과 사전 등록 수정
+- [ ] **Step 4:** PASS, 전체 `pytest -q -W error` → PASS
+- [ ] **Step 5:** 커밋 `feat: slot-level confirmatory tests, H3 interaction, same-ctx pairs, slot-spread documents` (Claude 줄 없음)
+
 ## 실행 순서와 일정
-Task 12 → 13 → 14 (12의 옵션 이름을 14의 문서가 씀). 끝나면 전체 검토 1회, 합치기, GitHub에 올리기. 그 뒤 서버에서 실행 순서서 0단계부터.
+Task 12 → 15 → 13 → 16 → 17 → 14 (15는 12와 같은 파일을 이어서 고치고, 14의 문서가 앞 작업의 옵션·규칙 이름을 씀). 끝나면 전체 검토 1회, 합치기, GitHub에 올리기. 그 뒤 서버에서 실행 순서서 0단계부터. 본 실험 일정은 서버의 `placement-check`와 dry-run에서 잰 속도로 집에서 다시 계산한다 (12-B).
