@@ -1,0 +1,257 @@
+"""Tests for the server shell scripts (scripts/setup_server_env.sh, scripts/build_llamacpp.sh).
+
+conda, nvidia-smi, compilers and cmake are fakes in temporary directories on PATH:
+nothing is installed and llama.cpp is never built.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+SETUP = REPO / "scripts" / "setup_server_env.sh"
+BUILD = REPO / "scripts" / "build_llamacpp.sh"
+BASH = shutil.which("bash")
+
+
+def _exe(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n" + body + "\n")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+def _run(args: list[str], path: list[Path], env_extra: dict[str, str] | None = None,
+         cwd: Path | None = None) -> subprocess.CompletedProcess:
+    env = {"HOME": os.environ.get("HOME", "/tmp"), "PATH": os.pathsep.join(map(str, path))}
+    env.update(env_extra or {})
+    return subprocess.run([BASH, *args], env=env, cwd=cwd, capture_output=True, text=True,
+                          timeout=60)
+
+
+def _out(proc: subprocess.CompletedProcess) -> str:
+    return proc.stdout + proc.stderr
+
+
+def _system_dirs() -> list[Path]:
+    """Directories with coreutils, without nvidia-smi, git or a conda env's tools."""
+    return [Path("/usr/bin"), Path("/bin")]
+
+
+def _fake_repo(tmp_path: Path, conda_gcc: bool = True) -> Path:
+    """A copy of the build script in a repository layout with a conda-like .venv."""
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(BUILD, repo / "scripts" / "build_llamacpp.sh")
+    (repo / "memcliff").mkdir()
+    shutil.copy(REPO / "memcliff" / "LLAMA_CPP_VERSION", repo / "memcliff" / "LLAMA_CPP_VERSION")
+    venv_bin = repo / ".venv" / "bin"
+    _exe(venv_bin / "python", "exit 0")
+    _exe(venv_bin / "cmake", f'touch "{tmp_path}/cmake-was-called"; exit 0')
+    if conda_gcc:
+        _exe(venv_bin / "powerpc64le-conda-linux-gnu-g++", "echo 'g++ (conda-forge gcc 12.4.0) 12.4.0'")
+        _exe(venv_bin / "powerpc64le-conda-linux-gnu-gcc", "echo 'gcc (conda-forge gcc 12.4.0) 12.4.0'")
+    return repo
+
+
+def _fake_bin(tmp_path: Path, name: str, body: str) -> Path:
+    d = tmp_path / f"fake-{name}"
+    _exe(d / name, body)
+    return d
+
+
+def _print_config(tmp_path: Path, repo: Path, extra_dirs: list[Path],
+                  env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    return _run([str(repo / "scripts" / "build_llamacpp.sh"), "--print-config"],
+                [*extra_dirs, *_system_dirs()], env_extra)
+
+
+# --- both scripts ---------------------------------------------------------------------
+
+def test_scripts_parse():
+    for script in (SETUP, BUILD):
+        proc = subprocess.run([BASH, "-n", str(script)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+        assert "set -euo pipefail" in script.read_text()
+        assert b"\r" not in script.read_bytes()
+
+
+def test_no_sudo_or_system_package_managers():
+    for script in (SETUP, BUILD):
+        words = re.findall(r"\b(sudo|apt|yum|dnf)\b", script.read_text(), flags=re.IGNORECASE)
+        assert words == [], f"{script.name}: {words}"
+
+
+# --- build_llamacpp.sh --print-config -----------------------------------------------------
+
+def test_print_config_uses_env_compiler_and_detected_arch(tmp_path):
+    repo = _fake_repo(tmp_path)
+    smi = _fake_bin(tmp_path, "nvidia-smi", 'echo "7.0"; echo "7.0"')
+    proc = _print_config(tmp_path, repo, [smi])
+    out = _out(proc)
+    assert proc.returncode == 0, out
+    assert "CUDA_ARCHITECTURES=70" in out
+    venv_bin = repo / ".venv" / "bin"
+    assert f"CXX={venv_bin}/powerpc64le-conda-linux-gnu-g++" in out
+    assert f"CUDA_HOST_COMPILER={venv_bin}/powerpc64le-conda-linux-gnu-g++" in out
+    assert f"CC={venv_bin}/powerpc64le-conda-linux-gnu-gcc" in out
+    assert f"CMAKE={venv_bin}/cmake" in out
+    assert "NVCC=" in out
+    assert "/usr/bin/g++" not in out
+    assert not (tmp_path / "cmake-was-called").exists()
+
+
+def test_print_config_plain_gxx_in_env(tmp_path):
+    repo = _fake_repo(tmp_path, conda_gcc=False)
+    venv_bin = repo / ".venv" / "bin"
+    _exe(venv_bin / "g++", "exit 0")
+    _exe(venv_bin / "gcc", "exit 0")
+    proc = _print_config(tmp_path, repo, [], {"CUDA_ARCHITECTURES": "70"})
+    out = _out(proc)
+    assert proc.returncode == 0, out
+    assert f"CXX={venv_bin}/g++" in out and f"CC={venv_bin}/gcc" in out
+
+
+def test_print_config_system_compiler_without_env_gcc(tmp_path):
+    repo = _fake_repo(tmp_path, conda_gcc=False)
+    proc = _print_config(tmp_path, repo, [], {"CUDA_ARCHITECTURES": "70"})
+    out = _out(proc)
+    assert proc.returncode == 0, out
+    assert "CXX=system default" in out and str(repo / ".venv") not in out.split("CXX=")[1].split("\n")[0]
+
+
+def test_print_config_falls_back_to_86_without_nvidia_smi(tmp_path):
+    repo = _fake_repo(tmp_path)
+    proc = _print_config(tmp_path, repo, [])
+    out = _out(proc)
+    assert proc.returncode == 0, out
+    assert "CUDA_ARCHITECTURES=86" in out
+    assert "no nvidia-smi: defaulting to 86" in out
+
+
+def test_print_config_env_arch_wins(tmp_path):
+    repo = _fake_repo(tmp_path)
+    smi = _fake_bin(tmp_path, "nvidia-smi", 'echo "8.6"')
+    proc = _print_config(tmp_path, repo, [smi], {"CUDA_ARCHITECTURES": "70"})
+    out = _out(proc)
+    assert proc.returncode == 0, out
+    assert "CUDA_ARCHITECTURES=70" in out and "CUDA_ARCHITECTURES=86" not in out
+
+
+@pytest.mark.parametrize("body", ["exit 0", "exit 1", 'echo "[N/A]"', 'echo ""'],
+                         ids=["empty", "fails", "not-a-number", "blank-line"])
+def test_print_config_fails_when_nvidia_smi_gives_no_cap(tmp_path, body):
+    repo = _fake_repo(tmp_path)
+    smi = _fake_bin(tmp_path, "nvidia-smi", body)
+    proc = _print_config(tmp_path, repo, [smi])
+    out = _out(proc)
+    assert proc.returncode == 1, out
+    assert "could not read the GPU compute capability; set CUDA_ARCHITECTURES (V100: 70)" in out
+    assert "=86" not in out
+
+
+# --- build_llamacpp.sh: building ------------------------------------------------------------
+
+def test_build_without_git_says_activate(tmp_path):
+    repo = _fake_repo(tmp_path)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("dirname", "tr", "nproc"):
+        os.symlink(shutil.which(name), tools / name)
+    proc = _run([str(repo / "scripts" / "build_llamacpp.sh"), str(tmp_path / "llama.cpp")],
+                [tools], {"CUDA_ARCHITECTURES": "70"})
+    out = _out(proc)
+    assert proc.returncode == 1, out
+    assert 'conda activate "$PWD/.venv"' in out
+    assert not (tmp_path / "cmake-was-called").exists()
+    assert not (tmp_path / "llama.cpp").exists()
+
+
+# --- setup_server_env.sh ------------------------------------------------------------------
+
+FAKE_CONDA = r'''
+echo "conda $*" >> "$CONDA_LOG"
+prefix=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-p" ]; then prefix="$2"; fi
+  shift
+done
+mkdir -p "$prefix/bin"
+for tool in python git cmake powerpc64le-conda-linux-gnu-g++; do
+  printf '#!/bin/sh\necho "%s fake 1.0"\n' "$tool" > "$prefix/bin/$tool"
+  chmod +x "$prefix/bin/$tool"
+done
+'''
+
+
+def _setup(tmp_path: Path, args: list[str], with_conda: bool = True,
+           env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    dirs = [_fake_bin(tmp_path, "conda", FAKE_CONDA)] if with_conda else []
+    env = {"CONDA_LOG": str(tmp_path / "conda.log"), **(env_extra or {})}
+    return _run([str(SETUP), *args], [*dirs, *_system_dirs()], env, cwd=tmp_path)
+
+
+def _conda_calls(tmp_path: Path) -> list[str]:
+    log = tmp_path / "conda.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_setup_refuses_existing_env_without_update(tmp_path):
+    env_dir = tmp_path / "env"
+    env_dir.mkdir()
+    proc = _setup(tmp_path, ["--env-dir", str(env_dir)])
+    out = _out(proc)
+    assert proc.returncode != 0, out
+    assert "--update" in out and str(env_dir) in out
+    assert _conda_calls(tmp_path) == []
+
+
+def test_setup_update_installs_into_existing_env(tmp_path):
+    env_dir = tmp_path / "env"
+    env_dir.mkdir()
+    proc = _setup(tmp_path, ["--env-dir", str(env_dir), "--update"])
+    assert proc.returncode == 0, _out(proc)
+    (call,) = _conda_calls(tmp_path)
+    assert call.startswith(f"conda install -y -p {env_dir} ")
+
+
+def test_setup_prints_activate_line(tmp_path):
+    env_dir = tmp_path / "env"
+    proc = _setup(tmp_path, ["--env-dir", str(env_dir)])
+    out = _out(proc)
+    assert proc.returncode == 0, out
+    (call,) = _conda_calls(tmp_path)
+    assert call == (f"conda create -y -p {env_dir} -c conda-forge --override-channels "
+                    "python=3.11 git cmake>=3.24 make gxx=12 numpy pandas scipy matplotlib "
+                    "requests pytest requests-mock pip")
+    assert "git fake 1.0" in out and "cmake fake 1.0" in out
+    assert "powerpc64le-conda-linux-gnu-g++ fake 1.0" in out
+    assert out.rstrip().splitlines()[-1].strip() == f'conda activate "{env_dir}"'
+
+
+def test_setup_default_env_dir_is_repo_venv_and_env_var(tmp_path):
+    env_dir = tmp_path / "from-env-var"
+    proc = _setup(tmp_path, [], env_extra={"ENV_DIR": str(env_dir)})
+    assert proc.returncode == 0, _out(proc)
+    assert f'conda activate "{env_dir}"' in _out(proc)
+    assert "ENV_DIR:-$REPO_ROOT/.venv" in SETUP.read_text()
+
+
+def test_setup_relative_env_dir_made_absolute(tmp_path):
+    proc = _setup(tmp_path, ["--env-dir", "rel-env"])
+    assert proc.returncode == 0, _out(proc)
+    assert f'conda activate "{tmp_path / "rel-env"}"' in _out(proc)
+
+
+def test_setup_without_conda_says_so(tmp_path):
+    proc = _setup(tmp_path, ["--env-dir", str(tmp_path / "env")], with_conda=False)
+    out = _out(proc)
+    assert proc.returncode != 0
+    assert "conda" in out and "not found" in out
+    assert not (tmp_path / "env").exists()
