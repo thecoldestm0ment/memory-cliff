@@ -1,0 +1,205 @@
+"""Guards on docs/runbook.md and docs/preregistration.md (Task 14).
+
+The runbook is followed by hand on the GPU server, with no AI agent there: its commands must
+parse with the CLI at HEAD, the messages it quotes must be the code's own, and the strings
+the two-pair server setup depends on must be present. Some phrases must not come back."""
+from __future__ import annotations
+
+import ast
+import re
+import shlex
+from pathlib import Path
+
+import pytest
+
+from memcliff import cli
+
+ROOT = Path(__file__).resolve().parent.parent
+DOCS = ROOT / "docs"
+RUNBOOK = (DOCS / "runbook.md").read_text(encoding="utf-8")
+PREREG = (DOCS / "preregistration.md").read_text(encoding="utf-8")
+DESIGN = (DOCS / "design.md").read_text(encoding="utf-8")
+PREREG_BODY = PREREG.split("\n## 변경 기록", 1)[0]      # everything before the change log
+
+RUNBOOK_NEEDS = ['conda activate "$PWD/.venv"', "CUDA_ARCHITECTURES=70", "placement-check",
+                 "--gpus 0,1", "--gpus 2,3", "--port 8091", "setup_server_env.sh",
+                 "memory-curve --combo C1 --gpu 0", "unset CUDA_VISIBLE_DEVICES"]
+PREREG_NEEDS = ["-sm layer", "V100", "49", "UUID", "부호 뒤집기", "외삽"]
+# the confirmatory tests are three (H2, H3, H4, design 12-B): no document may count four
+FORBIDDEN_IN_DOCS = ["확증 가설 4개", "검정 4개"]
+# messages the runbook quotes, as they appear in the code (constant parts only)
+QUOTED_MESSAGES = [
+    "is in use (pair B uses --port 8091)",
+    "CUDA_VISIBLE_DEVICES is set in this shell; unset it:",
+    "another memcliff command is writing",
+    "(same --phase on both pairs?); nothing was started here",
+    "several GPUs are visible: pass",
+    'git is not on PATH: activate the conda env first (conda activate "$PWD/.venv")',
+    "were built by an older generator",
+    "interrupted; run the same command again to resume",
+    "placement check OK: send",
+    "placement check FAILED: stop here and send placement.json home",
+    "could not be read (cut off when the sampler stopped)",
+    "; trying the next smaller size",
+    "llama-server ran out of memory during the run at ctx",
+    "STOP: kv_mismatch in",
+    "another job folder of this --run-id has a kv_mismatch line",
+    "exists (a finished or an aborted curve) and is never appended to",
+    "is not committed, or differs from the committed version",
+    "other processes are using",
+    "was started with a different",
+    "tasks this command needs are not in",
+    "not measured (out of memory in an earlier run; --retry-oom tries them again)",
+    "the llama.cpp build is a CUDA build (GGML_CUDA=ON) but nvidia-smi",
+    "the CUDA build has GGML_CUDA_FA=",
+    "n_ctx mismatch",
+    "check OK",
+    "check FAILED",
+    "copy check PASSED",
+    "could not read the GPU compute capability; set CUDA_ARCHITECTURES (V100: 70)",
+    "git not found. Activate the conda env first",
+    "nvcc (the CUDA compiler) was not found",
+    "already exists. Pass --update",
+    "conda not found on PATH",
+]
+
+
+def _code_texts() -> list[str]:
+    """Every string literal of the memcliff modules (adjacent literals joined by the parser,
+    f-string fields as {}) and the text of every script."""
+    texts = []
+    for path in sorted((ROOT / "memcliff").glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.JoinedStr):
+                texts.append("".join(v.value if isinstance(v, ast.Constant) else "{}"
+                                     for v in node.values))
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                texts.append(node.value)
+    texts += [p.read_text(encoding="utf-8") for p in sorted((ROOT / "scripts").glob("*.sh"))]
+    return texts
+
+
+def _runbook_commands() -> list[str]:
+    """The `$ ...` command lines of the runbook's code blocks, prompt removed."""
+    return [line[2:].strip() for line in RUNBOOK.splitlines() if line.startswith("$ ")]
+
+
+def _words(command: str) -> list[str]:
+    """Words of one shell command up to a comment, pipe, redirection or `&&`."""
+    words = []
+    for w in shlex.split(command, comments=True):
+        if w in ("|", "&&", "&", ";") or w.startswith((">", "2>", "<")):
+            break
+        words.append(w)
+    return words
+
+
+@pytest.mark.parametrize("needed", RUNBOOK_NEEDS)
+def test_runbook_has(needed):
+    assert needed in RUNBOOK
+
+
+def test_runbook_has_no_sudo():
+    assert "sudo" not in RUNBOOK
+
+
+@pytest.mark.parametrize("needed", PREREG_NEEDS)
+def test_preregistration_has(needed):
+    assert needed in PREREG
+
+
+@pytest.mark.parametrize("doc", sorted(DOCS.glob("*.md")), ids=lambda p: p.name)
+def test_no_document_counts_four_confirmatory_tests(doc):
+    text = doc.read_text(encoding="utf-8")
+    assert [p for p in FORBIDDEN_IN_DOCS if p in text] == []
+
+
+def test_runbook_never_stops_every_llama_server():
+    # two pairs run at once: a pkill without the port would stop the other pair's server too
+    lines = [line for line in RUNBOOK.splitlines() if "pkill" in line]
+    assert lines and all("--port 809" in line for line in lines)
+    assert "pkill -u $USER -f llama-server" not in RUNBOOK
+
+
+@pytest.mark.parametrize("doc", ["runbook.md", "preregistration.md"])
+def test_no_exported_cuda_visible_devices(doc):
+    # --gpus selects the GPUs; a shell CUDA_VISIBLE_DEVICES is refused by the commands
+    text = (DOCS / doc).read_text(encoding="utf-8")
+    assert not re.search(r"export\b[^\n]*CUDA_VISIBLE_DEVICES", text)
+
+
+def test_preregistration_one_meaning_of_slot():
+    # "칸" is the slot (위치, 반복); a (combo, KV, length) without data is a "메모리 부족 길이"
+    assert "메모리 부족 칸" not in PREREG_BODY
+    assert "메모리 부족 길이" in PREREG_BODY
+
+
+def test_preregistration_claims_match_the_tests():
+    assert "| H2 4비트 압축은 성공률을 낮춘다 |" in PREREG
+    assert "| H3 압축은 무작위 값을 더 크게 해친다 |" in PREREG
+    for gone in ("압축이 절벽을 당긴다", "무작위부터 잊는다", "무작위성이 원인", "공식 안내가 맞다",
+                 "2²⁵가지"):
+        assert gone not in PREREG_BODY
+    assert PREREG_BODY.count("공식 안내와 어긋나는 증거를 찾지 못함") >= 2     # 2절 H2, 4-1
+    assert "49자 이상이면 `wrong_value`" in PREREG
+
+
+def test_design_hypothesis_labels():
+    assert "| H2 4비트 압축은 성공률을 낮춘다 |" in DESIGN
+    assert "| H3 압축은 무작위 값을 더 크게 해친다 |" in DESIGN
+
+
+@pytest.mark.parametrize("message", QUOTED_MESSAGES)
+def test_runbook_quotes_the_code(message):
+    assert message in RUNBOOK, "the runbook should quote it"
+    assert any(message in t for t in _code_texts()), "no longer in the code: update the runbook"
+
+
+def _shown_messages() -> list[str]:
+    """`error: ...` / `warning: ...` lines of the runbook's ```text blocks, prefix removed."""
+    shown, in_text = [], False
+    for line in RUNBOOK.splitlines():
+        if line.startswith("```"):
+            in_text = line.strip() == "```text"
+        elif in_text and line.startswith(("error: ", "warning: ")):
+            shown.append(line.split(": ", 1)[1])
+    return shown
+
+
+def test_runbook_full_messages_match_the_code():
+    # a message shown whole must be one of the code's messages, its {fields} filled in
+    templates = [re.compile(re.escape(t).replace(re.escape("{}"), ".+"))
+                 for t in _code_texts() if "\n" not in t]
+    shown = _shown_messages()
+    assert len(shown) >= 4
+    for message in shown:
+        assert any(t.fullmatch(message) for t in templates), message
+
+
+def test_runbook_memcliff_commands_parse():
+    commands = [c for c in _runbook_commands() if "python -m memcliff" in c]
+    assert len(commands) >= 20
+    parser = cli._parser()
+    for command in commands:
+        words = _words(command)
+        args = words[words.index("memcliff") + 1:]
+        if not args or args[0] in ("--help", "-h"):
+            continue
+        try:
+            parser.parse_args(args)
+        except SystemExit:
+            pytest.fail(f"the runbook command does not parse: {command}")
+
+
+def test_runbook_script_options_exist():
+    for command in _runbook_commands():
+        words = _words(command)
+        scripts = [w for w in words if w.startswith("scripts/") and w.endswith(".sh")]
+        if not scripts:
+            continue
+        text = (ROOT / scripts[0]).read_text(encoding="utf-8")
+        for w in words[words.index(scripts[0]) + 1:]:
+            if w == "--":
+                break
+            if w.startswith("--"):
+                assert f"{w})" in text, f"{scripts[0]} has no option {w}: {command}"
