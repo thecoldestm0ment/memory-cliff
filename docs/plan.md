@@ -960,3 +960,62 @@ def test_confirmatory_rows_and_holm():        # H2, H3, H4; not-evaluable rule u
 
 ## 실행 순서와 일정
 Task 12 → 15 → 13 → 16 → 17 → 14 (15는 12와 같은 파일을 이어서 고치고, 14의 문서가 앞 작업의 옵션·규칙 이름을 씀). 끝나면 전체 검토 1회, 합치기, GitHub에 올리기. 그 뒤 서버에서 실행 순서서 0단계부터. 본 실험 일정은 서버의 `placement-check`와 dry-run에서 잰 속도로 집에서 다시 계산한다 (12-B).
+
+---
+
+# 추가 계획 2 (2026-11-17): 심사 의견 반영 (설계 12-C)
+
+**Spec:** `docs/design.md` 12-C절 (승인 2026-11-17), 심사 의견 원문은 볼트 `심사 의견 (Fable, 2026-11-17).md`
+**순서:** Task 18 → 19 → Fable 코드 평가(전체 검토 겸) → 합치기
+**Global Constraints:** 앞 추가 계획의 것 그대로 + 아래
+- 단계 6(S4) 없음. 단계 배정: 쌍 A(GPU 0·1, 포트 8090) 1 → 5, 쌍 B(GPU 2·3, 포트 8091) 2 → 4 → 3
+- 확증 검정 3개(H2·H3·H4)와 그 방법(칸 단위 부호 뒤집기, Holm)은 바꾸지 않는다
+- 커밋에 Claude 줄 없음
+
+### Task 18: 단계 6 삭제, GPU 한 장 재현성, 분석 보강
+
+**Files:** `memcliff/config.py`, `memcliff/cli.py` (`rerun-subset`), `memcliff/analysis.py`, `docs/preregistration.md`의 해당 절, 테스트
+
+**Interfaces / 내용:**
+- `PHASES`에서 단계 6 삭제 (S4 생성 코드는 남김; `gen-tasks`는 단계에 쓰이는 시나리오만 만들므로 S4 과제를 만들지 않음). `run --phase 6`은 argparse 선택지에서 빠짐
+- `rerun-subset --kvs <조건들>`(기본: 지금처럼 f16-f16과 q4_0-q4_0): `--gpus`가 한 장이면 결과 폴더 `rerun_1gpu`, 두 장 이상이면 `rerun` (지금과 같음). 실행 순서서용 두 명령: `rerun-subset --kvs f16-f16 --gpus 0,1`, `rerun-subset --kvs q4_0-q4_0 --gpus 0`
+- 분석:
+  - `reproducibility`는 `rerun`만 (같은 쌍 재실행). 새 `split_invariance`: `rerun_1gpu`의 출력이 원래(쌍) 시도와 글자까지 같은 비율, 조건별 n과 함께
+  - **H1**: 판정 곡선 = C1 S3 f16-f16, C1 S3 q4_0-q4_0. 결과에 `h1_judged`(두 곡선의 절벽 여부와 위치)와 `h1_all`("곡선 N개 중 M개에 절벽")
+  - **믿을 수 있는 길이 구간**: `reliable_length_interval(df_curve, reps=10_000, seed=SEED) -> (lo, hi)` — 칸(위치, 반복)을 복원 추출해 길이별 성공률을 다시 내고 믿을 수 있는 길이를 다시 계산, 2.5·97.5 백분위 길이. 곡선 표에 `reliable_lo`, `reliable_hi`
+  - **H3 민감도**: f16-f16에서 S3·S3c가 둘 다 맞은 (길이, 위치, 반복)만, q4_0-q4_0의 S3 대 S3c 성공을 칸 단위 부호 뒤집기로 비교. 탐색 표시, 이름 `H3 sensitivity`. 등록 검정과 방향·유의가 다르면 `scale_dependent: true`
+  - **8비트 판정**: C1 q8_0-q8_0 대 f16-f16(S1+S2+S3 합산)의 차이(f16 − q8)의 칸 부트스트랩 95% 구간 상한 < 0.05이면 `"equivalent_within_5pp"`, 아니면 `"undetermined"`. `EQUIVALENCE_MARGIN = 0.05`
+  - **H5**: `GPU_SIZES_GIB = (8, 12, 16)`. 시나리오는 S1과 S3 각각. `verdict_vs_f16` 3분류를 없애고 `gap = fit_doc_length − reliable_length`(그리고 f16 대비 같은 값)를 보고
+  - **H6**: `H6_SUPPORT_BELOW = 0.9`; 비율 < 0.9일 때만 지지
+  - **H7**: 판정(50% 기준) 삭제, 실패 모양 분포만
+  - **H8**: 탐색 문장 "Gemma가 압축에 더 민감" — C3와 C1의 (q4의 믿을 수 있는 길이 ÷ f16의 믿을 수 있는 길이) 비율을 나란히, `gemma_more_sensitive: bool | None`
+  - **H4 실패 모양**: `refusal + wrong_value` 묶음 대 `partial`, 그리고 실패 시도의 `char_match` 분포(0.1 간격 10칸 히스토그램)를 조건별로
+- 사전 등록: 위 각 항목의 정의 문장 (해당 절만; 구조 정리는 Task 19)
+
+**테스트 (이름과 핵심 단언):**
+```python
+def test_phase_6_removed(): assert [p.number for p in PHASES] == [1, 2, 3, 4, 5]
+def test_rerun_single_gpu_folder(...): # --gpus 0 -> results/<run>/rerun_1gpu; --gpus 0,1 -> rerun
+def test_split_invariance_rate(): ...
+def test_h1_judged_on_s3_curves(): ...
+def test_reliable_length_interval_deterministic_and_brackets_point(): ...
+def test_h3_sensitivity_uses_f16_both_correct_quads(): ...
+def test_8bit_equivalence_margin(): # CI upper 0.04 -> equivalent; 0.06 -> undetermined
+def test_h5_sizes_and_gap(): ...
+def test_h6_needs_ratio_below_09(): ...
+def test_h7_no_threshold_verdict(): ...
+def test_h4_grouping_and_char_match_histogram(): ...
+```
+커밋 `feat: analysis per the 12-C review (H1 curves, intervals, equivalence, split invariance); drop phase 6`
+
+### Task 19: 사전 분석 계획 정리와 실행 순서서 갱신
+
+**Files:** `docs/preregistration.md` (→ 이름은 그대로 두되 제목·본문 용어를 "사전 분석 계획"으로), `docs/design.md`, `docs/runbook.md`, `tests/test_docs.py`
+
+**내용:**
+- 사전 분석 계획을 **핵심(1~5절: 무엇을 재는가, 가설과 판정, 정의, 검정, 채점 요약)** 과 **부록(데이터 처리·운영 규칙: kv_mismatch 다시 재기, ctx 사다리, shared_gpu, 환경 변수, GPU UUID, 채점 세부 예외 등)** 으로 나눈다. 규칙의 내용은 바꾸지 않고 옮기기만 한다. 핵심 본문에는 운영 규칙 대신 한 줄씩 ("대체 경고가 난 조건은 무효로 하고 그 조건 전체를 다시 잰다", "모든 조건은 131,072로 시작하며, 줄어들면 멈추고 집에서 확인한다")
+- "사전 등록" → "사전 분석 계획(실험 전 커밋으로 고정)". 코드의 메시지·변수 이름은 그대로 (문서만)
+- 낡은 숫자 고치기: 설계 3절의 3090 VRAM 표와 "15개 조건 중 14개"는 "(초기 계획, 12-A로 대체)"로 표시, 검정력 문장은 24%p로 통일, 6-1-1 실행 순서와 6-6 규모 어림을 12-C 기준(단계 1~5, 쌍 배정)으로
+- 실행 순서서: 단계 배정 A 1 → 5, B 2 → 4 → 3; `rerun-subset` 두 명령; S4·단계 6 언급 삭제
+- `tests/test_docs.py`: 실행 순서서에 `--phase 6`이 없고 `rerun-subset --kvs q4_0-q4_0 --gpus 0`이 있음; 사전 분석 계획에 "부록"과 "사전 분석 계획"이 있음
+커밋 `docs: preregistered analysis plan split into core and appendix; runbook for the 12-C plan`
