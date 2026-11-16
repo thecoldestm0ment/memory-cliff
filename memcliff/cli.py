@@ -21,8 +21,9 @@ Commands, in the order docs/runbook.md uses them:
                 passes if every scenario has >= 24 of 25 correct
   run           one phase of design 6-1-1 (config.PHASES); refuses unless
                 docs/preregistration.md is committed and unchanged
-  rerun-subset  design 6-5 reproducibility: C1 f16-f16 and q4_0-q4_0 x S1-S3 x rep 0
-                (240 trials)
+  rerun-subset  design 6-5 reproducibility: C1 x S1-S3 x rep 0, 120 trials per KV condition
+                (--kvs, default f16-f16,q4_0-q4_0: 240) into rerun; on one GPU (--gpus 0)
+                into rerun_1gpu instead (design 12-C: does one GPU give the pair's outputs?)
   placement-check  design 12-B, on each pair before the phases: --combo C2 --kv f16-f16
                 --length 129024 (the defaults: the longest condition) x S1-S3, depth 0.5,
                 rep 0 into placement_<combo>_gpus<N-M> with GPU memory every 200 ms;
@@ -104,9 +105,9 @@ a one-paragraph message and exit code 2 instead of a traceback.
 Results layout, results/<run_id>/: env-*.json, env.json; <job>/job_meta.json,
 <job>/answers_<combo>_<kv>.jsonl, <job>/status.jsonl, <job>/server_logs/,
 <job>/gpu/<combo>_<kv>.csv, <job>/.lock for <job> = phase<N> | dry_run | dry_run_<combo> |
-copy_check | rerun | placement_<combo>_gpus<N-M> (+ placement.json);
+copy_check | rerun | rerun_1gpu | placement_<combo>_gpus<N-M> (+ placement.json);
 memory/<combo>.jsonl, memory/job_meta_<combo>.json and memory/logs/. Analysis reads only
-phase<N>, rerun and memory/.
+phase<N>, rerun, rerun_1gpu and memory/.
 """
 from __future__ import annotations
 
@@ -196,7 +197,8 @@ PLACEMENT_LENGTH = LENGTHS[-1]         # ... at 129024 tokens
 PLACEMENT_SAMPLE_MS = 200              # GPU memory every 200 ms (1000 in the other commands)
 PLACEMENT_MIN_HEADROOM_MIB = 1024      # free memory every GPU must keep at its peak
 PLACEMENT_FILE = "placement.json"
-RERUN_KVS = (F16, Q4)
+RERUN_KVS = (F16, Q4)                  # rerun-subset without --kvs
+RERUN_FOLDER, RERUN_1GPU_FOLDER = "rerun", "rerun_1gpu"
 GEN_TASKS_CTX = 4096                   # gen-tasks only tokenizes; ctx does not limit /tokenize
 DEFAULT_LOG_LINES = 20_000             # S6 rep r: consecutive lines from line r * 20000 // 5
 PROGRESS_EVERY = 10
@@ -207,7 +209,7 @@ BUILD_OPTIONS = ("GGML_CUDA", "GGML_CUDA_FA", "GGML_CUDA_FA_ALL_QUANTS", "GGML_C
 
 Cell = tuple  # (Scenario, length, depth_idx, rep)
 # job folder names under results/<run_id>/ (a folder moved aside, e.g. dry_run.old, is not one)
-JOB_NAME_RE = re.compile(r"phase\d+|rerun|copy_check|dry_run(?:_C\d+)?"
+JOB_NAME_RE = re.compile(r"phase\d+|rerun(?:_1gpu)?|copy_check|dry_run(?:_C\d+)?"
                          r"|placement_C\d+_gpus\d+(?:-\d+)*")
 
 
@@ -600,7 +602,8 @@ def _ensure_job_meta(path: Path, meta: dict) -> None:
 # ---------------------------------------------------------------- jobs
 @dataclass
 class Job:
-    """One results folder (phase<N>, dry_run, copy_check, rerun) and the grid cells it runs."""
+    """One results folder (phase<N>, dry_run, copy_check, rerun, rerun_1gpu) and the grid
+    cells it runs."""
     name: str
     phase: int | str          # "phase" value written to status.jsonl
     combo: Combo
@@ -1112,16 +1115,30 @@ def cmd_run(args: argparse.Namespace) -> int:
         return _run_job(job, phase.kvs)
 
 
+def _rerun_folder(gpus: Sequence[int]) -> str:
+    """rerun_1gpu for a run on one GPU (design 12-C: its outputs are compared with the
+    pair's trials of the phases), else rerun (the pair; also when no GPU is selected)."""
+    return RERUN_1GPU_FOLDER if len(gpus) == 1 else RERUN_FOLDER
+
+
 def cmd_rerun_subset(args: argparse.Namespace) -> int:
     if not _require_prereg():
         return 2
     combo = COMBOS["C1"]
+    kvs = tuple(dict.fromkeys(args.kvs or RERUN_KVS))
+    phase_kvs = _combo_kvs(combo.id)
+    other = [kv.label for kv in kvs if kv not in phase_kvs]
+    if other:
+        raise SetupError(f"rerun-subset repeats trials of the {combo.id} phases; "
+                         f"{', '.join(other)} is not one of their KV conditions "
+                         f"({', '.join(kv.label for kv in phase_kvs)})")
     cells = _cells(BASIC, LENGTHS, range(len(DEPTHS)), (0,))
-    job = _make_job(args, "rerun", "rerun", combo, BASIC, cells)
-    _say(f"rerun-subset: {combo.id} x {', '.join(kv.label for kv in RERUN_KVS)} x S1-S3 x rep 0 "
-         f"({len(cells) * len(RERUN_KVS)} trials)")
+    folder = _rerun_folder(args.gpus or ())
+    job = _make_job(args, folder, folder, combo, BASIC, cells)
+    _say(f"rerun-subset: {combo.id} x {', '.join(kv.label for kv in kvs)} x S1-S3 x rep 0 "
+         f"({len(cells) * len(kvs)} trials) into {job.out_dir}")
     with _sole_writer(job):
-        return _run_job(job, RERUN_KVS)
+        return _run_job(job, kvs)
 
 
 # ---------------------------------------------------------------- placement check (12-B)
@@ -1418,8 +1435,34 @@ def cmd_analyze(args: argparse.Namespace) -> int:
              f"{t['n_expected']} {dropped}, {t['n_slots']} slots, b {t['b']} c {t['c']}, {effect}")
         _say(f"      McNemar p over the pairs {_fmt(t['p_pairs_mcnemar'], '.3g')}: "
              f"{analysis.MCNEMAR_REFERENCE}")
-    h1 = summary["h1"]
-    _say(f"H1 (descriptive): cliff in {h1['n_with_cliff']} of {h1['n_curves']} C1 curves")
+    judged, every = summary["h1_judged"], summary["h1_all"]
+    first = judged["curves"][0]
+    where = "; ".join(f"{c['kv']} {c['from_length']} -> {c['to_length']}"
+                      for c in judged["curves"] if c["cliff"])
+    _say(f"H1 (judged on {first['combo']} {first['scenario']} "
+         f"{' and '.join(c['kv'] for c in judged['curves'])}): cliff in "
+         f"{judged['n_with_cliff']} of {judged['n_measured']} measured"
+         + (f" ({where})" if where else ""))
+    _say(f"H1 (descriptive): cliff in {every['n_with_cliff']} of {every['n_curves']} C1 curves")
+    sens = summary["h3_sensitivity"]
+    if sens["n_quads"]:
+        agree = {True: "yes", False: "no", None: "- (registered H3 not evaluable)"}
+        _say(f"H3 sensitivity (exploratory, quads where f16-f16 got S3 and S3c right): "
+             f"{sens['cond_a']} vs {sens['cond_b']}, quads {sens['n_quads']}/"
+             f"{sens['n_quads_complete']}, diff {_fmt(sens['diff'])} [{_fmt(sens['diff_ci_low'])}, "
+             f"{_fmt(sens['diff_ci_high'])}], p {_fmt(sens['p'], '.3g')}; scale dependent: "
+             f"{agree[sens['scale_dependent']]}")
+    eight = summary["eight_bit"]
+    if eight:
+        _say(f"8-bit (exploratory): f16-f16 - q8_0-q8_0, S1+S2+S3, pairs {eight['n_pairs']}, "
+             f"diff {_fmt(eight['diff'])} [{_fmt(eight['diff_ci_low'])}, "
+             f"{_fmt(eight['diff_ci_high'])}] -> {eight['verdict']} (upper end below "
+             f"{eight['margin']}: equivalent)")
+    for key, what in (("reproducibility", "rerun, the pair again"),
+                      ("split_invariance", "rerun_1gpu, one GPU against the pair")):
+        if summary[key]:
+            _say(f"{key} ({what}): {summary[key]['same']} of {summary[key]['n']} outputs "
+                 "identical")
     fits: dict[tuple, list[dict]] = {}
     for f in summary["fit_lengths"]:
         if f["reserve_gib"] == RESERVE_GIB:
@@ -1865,7 +1908,11 @@ def _parser() -> argparse.ArgumentParser:
     r.set_defaults(func=cmd_run)
 
     rr = sub.add_parser("rerun-subset", parents=[paths, server, resume, gpus],
-                        help="240-trial reproducibility run")
+                        help="reproducibility run, 120 trials per KV condition")
+    rr.add_argument("--kvs", type=_kv_list, default=None,
+                    help="comma list of C1 K-V conditions (default: "
+                         f"{','.join(kv.label for kv in RERUN_KVS)}); results go to "
+                         f"{RERUN_FOLDER}, or to {RERUN_1GPU_FOLDER} on one GPU (--gpus 0)")
     rr.set_defaults(func=cmd_rerun_subset)
 
     pc = sub.add_parser("placement-check", parents=[paths, server, resume],

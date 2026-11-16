@@ -12,10 +12,16 @@ from memcliff.config import (
 
 
 def test_phase_order_matches_design():
-    assert [(p.number, p.combo_id) for p in PHASES] == [(1,"C1"),(2,"C1"),(3,"C1"),(4,"C3"),(5,"C2"),(6,"C1")]
+    assert [(p.number, p.combo_id) for p in PHASES] == [(1,"C1"),(2,"C1"),(3,"C1"),(4,"C3"),(5,"C2")]
     assert PHASES[0].scenarios == (Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S3C)
     assert [kv.label for kv in PHASES[1].kvs] == ["q4_0-f16", "f16-q4_0", "q8_0-q4_0"]
-    assert PHASES[2].scenarios == (Scenario.S6,) and PHASES[5].scenarios == (Scenario.S4,)
+    assert PHASES[2].scenarios == (Scenario.S6,)
+
+
+def test_phase_6_removed():
+    # design 12-C: S4 (look-alikes) is no longer run; its task code stays
+    assert [p.number for p in PHASES] == [1, 2, 3, 4, 5]
+    assert all(Scenario.S4 not in p.scenarios for p in PHASES)
 
 
 def test_grid_constants():

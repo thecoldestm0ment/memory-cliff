@@ -14,15 +14,19 @@ import pandas as pd
 import pytest
 
 from memcliff.analysis import (
-    CONFIRMATORY, AnalysisError, Comparison, InteractionComparison, agresti_min_ci, analyze_run,
-    confirmatory_tests, exploratory_comparisons, exploratory_tests, failure_shapes, find_cliff,
-    fit_doc_length, fit_length, fit_length_detail, fit_line, h6_ratio, holm, load_all,
-    load_memory_points, load_results, mcnemar_exact, onset_length, oom_cells, paired_compare,
-    reliable_detail, reliable_length, reproducibility, run_comparison, run_interaction,
-    sign_flip_p, slot_bootstrap_ci, success_by_depth, success_table, wilson,
+    CONFIRMATORY, EQUIVALENCE_MARGIN, H6_SUPPORT_BELOW, AnalysisError, Comparison,
+    InteractionComparison, agresti_min_ci, analyze_run, confirmatory_tests, eight_bit_equivalence,
+    equivalence_verdict, exploratory_comparisons, exploratory_tests, failure_shapes, find_cliff,
+    fit_doc_length, fit_length, fit_length_detail, fit_line, h3_sensitivity, h6_ratio, holm,
+    load_all, load_memory_points, load_results, mcnemar_exact, onset_length, oom_cells,
+    paired_compare, reliable_detail, reliable_length, reliable_length_interval, reproducibility,
+    run_comparison, run_interaction, sign_flip_p, slot_bootstrap_ci, split_invariance,
+    success_by_depth, success_table, wilson,
 )
 from memcliff.cli import main
-from memcliff.config import COMBOS, DEPTHS, LENGTHS, REPS, SEED, Scenario, trial_key
+from memcliff.config import (
+    COMBOS, DEPTHS, GPU_SIZES_GIB, LENGTHS, REPS, SEED, Scenario, trial_key,
+)
 from memcliff.memory import MemPoint
 from memcliff.tasks import Task, task_key, write_tasks
 
@@ -597,15 +601,170 @@ def test_failure_shapes_and_char_rate():
               "matched_distractor": False}]
     f = failure_shapes(pd.DataFrame(rows)).iloc[0]
     assert (f.n, f.n_fail, f.n_refusal, f.n_partial, f.n_wrong_value) == (10, 4, 2, 1, 1)
-    assert f.refusal_rate == 0.5 and f.partial_rate == 0.25
+    assert f.refusal_rate == 0.5 and f.partial_rate == 0.25 and f.wrong_value_rate == 0.25
     assert (f.refusal_ci_low, f.refusal_ci_high) == pytest.approx(wilson(2, 4))
-    assert f.silent_rate == 0.5 and not f.silent_many          # H7: "many" needs > 50 %
     assert f.char_match_mean == pytest.approx((31 / 32 + 0.25) / 2)
     assert (f.char_units_matched, f.char_units_total) == (39, 64)
     assert (f.char_ci_low, f.char_ci_high) == pytest.approx(wilson(39, 64))
     # characters of one trial are correlated: the interval must say it is not a real 95 % CI
     assert f.char_ci_method == ("wilson over pooled characters (S3c: answer words); "
                                 "not independent; descriptive")
+
+
+# ---------------------------------------------------------------- design 12-C
+def test_h4_grouping_and_char_match_histogram():
+    def row(failure, cm):
+        return {"combo": "C1", "kv": VONLY, "scenario": "S3", "correct": failure == "correct",
+                "failure": failure, "char_match": cm, "char_units": 32, "matched_distractor": False}
+    rows = [row("correct", 1.0)] * 3 + [row("refusal", None)] * 2 + [
+        row("partial", 31 / 32), row("partial", 0.5), row("partial", 1 - 3 / 10),
+        row("wrong_value", 0.0), row("wrong_value", 0.1), row("wrong_value", 1 - 7 / 10),
+        row("wrong_value", 0.25)]
+    f = failure_shapes(pd.DataFrame(rows)).iloc[0]
+    # "not found or another value" (refusal + wrong_value) against "a few characters wrong"
+    assert (f.n_fail, f.n_not_found, f.n_partial) == (9, 6, 3)
+    assert f.not_found_rate == pytest.approx(6 / 9)
+    assert (f.not_found_ci_low, f.not_found_ci_high) == pytest.approx(wilson(6, 9))
+    # char_match of the failures that gave a value, bins of 0.1 (the last one, [0.9, 1.0],
+    # closed); 1 - 7/10 = 0.30000000000000004 and 1 - 3/10 land in the bins of 0.3 and 0.7
+    assert f.char_match_hist == [1, 1, 1, 1, 0, 1, 0, 1, 0, 1]
+    assert f.n_fail_with_char_match == 7
+    assert "silent_many" not in f.index and "silent_rate" not in f.index
+
+
+def test_reliable_length_interval_deterministic_and_brackets_point():
+    # nested failing slots: (0, 0) from 4096, (0, 1) from 8192, (0, 2) from 16384, every slot
+    # from 32768 -> 25, 24, 23, 22 of 25 correct: the 90 % rule stops at 16384, point 8192
+    first = {(0, 0): 4096, (0, 1): 8192, (0, 2): 16384}
+    df = frame([("C1", F16, "S1")],
+               wrong=lambda combo, kv, sc, n, d, r: n >= first.get((d, r), 32768))
+    point = reliable_length(dict(df.groupby("length")["correct"].mean()))
+    assert point == 8192
+    lo, hi = reliable_length_interval(df)
+    assert (lo, hi) == reliable_length_interval(df)              # fixed seed: repeatable
+    assert lo <= point <= hi and (lo, hi) == (2048, 16384)
+    # the registered resampling: draws of the slots (slot order) from default_rng(SEED),
+    # per-length rates of the drawn slots, the 90 % rule over all shorter lengths, then the
+    # 2.5th / 97.5th percentile lengths (inverted CDF: lengths of the grid; 0 = none)
+    slots = sorted(set(zip(df.depth_idx, df.rep)))
+    idx = np.random.default_rng(SEED).integers(0, len(slots), size=(2000, len(slots)))
+    ok = {(n, d, r): c for n, d, r, c in zip(df.length, df.depth_idx, df.rep, df.correct)}
+    found = [reliable_length({n: np.mean([ok[(n, *slots[i])] for i in draw]) for n in LENGTHS}) or 0
+             for draw in idx]
+    expected = np.percentile(found, [2.5, 97.5], method="inverted_cdf")
+    assert reliable_length_interval(df, reps=2000) == tuple(int(x) or None for x in expected)
+    # no spread; nothing reliable; an unmeasured length stops every resample like the point
+    assert reliable_length_interval(frame([("C1", F16, "S1")])) == (129024, 129024)
+    assert reliable_length_interval(frame([("C1", F16, "S1")], wrong=lambda *k: True)) == (None, None)
+    no_top = frame([("C1", F16, "S1")], skip=lambda combo, kv, sc, n, d, r: n == 129024)
+    assert reliable_length_interval(no_top) == (98304, 98304)
+    assert reliable_length_interval(df.iloc[0:0]) == (None, None)
+    with pytest.raises(ValueError):
+        reliable_length_interval(frame([("C1", F16, "S1"), ("C1", Q4, "S1")]))   # two curves
+
+
+def test_h3_sensitivity_uses_f16_both_correct_quads():
+    # the hash is harder at baseline: f16 S3 fails from 98304; q4 S3 fails from 65536, q4 S3c
+    # from 98304. Registered H3: x = +1 at 65536, -1 at 98304 and 129024 (only the phrase can
+    # still drop there): slot sums -1, "the phrase drops more", significant
+    def wrong(combo, kv, sc, n, d, r):
+        if kv == F16:
+            return sc == "S3" and n >= 98304
+        return n >= (65536 if sc == "S3" else 98304)
+    quads = [("C1", kv, sc) for kv in (F16, Q4) for sc in ("S3", "S3c")]
+    df = frame(quads, wrong)
+    reg = confirmatory_tests(df).set_index("hypothesis").loc["H3"].to_dict()
+    assert reg["diff"] == pytest.approx(-25 / 200) and not reg["direction_ok"]
+    s = h3_sensitivity(df, registered=reg)
+    assert s["name"] == "H3 sensitivity" and s["exploratory"] is True and s["source"] == "measured"
+    # only the quads where f16-f16 got both right (2048 .. 65536): q4_0-q4_0 S3 vs S3c
+    assert (s["n_quads_complete"], s["n_quads"]) == (200, 150)
+    assert s["n_excluded_f16_not_both_correct"] == 50
+    assert (s["b"], s["c"], s["n_slots"]) == (0, 25, 25)
+    assert (s["rate_a"], s["rate_b"]) == (pytest.approx(125 / 150), 1.0)
+    assert s["diff"] == pytest.approx(-25 / 150) and s["p"] == pytest.approx(2 / 2 ** 25)
+    assert (s["diff_ci_low"], s["diff_ci_high"]) == slot_bootstrap_ci([-1] * 25, [6] * 25)
+    assert s["direction_ok"] and s["significant"]
+    assert s["registered"] == {"direction_ok": False, "significant": True,
+                               "verdict": "not supported"}
+    assert s["scale_dependent"] is True
+    # the hash alone drops, f16 at the ceiling: both analyses agree
+    agree = frame(quads, wrong=lambda combo, kv, sc, n, d, r: kv == Q4 and sc == "S3" and n >= 65536)
+    reg = confirmatory_tests(agree).set_index("hypothesis").loc["H3"].to_dict()
+    s = h3_sensitivity(agree, registered=reg)
+    assert s["n_quads"] == 200 and s["scale_dependent"] is False
+    assert h3_sensitivity(agree)["scale_dependent"] is None        # nothing to compare with
+    # the same-ctx rule of H3: all four trials at one server ctx
+    moved = frame(quads, wrong, ctx=lambda combo, kv, sc, n, d, r: (
+        100352 if (kv, sc, n) == (Q4, "S3c", 2048) else 131072))
+    s = h3_sensitivity(moved)
+    assert (s["n_quads_complete"], s["dropped_ctx_mismatch"]) == (175, 25)
+    assert s["ctx_mismatch_lengths"] == [2048]
+
+
+def test_8bit_equivalence_margin():
+    assert EQUIVALENCE_MARGIN == 0.05
+    assert equivalence_verdict(0.04) == "equivalent_within_5pp"
+    assert equivalence_verdict(0.06) == "undetermined"
+    assert equivalence_verdict(0.05) == "undetermined"            # strictly below the margin
+    assert equivalence_verdict(math.nan) == "undetermined"
+    conds = [("C1", kv, sc) for kv in (F16, Q8) for sc in BASIC]
+    same = eight_bit_equivalence(frame(conds))
+    assert (same["n_pairs"], same["diff"]) == (600, 0)
+    assert (same["diff_ci_low"], same["diff_ci_high"]) == (0, 0)
+    assert same["verdict"] == "equivalent_within_5pp" and same["margin"] == 0.05
+    # q8 fails in the five depth-0 slots from 32768, all three scenarios: f16 - q8 = 60 / 600
+    worse = eight_bit_equivalence(frame(
+        conds, wrong=lambda combo, kv, sc, n, d, r: kv == Q8 and d == 0 and n >= 32768))
+    assert worse["diff"] == pytest.approx(0.1)
+    slot_sums = [12] * 5 + [0] * 20                          # slots in order: depth 0 first
+    assert (worse["diff_ci_low"], worse["diff_ci_high"]) == slot_bootstrap_ci(slot_sums, [24] * 25)
+    assert worse["diff_ci_high"] >= 0.05 and worse["verdict"] == "undetermined"
+    assert worse["cond_a"] == "C1 f16-f16 S1+S2+S3" and worse["cond_b"] == "C1 q8_0-q8_0 S1+S2+S3"
+    assert worse["exploratory"] is True and worse["source"] == "measured"
+    assert eight_bit_equivalence(frame(conds[:3])) is None           # no 8-bit trials
+
+
+def test_h8_gemma_more_sensitive():
+    from memcliff.analysis import _curve_sections
+
+    # first failing length of every slot (none: all right)
+    first = {("C1", Q4): 65536, ("C3", F16): 65536, ("C3", Q4, "S1"): 8192,
+             ("C3", Q4, "S2"): 65536, ("C3", Q4, "S3"): 2048}
+
+    def wrong(combo, kv, sc, n, d, r):
+        start = first.get((combo, kv, sc), first.get((combo, kv)))
+        return start is not None and n >= start
+    df = frame([(c, kv, sc) for c in ("C1", "C3") for kv in (F16, Q4) for sc in BASIC], wrong)
+    h8 = {r["scenario"]: r for r in _curve_sections(df, success_table(df), set())["h8"]}
+    assert sorted(h8) == list(BASIC)
+    s1 = h8["S1"]
+    assert (s1["c1_reliable_f16"], s1["c1_reliable_q4"]) == (129024, 32768)
+    assert (s1["c3_reliable_f16"], s1["c3_reliable_q4"]) == (32768, 4096)
+    assert s1["c1_ratio_q4_over_f16"] == pytest.approx(32768 / 129024)
+    assert s1["c3_ratio_q4_over_f16"] == pytest.approx(0.125)
+    assert s1["gemma_more_sensitive"] is True
+    assert (s1["c1_onset_length"], s1["c3_onset_length"]) == (65536, 8192)
+    assert h8["S2"]["c3_ratio_q4_over_f16"] == 1.0 and h8["S2"]["gemma_more_sensitive"] is False
+    # Gemma q4 fails at the shortest length: no reliable length, no ratio, no direction
+    assert h8["S3"]["c3_reliable_q4"] is None and h8["S3"]["gemma_more_sensitive"] is None
+    assert all(r["kv"] == Q4 and r["exploratory"] and r["source"] == "measured" for r in h8.values())
+
+
+def test_h1_judged_curves_present_or_not():
+    from memcliff.analysis import _curve_sections
+
+    df = frame([("C1", F16, "S3"), ("C1", F16, "S1")],
+               wrong=lambda combo, kv, sc, n, d, r: sc == "S1" and n >= 8192)
+    cs = _curve_sections(df, success_table(df), set())
+    judged = cs["h1_judged"]
+    assert [(c["kv"], c["scenario"], c["measured"], c["cliff"]) for c in judged["curves"]] == [
+        (F16, "S3", True, False), (Q4, "S3", False, None)]
+    assert (judged["n_curves"], judged["n_measured"], judged["n_with_cliff"]) == (2, 1, 0)
+    assert judged["cliff_observed"] is False
+    assert (cs["h1_all"]["n_curves"], cs["h1_all"]["n_with_cliff"]) == (2, 1)   # the S1 curve
+    none = _curve_sections(df.iloc[0:0], success_table(df.iloc[0:0]), set())["h1_judged"]
+    assert none["n_measured"] == 0 and none["cliff_observed"] is None
 
 
 # ---------------------------------------------------------------- memory
@@ -692,6 +851,21 @@ def test_h6_uses_peak():
     assert h6_ratio(pts, Q4, 34816) == pytest.approx(2744 / 2944)
     with pytest.raises(ValueError):          # q4's long request ran out of memory at 67584
         h6_ratio(pts, Q4, 67584)
+
+
+def test_h6_needs_ratio_below_09():
+    from memcliff.analysis import _memory_sections
+
+    assert H6_SUPPORT_BELOW == 0.9
+    # f16 KV cache 4096 MiB: theoretical savings q4 2944, q8 1920, K only 1472 MiB
+    pts = [mp(F16, 32768, 9096, kv_mib=4096), mp(Q4, 32768, 9096 - 2797),
+           mp(Q8, 32768, 9096 - 1728), mp(KONLY, 32768, 9096 - 1251)]
+    judge = {j["kv"]: j for j in _memory_sections(pts, {}, {})["h6"]["judgement"]}
+    assert judge[Q4]["ratio"] == pytest.approx(2797 / 2944)       # 0.95: below 1, not below 0.9
+    assert judge[Q8]["ratio"] == 0.9                               # the bound itself
+    assert judge[KONLY]["ratio"] == pytest.approx(1251 / 1472)     # 0.85
+    assert {kv: j["supported"] for kv, j in judge.items()} == {Q4: False, Q8: False, KONLY: True}
+    assert all("below_one" not in j for j in judge.values())
 
 
 def test_reproducibility_identical_output_share():
@@ -1102,12 +1276,16 @@ def test_analyze_run_confirmatory_and_descriptives(full_run, tmp_path):
     assert (f16["length"], f16["censored"], f16["stop_reason"]) == (98304, True, "oom")
     assert rel[(Q4, "S1", 0.9)]["length"] == 32768
     assert {t for (_, _, t) in rel} == {0.8, 0.9, 0.95}
+    # every slot alike: each resample gives the point (f16 stops at its out-of-memory length)
+    assert (f16["reliable_lo"], f16["reliable_hi"]) == (98304, 98304)
+    q4_s1 = rel[(Q4, "S1", 0.9)]
+    assert (q4_s1["reliable_lo"], q4_s1["reliable_hi"]) == (32768, 32768)
 
     cliffs = {(c["kv"], c["scenario"]): c for c in s["cliffs"]}
     q4 = cliffs[(Q4, "S1")]
     assert (q4["from_length"], q4["to_length"], q4["length_ratio"]) == (32768, 65536, 2.0)
     assert cliffs[(F16, "S1")]["cliff"] is False
-    assert s["h1"]["cliff_observed"] is True and s["h1"]["exploratory"] is False
+    assert s["h1_judged"]["cliff_observed"] is True and s["h1_judged"]["exploratory"] is False
 
     onset = {(o["kv"], o["scenario"]): o for o in s["onset_lengths"]}
     assert onset[(Q4, "S1")]["onset_length"] == 65536 and onset[(Q4, "S1")]["exploratory"]
@@ -1126,14 +1304,15 @@ def test_analyze_run_memory_numbers(full_run, tmp_path):
 
     h5 = {(r["kv"], r["scenario"], r["gpu_gib"], r["reserve_gib"]): r for r in s["h5"]}
     q4 = h5[(Q4, "S1", 8, 1.0)]
-    assert q4["usable_length"] == 32768 and q4["verdict_vs_f16"] == "gain"
+    assert q4["usable_length"] == 32768 and q4["gap"] == 53248 - 32768
     assert q4["reliable_length"] == {"value": 32768, "censored": False, "source": "measured"}
     assert q4["source"] == "computed"
     assert h5[(F16, "S1", 8, 1.0)]["usable_length"] == 14336
 
     judge = {(j["kv"]): j for j in s["h6"]["judgement"]}
     assert judge[Q4]["ctx"] == 65536                          # largest ctx where both are ok
-    assert judge[Q4]["ratio"] == pytest.approx(5688 / 5888) and judge[Q4]["below_one"] is True
+    # 0.966: below 1, but not below the registered 0.9
+    assert judge[Q4]["ratio"] == pytest.approx(5688 / 5888) and judge[Q4]["supported"] is False
     ratios = {(r["kv"], r["ctx"]): r for r in s["h6"]["ratios"]}
     assert ratios[(Q4, 32768)]["ratio"] == pytest.approx(2744 / 2944)
     assert all(r["source"] == "computed" for r in ratios.values())
@@ -1144,17 +1323,42 @@ def test_fit_and_h5_rows_flag_extrapolation(full_run, tmp_path, capsys):
     s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
     fit = {(f["kv"], f["gpu_gib"], f["reserve_gib"]): f for f in s["fit_lengths"]}
     # f16 has ok points at 32768 and 65536 only, q4 from 32768 up to 131072
-    assert [fit[(F16, g, 1.0)]["extrapolated"] for g in (8, 12, 24)] == [True, False, True]
-    assert [fit[(Q4, g, 1.0)]["extrapolated"] for g in (8, 12, 24)] == [False, False, False]
+    assert [fit[(F16, g, 1.0)]["extrapolated"] for g in (8, 12, 16)] == [True, False, True]
+    assert [fit[(Q4, g, 1.0)]["extrapolated"] for g in (8, 12, 16)] == [False, False, False]
     h5 = {(r["kv"], r["scenario"], r["gpu_gib"], r["reserve_gib"]): r for r in s["h5"]}
-    assert h5[(F16, "S2", 8, 1.0)]["extrapolated"] is True
-    assert h5[(Q4, "S2", 8, 1.0)]["extrapolated"] is False
+    assert h5[(F16, "S3", 8, 1.0)]["extrapolated"] is True
+    assert h5[(Q4, "S3", 8, 1.0)]["extrapolated"] is False
     assert main(["analyze", "--run-id", "run1", "--results-dir", str(results),
                  "--tasks-dir", str(tasks_dir), "--out", str(tmp_path / "a")]) == 0
     out = capsys.readouterr().out
     assert ("C1 f16-f16: 8 GiB 14336 (외삽 / extrapolated), 12 GiB 47104, "
-            "24 GiB 129024 (외삽 / extrapolated)") in out
-    assert "C1 q4_0-q4_0: 8 GiB 53248, 12 GiB 129024, 24 GiB 129024\n" in out
+            "16 GiB 79872 (외삽 / extrapolated)") in out
+    assert "C1 q4_0-q4_0: 8 GiB 53248, 12 GiB 129024, 16 GiB 129024\n" in out
+
+
+def test_h5_sizes_and_gap(full_run, tmp_path):
+    results, tasks_dir = full_run
+    assert GPU_SIZES_GIB == (8, 12, 16)              # 24 GiB cannot be measured on 16 GB cards
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    assert s["parameters"]["gpu_sizes_gib"] == [8, 12, 16]
+    h5 = {(r["kv"], r["scenario"], r["gpu_gib"], r["reserve_gib"]): r for r in s["h5"]}
+    assert {sc for _, sc, _, _ in h5} == {"S1", "S3"}            # S1 and S3, each
+    assert {g for _, _, g, _ in h5} == {8, 12, 16}
+    assert all("verdict_vs_f16" not in r and "verdict_uncertain" not in r for r in h5.values())
+    # gap = fit_doc_length - reliable_length, with f16-f16's gap alongside
+    q4, f16 = h5[(Q4, "S1", 8, 1.0)], h5[(F16, "S1", 8, 1.0)]
+    assert (q4["fit_doc_length"], q4["reliable_length"]["value"]) == (53248, 32768)
+    assert (f16["fit_doc_length"], f16["reliable_length"]["value"]) == (14336, 98304)
+    assert (q4["gap"], f16["gap"]) == (20480, -83968)
+    # f16 stops at its out-of-memory length: its reliable length is a lower bound, the gap an
+    # upper bound
+    assert f16["gap_censored"] is True and q4["gap_censored"] is False
+    assert (q4["gap_f16"], q4["gap_f16_censored"]) == (-83968, True)
+    assert (f16["gap_f16"], f16["gap_f16_censored"]) == (None, None)
+    q4, f16 = h5[(Q4, "S3", 16, 1.0)], h5[(F16, "S3", 16, 1.0)]
+    assert (q4["fit_doc_length"], q4["gap"], q4["gap_f16"]) == (129024, 96256, -18432)
+    assert (f16["fit_doc_length"], f16["extrapolated"], f16["gap"]) == (79872, True, -18432)
+    assert all(r["source"] == "computed" and r["exploratory"] for r in h5.values())
 
 
 def test_analysis_lists_long_request_oom(full_run, tmp_path, capsys):
@@ -1352,6 +1556,9 @@ def test_analyze_run_reproducibility_failure_shapes_and_data(full_run, tmp_path)
     s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
     rep = s["reproducibility"]
     assert (rep["n"], rep["same"]) == (225, 224) and rep["rate"] == pytest.approx(224 / 225)
+    assert [(c["kv"], c["n"], c["same"]) for c in rep["by_condition"]] == [(F16, 105, 105),
+                                                                          (Q4, 120, 119)]
+    assert s["split_invariance"] is None                  # no rerun_1gpu folder
 
     shapes = {(f["kv"], f["scenario"]): f for f in s["failure_shapes"]}
     k = shapes[(KONLY, "S3")]
@@ -1363,6 +1570,108 @@ def test_analyze_run_reproducibility_failure_shapes_and_data(full_run, tmp_path)
     assert data["oom_cells"] == [{"combo": "C1", "kv": F16, "length": 129024, "shared_gpu": False,
                                   "source": "measured"}]
     assert s["versions"]["registered_commit"] == "c0ffee" and s["versions"]["flags"] == []
+
+
+def test_split_invariance_rate(full_run, tmp_path):
+    a = pd.DataFrame({"trial": ["t1", "t2", "t3", "t4"], "combo": ["C1"] * 4,
+                      "kv": [Q4, Q4, F16, F16], "output": ["x", "y", "z", "w"]})
+    b = pd.DataFrame({"trial": ["t1", "t2", "t3", "t9"], "combo": ["C1"] * 4,
+                      "kv": [Q4, Q4, F16, F16], "output": ["x", "Y", "z", "w"]})
+    si = split_invariance(a, b)
+    assert (si["n"], si["same"]) == (3, 2) and si["rate"] == pytest.approx(2 / 3)
+    assert [(r["kv"], r["n"], r["same"], r["rate"]) for r in si["by_condition"]] == [
+        (F16, 1, 1, 1.0), (Q4, 2, 1, 0.5)]
+    # design 12-C: q4_0-q4_0 of rep 0 again on one GPU (rerun_1gpu); two outputs differ from
+    # the pair's (phase 1) outputs
+    results, tasks_dir = full_run
+    files = json.loads((tasks_dir / MODEL / "manifest.json").read_text())
+    differ = {("S2", 2048, 1), ("S3", 98304, 4)}
+    out = lambda sc, n, d, r: ("The value is unclear." if (sc, n, d) in differ
+                               else WRONG[sc] if n >= 65536 else ANSWERS[sc])
+    jd = write_job(results / "run1", "rerun_1gpu", grid(Q4, BASIC, reps=(0,), output=out),
+                   [status(Q4, phase="rerun_1gpu")], phase2_files(files))
+    _set_gpus(jd, [0], [V100])
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    split = s["split_invariance"]
+    assert (split["n"], split["same"]) == (120, 118) and split["rate"] == pytest.approx(118 / 120)
+    assert split["by_condition"] == [{"combo": "C1", "kv": Q4, "n": 120, "same": 118,
+                                      "rate": pytest.approx(118 / 120), "source": "measured"}]
+    assert (split["n_rerun_valid"], split["n_rerun_invalid"], split["n_rerun_reduced_ctx"]) == (
+        120, 0, 0)
+    assert split["exploratory"] is True and split["source"] == "measured"
+    rep = s["reproducibility"]                     # the pair's own rerun only
+    assert (rep["n"], rep["same"]) == (225, 224)
+    assert s["versions"]["flags"] == []            # one GPU by design: not flagged
+    assert "rerun_1gpu" in {j["job"] for j in s["versions"]["jobs"]}
+    assert numbers_without_source(s) == []
+    assert s["data"]["totals"]["n_valid"] == 700 + 800 + 800 + 1800    # phase data only
+
+
+def test_h1_judged_on_s3_curves(full_run, tmp_path, capsys):
+    results, tasks_dir = full_run
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    assert "h1" not in s
+    judged = s["h1_judged"]
+    assert [(c["combo"], c["kv"], c["scenario"]) for c in judged["curves"]] == [
+        ("C1", F16, "S3"), ("C1", Q4, "S3")]
+    f16, q4 = judged["curves"]
+    assert f16["measured"] and f16["cliff"] is False and f16["not_judged_pairs"] == [[98304, 129024]]
+    assert q4["cliff"] is True
+    assert (q4["from_length"], q4["to_length"], q4["length_ratio"]) == (32768, 65536, 2.0)
+    assert (judged["n_curves"], judged["n_measured"], judged["n_with_cliff"]) == (2, 2, 1)
+    assert judged["cliff_observed"] is True and judged["exploratory"] is False
+    assert "grid" in judged["definition"]
+    # the other C1 curves are counted: q4 S1, S2, S3, S3c and K only S3 of 21
+    every = s["h1_all"]
+    assert (every["n_curves"], every["n_with_cliff"]) == (21, 5)
+    assert sorted(every["with_cliff"]) == ["C1 q4_0-f16 S3", "C1 q4_0-q4_0 S1", "C1 q4_0-q4_0 S2",
+                                           "C1 q4_0-q4_0 S3", "C1 q4_0-q4_0 S3c"]
+    assert every["exploratory"] is False and every["source"] == "measured"
+    assert main(["analyze", "--run-id", "run1", "--results-dir", str(results),
+                 "--tasks-dir", str(tasks_dir), "--out", str(tmp_path / "a")]) == 0
+    printed = capsys.readouterr().out
+    assert "H1 (judged on C1 S3 f16-f16 and q4_0-q4_0): cliff in 1 of 2 measured" in printed
+    assert "q4_0-q4_0 32768 -> 65536" in printed
+    assert "cliff in 5 of 21 C1 curves" in printed
+
+
+def test_h7_no_threshold_verdict(full_run, tmp_path):
+    from memcliff import analysis
+
+    results, tasks_dir = full_run
+    assert not hasattr(analysis, "SILENT_FAILURE_LEVEL")
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    assert "silent_failure_level" not in s["parameters"]
+    assert all("silent_many" not in r for r in s["h7"] + s["failure_shapes"])
+    [c1] = s["h7"]
+    # C1 failures: q4 S1 refusals (75) and S3c refusals (50), q4 S2 and S3 other values (150),
+    # K only S3 one character wrong (100)
+    assert c1["n_fail"] == 375
+    assert (c1["n_refusal"], c1["n_partial"], c1["n_wrong_value"]) == (125, 100, 150)
+    assert c1["wrong_value_rate"] == pytest.approx(150 / 375)
+    assert (c1["partial_ci_low"], c1["partial_ci_high"]) == pytest.approx(wilson(100, 375))
+    assert c1["exploratory"] is True and c1["source"] == "measured"
+
+
+def test_analyze_run_h3_sensitivity_and_8bit(full_run, tmp_path, capsys):
+    results, tasks_dir = full_run
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    sens = s["h3_sensitivity"]
+    # f16 got S3 and S3c right wherever it ran (129024 out of memory): 175 quads, as H3
+    assert (sens["n_quads_complete"], sens["n_quads"]) == (175, 175)
+    assert (sens["b"], sens["c"]) == (0, 25)              # q4 S3 wrong, S3c right at 65536
+    assert sens["direction_ok"] and sens["scale_dependent"] is False
+    assert sens["registered"]["verdict"] == "supported"
+    eight = s["eight_bit"]
+    assert (eight["n_pairs"], eight["diff"], eight["verdict"]) == (525, 0.0, "equivalent_within_5pp")
+    assert s["parameters"]["equivalence_margin"] == 0.05
+    assert s["parameters"]["h6_support_below"] == 0.9
+    assert numbers_without_source(s) == []
+    assert main(["analyze", "--run-id", "run1", "--results-dir", str(results),
+                 "--tasks-dir", str(tasks_dir), "--out", str(tmp_path / "a")]) == 0
+    printed = capsys.readouterr().out
+    assert "H3 sensitivity (exploratory" in printed and "scale dependent: no" in printed
+    assert "8-bit (exploratory): f16-f16 - q8_0-q8_0" in printed and "equivalent_within_5pp" in printed
 
 
 def test_analyze_run_every_number_has_a_source(full_run, tmp_path):

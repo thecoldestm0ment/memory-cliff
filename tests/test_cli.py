@@ -874,6 +874,43 @@ def test_rerun_subset_is_240_trials(monkeypatch, tmp_path):
     assert job.out_dir == Path("results") / "r7" / "rerun"
 
 
+@pytest.mark.parametrize("gpus, kv, folder", [("0", "q4_0-q4_0", "rerun_1gpu"),
+                                              ("0,1", "f16-f16", "rerun")])
+def test_rerun_single_gpu_folder(monkeypatch, tmp_path, gpus, kv, folder):
+    # design 12-C: the q4_0-q4_0 half of the reproducibility run goes to one GPU (compared
+    # with the pair's trials), the f16-f16 half to the pair as before
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    _gpus_visible(monkeypatch, 4)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["rerun-subset", "--kvs", kv, "--gpus", gpus, "--run-id", "r7"]) == 0
+    [(combo, label, capture, job)] = seen
+    assert (combo, label, capture) == ("C1", kv, False) and len(job.cells) == 120
+    assert {c[0] for c in job.cells} == {S1, S2, S3} and {c[3] for c in job.cells} == {0}
+    assert job.out_dir == Path("results") / "r7" / folder and job.phase == folder
+    assert job.gpus == tuple(int(g) for g in gpus.split(","))
+    # a kv_mismatch line in the other folder is seen by the run's other commands
+    assert cli.JOB_NAME_RE.fullmatch(folder)
+
+
+def test_rerun_subset_kvs_must_be_c1_conditions(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["rerun-subset", "--kvs", "f16-f16,q5_1-q5_1"]) == 2 and seen == []
+    assert "q5_1-q5_1 is not one of their KV conditions" in capsys.readouterr().err
+    assert not (tmp_path / "results").exists()
+
+
+def test_run_has_no_phase_6(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["run", "--phase", "6"]) == 2 and seen == []
+    assert "invalid choice" in capsys.readouterr().err
+
+
 def test_rerun_subset_needs_preregistration(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: False)
     assert main(["rerun-subset"]) != 0
@@ -1048,7 +1085,8 @@ def test_gen_tasks_s6_needs_log_file(gen_env, tmp_path, capsys):
 
 
 def test_model_scenarios_follow_phases():
-    assert cli._model_scenarios("llama31-8b-q4km") == (S1, S2, S3, S3C, Scenario.S4, Scenario.S6)
+    # S4 is in no phase since design 12-C: gen-tasks no longer builds it
+    assert cli._model_scenarios("llama31-8b-q4km") == (S1, S2, S3, S3C, Scenario.S6)
     assert cli._model_scenarios("llama31-8b-q8") == (S1, S2, S3)
     assert cli._model_scenarios("gemma3-12b-q4km") == (S1, S2, S3)
 

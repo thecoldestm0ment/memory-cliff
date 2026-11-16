@@ -2,11 +2,18 @@
 
 `analyze_run` reads results/<run_id>/ (and re-measure runs), scores every answer with
 memcliff.scoring against the task files, and writes summary.json plus CSV tables:
-success rates with Wilson intervals, reliable lengths (80/90/95 %), cliffs (H1,
-descriptive), onset lengths (per-length exact McNemar, with the Agresti-Min interval of each
-one-length difference), the three confirmatory tests (C1 H2/H3/H4, Holm, alpha 0.05),
-exploratory comparisons, failure shapes (H4, H7), fit lengths for small GPUs (H5), H6 memory
-ratios, speeds, answer-probability margins and reproducibility.
+success rates with Wilson intervals, reliable lengths (80/90/95 %, each with a slot
+bootstrap interval, reliable_lo / reliable_hi), cliffs (H1: judged on the curves H1_JUDGED,
+C1 S3 f16-f16 and q4_0-q4_0, and counted over every C1 curve), onset lengths (per-length
+exact McNemar, with the Agresti-Min interval of each one-length difference), the three
+confirmatory tests (C1 H2/H3/H4, Holm, alpha 0.05), the H3 sensitivity analysis, the 8-bit
+equivalence rule, exploratory comparisons, failure shapes (H4: refusal + wrong_value against
+partial and the char_match histogram; H7 as a distribution only), fit lengths for small GPUs
+(H5: the gap between fit and reliable length), H6 memory ratios (supported below
+H6_SUPPORT_BELOW), H8 (is Gemma more sensitive to q4_0-q4_0?), speeds, answer-probability
+margins, reproducibility (rerun: the pair again) and split invariance (rerun_1gpu: one GPU
+against the pair). The additions of design 12-C are descriptive or exploratory; the
+confirmatory tests and their method are those of 12-B.
 
 Pooled paired tests (preregistration 4-1, design 12-B): the same answer is reused at every
 length and a slot reads the same text at every length, so pairs are not independent. The
@@ -22,7 +29,7 @@ Data rules (preregistration section 6):
 - a trial with several records (request failures are retried): the last line counts;
 - records with valid == false are left out of every rate and counted per condition;
 - the unit of kv_mismatch exclusion and replacement is (combo, kv, job folder): a
-  "kv_mismatch" status line in experiment job folder J (phase<N> or rerun) of a run
+  "kv_mismatch" status line in experiment job folder J (phase<N>, rerun or rerun_1gpu) of a run
   excludes that condition's records and status lines of J only; its data in the run's
   other job folders is kept (a mismatch in the final rerun does not touch phase data).
   If a later re-measure run holds the same job folder J for that condition without
@@ -96,18 +103,33 @@ Z95 = 1.96
 MAIN_THRESHOLD = 0.9
 THRESHOLDS = (0.8, 0.9, 0.95)
 CLIFF_DROP = 0.5
-SILENT_FAILURE_LEVEL = 0.5       # H7: "many silent failures" above this share
 EVALUABLE_SHARE = 0.5            # a confirmatory test needs this share of its registered units
 BOOTSTRAP_REPS = 10_000          # slot bootstrap resamples (seed config.SEED)
+EQUIVALENCE_MARGIN = 0.05        # 8-bit: f16 - q8 interval below this -> equivalent (12-C)
+EQUIVALENT, UNDETERMINED = "equivalent_within_5pp", "undetermined"
+H6_SUPPORT_BELOW = 0.9           # H6 supported only for a ratio below this (12-C)
+CHAR_MATCH_BINS = 10             # failure shapes: char_match histogram, bins of 0.1
 SLOT_COLS = ("depth_idx", "rep")  # the unit of the pooled paired tests
 MCNEMAR_REFERENCE = "reference only (pairs treated as independent)"
 # Characters of one trial are correlated, so this interval is far narrower than a real 95 % CI.
 CHAR_CI_METHOD = "wilson over pooled characters (S3c: answer words); not independent; descriptive"
+RELIABLE_CI_METHOD = ("slot bootstrap: resamples of the slots (bootstrap_reps, seed "
+                      "bootstrap_seed), the reliable length of each, 2.5th / 97.5th percentile "
+                      "lengths (inverted CDF); null = none (below the threshold at the shortest)")
 RESERVES_GIB = (RESERVE_RANGE_GIB[0], RESERVE_GIB, RESERVE_RANGE_GIB[1])
 BASELINE_KV = "f16-f16"
+Q4_KV = "q4_0-q4_0"
 KV_TYPE_RATIO = {"f16": 1.0, "q8_0": 8.5 / 16, "q4_0": 4.5 / 16}
 BASIC_SCENARIOS = ("S1", "S2", "S3")
 H1_SCENARIOS = ("S1", "S2", "S3", "S3c")
+# design 12-C: H1 is judged on these two curves; every C1 curve of H1_SCENARIOS is counted
+H1_JUDGED = (("C1", BASELINE_KV, "S3"), ("C1", Q4_KV, "S3"))
+H1_DEFINITION = ("a fall of the success rate by >= 0.5 between neighbouring lengths of this grid "
+                 "(each length 2x the one before, 98304 -> 129024 1.31x): a cliff at the "
+                 "resolution of this grid")
+H5_SCENARIOS = ("S1", "S3")      # H5 uses the reliable length of each (12-C)
+H8_STATEMENT = ("Gemma is more sensitive to compression: its q4_0-q4_0 / f16-f16 reliable-length "
+                "ratio is smaller than Llama's (C3 vs C1)")
 MEASURED, COMPUTED = "measured", "computed"
 
 MANIFEST = "manifest.json"
@@ -115,8 +137,12 @@ JOB_META = "job_meta.json"
 STATUS_FILE = "status.jsonl"
 MEMORY_DIR = "memory"
 LOCK_FILE = ".lock"     # memcliff.cli: the lock a command holds on its job folder
-# experiment job folders; any other folder (dry_run*, copy_check, placement_*) is not read
-JOB_KINDS = {"phase": re.compile(r"phase(\d+)"), "rerun": re.compile(r"rerun")}
+# experiment job folders (rerun: rerun-subset on the pair; rerun_1gpu: on one GPU, design
+# 12-C); any other folder (dry_run*, copy_check, placement_*) is not read
+JOB_KINDS = {"phase": re.compile(r"phase(\d+)"), "rerun": re.compile(r"rerun"),
+             "rerun_1gpu": re.compile(r"rerun_1gpu")}
+RERUN_KINDS = ("rerun", "rerun_1gpu")
+SINGLE_GPU_KINDS = ("rerun_1gpu",)  # run on one GPU by design: not flagged by versions()
 TRIAL_COLS = ("combo", "kv", "scenario", "length", "depth_idx", "rep")
 _EPS = 1e-9
 
@@ -212,11 +238,12 @@ def _unit(d: Mapping) -> Unit:
 
 
 def _job_scenarios(job: str) -> set[str]:
-    """Scenarios a job folder runs by design: its phase's (config.PHASES), S1-S3 for rerun."""
+    """Scenarios a job folder runs by design: its phase's (config.PHASES), S1-S3 for rerun
+    and rerun_1gpu."""
     m = JOB_KINDS["phase"].fullmatch(job)
     if m:
         return {sc.value for p in PHASES if p.number == int(m.group(1)) for sc in p.scenarios}
-    return set(BASIC_SCENARIOS) if JOB_KINDS["rerun"].fullmatch(job) else set()
+    return set(BASIC_SCENARIOS) if _job_kind(job) in RERUN_KINDS else set()
 
 
 def _char_units(scenario: str, answer: str) -> int | None:
@@ -307,7 +334,8 @@ class _Run:
 
 @dataclass
 class Loaded:
-    """One kind of job folders ("phase" or "rerun") of a primary run and its re-measure runs."""
+    """One kind of job folders ("phase", "rerun" or "rerun_1gpu") of a primary run and its
+    re-measure runs."""
     df: pd.DataFrame            # valid records only, scored
     df_all: pd.DataFrame        # last record per trial of the used conditions, invalid included
     oom: set                    # out-of-memory cells (combo, kv, length)
@@ -517,8 +545,8 @@ class _RunSet:
         commit (the primary run's phase1/job_meta.json); differences are flagged, not errors.
         Each job also shows its GPUs (job_meta "gpus", "gpu_names"); experiment jobs whose
         GPU count or GPU model differ are flagged (the GPU numbers may differ: two pairs run
-        side by side; memory curves run on one GPU by design). (Task files are checked
-        strictly when loading.)"""
+        side by side; memory curves and rerun_1gpu run on one GPU by design and are not
+        compared). (Task files are checked strictly when loading.)"""
         primary = self.runs[0]
         registered = ((primary.metas.get("phase1") or {}).get("repo") or {}).get("commit")
         flags, jobs = [], []
@@ -544,7 +572,7 @@ class _RunSet:
                 if dirty:
                     flags.append(f"{run.run_id}/{name}: run with uncommitted changes (repo.dirty)")
                 servers.setdefault(version, []).append(f"{run.run_id}/{name}")
-                if name in run.metas:
+                if name in run.metas and _job_kind(name) not in SINGLE_GPU_KINDS:
                     setup = (len(gpus) if isinstance(gpus, list) else None,
                              json.dumps(gpu_names, ensure_ascii=False))
                     gpu_setups.setdefault(setup, []).append(f"{run.run_id}/{name}")
@@ -709,9 +737,9 @@ def _oom_from_lines(lines: Iterable[dict], df: pd.DataFrame | None = None) -> se
 
 # ---------------------------------------------------------------- public loading API
 def load_all(run_dirs: Sequence[Path], tasks_dir: Path, kind: str = "phase") -> Loaded:
-    """Load `kind` job folders ("phase" = phase<N>, "rerun") of run_dirs[0] (the primary
-    run, results/<run_id>) and run_dirs[1:] (re-measure runs, in order) under the data
-    rules of the module docstring."""
+    """Load `kind` job folders ("phase" = phase<N>, "rerun", "rerun_1gpu") of run_dirs[0]
+    (the primary run, results/<run_id>) and run_dirs[1:] (re-measure runs, in order) under
+    the data rules of the module docstring."""
     return _RunSet(run_dirs, tasks_dir).load(kind)
 
 
@@ -854,6 +882,62 @@ def reliable_length(rates: Mapping[int, float | None], threshold: float = MAIN_T
     """The last length, walking up from the shortest, at which it and every shorter
     length have rate >= threshold; None if the shortest is already below."""
     return reliable_detail(rates, threshold)["length"]
+
+
+def _slot_resamples(df_curve: pd.DataFrame, reps: int = BOOTSTRAP_REPS,
+                    seed: int = SEED) -> tuple[np.ndarray, np.ndarray]:
+    """(successes, trials), each of shape (reps, len(LENGTHS)): per resample and length, the
+    sums over the slots drawn. Each resample draws as many slots (depth_idx, rep) as the
+    curve has, with replacement, from np.random.default_rng(seed) (one (reps, slots)
+    integers call, slots in slot order, as slot_bootstrap_ci)."""
+    if df_curve.duplicated(["length", *SLOT_COLS]).any():
+        raise ValueError("a curve has one trial per (length, depth_idx, rep): pass the valid "
+                         "trials of one (combo, kv, scenario)")
+    slots = sorted(set(zip(*(df_curve[c].astype(int) for c in SLOT_COLS))))
+    row = {s: i for i, s in enumerate(slots)}
+    col = {n: j for j, n in enumerate(LENGTHS)}
+    succ = np.zeros((len(slots), len(LENGTHS)))
+    tried = np.zeros_like(succ)
+    for d, r, n, ok in zip(df_curve["depth_idx"], df_curve["rep"], df_curve["length"],
+                           df_curve["correct"]):
+        i, j = row[(int(d), int(r))], col[int(n)]
+        succ[i, j] += bool(ok)
+        tried[i, j] += 1
+    idx = np.random.default_rng(seed).integers(0, len(slots), size=(reps, len(slots)))
+    # how often each resample drew each slot, so the sums are one matrix product each
+    drawn = np.bincount((np.arange(reps)[:, None] * len(slots) + idx).ravel(),
+                        minlength=reps * len(slots)).reshape(reps, len(slots)).astype(float)
+    return drawn @ succ, drawn @ tried
+
+
+def _resampled_interval(succ: np.ndarray, tried: np.ndarray,
+                        threshold: float) -> tuple[int | None, int | None]:
+    """2.5th / 97.5th percentile (inverted CDF) of the reliable lengths of the resamples
+    (reliable_detail's walk: a length passes with trials and rate >= threshold; the walk
+    stops at the first that does not, so a length without trials, out of memory or not
+    measured, stops it as it stops the point estimate); None for "none"."""
+    passed = (tried > 0) & (succ >= (threshold - _EPS) * tried)
+    walked = np.logical_and.accumulate(passed, axis=1).sum(axis=1)    # lengths passed in a row
+    found = np.where(walked > 0, np.asarray(LENGTHS)[np.maximum(walked - 1, 0)], 0)
+    lo, hi = np.percentile(found, [2.5, 97.5], method="inverted_cdf")
+    return int(lo) or None, int(hi) or None
+
+
+def reliable_length_interval(df_curve: pd.DataFrame, reps: int = BOOTSTRAP_REPS, seed: int = SEED,
+                             threshold: float = MAIN_THRESHOLD) -> tuple[int | None, int | None]:
+    """Slot bootstrap interval of the reliable length of one curve (design 12-C): df_curve
+    holds the valid trials of one (combo, kv, scenario) (columns length, depth_idx, rep,
+    correct; several trials per (length, slot): ValueError). Each of `reps` resamples draws
+    the curve's slots (depth_idx, rep) with replacement from np.random.default_rng(seed),
+    recomputes every length's rate from the drawn slots' trials (successes / trials) and the
+    reliable length from those rates (the walk of reliable_detail over LENGTHS). Returns
+    (lo, hi), the 2.5th and 97.5th percentile lengths (inverted CDF, so lengths of the
+    grid); None where that is "none" (below the threshold at the shortest length); (None,
+    None) without trials. Like any percentile interval it usually, not necessarily,
+    contains the point estimate."""
+    if not len(df_curve):
+        return None, None
+    return _resampled_interval(*_slot_resamples(df_curve, reps, seed), threshold)
 
 
 def find_cliff(rates: Mapping[int, float | None], drop: float = CLIFF_DROP) -> tuple[int, int] | None:
@@ -1197,19 +1281,13 @@ _QUAD_KEY = ["length", "depth_idx", "rep"]
 _QUAD_SIDES = ("x_base", "x_test", "y_base", "y_test")
 
 
-def run_interaction(df: pd.DataFrame, cmp: InteractionComparison, oom: set | None = None,
-                    lengths: Sequence[int] = LENGTHS) -> dict:
-    """The interaction test of `cmp`, pooled over `lengths`, with its grid accounting.
-
-    A quad is the four valid trials (scen_x, scen_y) x (kv_base, kv_test) of one (length,
-    depth_idx, rep), all at the same server ctx when df has a ctx column. Per quad
-    x = (x_base - x_test) - (y_base - y_test); p: exact sign-flip test over the slot sums of
-    x (a slot sums its quads over the lengths); diff: mean x (= drop_x - drop_y, the drops
-    being the mean success losses from kv_base to kv_test) with the slot bootstrap 95 %
-    interval. Accounting: n_expected = len(lengths) x 25 quads, n_quads used, the dropped
-    ones split into different ctx, out-of-memory cells (kv_base or kv_test at that length)
-    and the rest (invalid or missing trials)."""
-    oom = oom or set()
+def _quads(df: pd.DataFrame, cmp: InteractionComparison,
+           lengths: Sequence[int]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(quads, ctx_mismatch) of `cmp` over `lengths`: one row per (length, depth_idx, rep)
+    with the four valid trials (scen_x, scen_y) x (kv_base, kv_test), columns <col>_<side>
+    (col: correct, and ctx / reduced_ctx when df has them; side: _QUAD_SIDES). When df has a
+    ctx column, quads whose four trials did not all run at one server ctx (or lack ctx)
+    are moved to ctx_mismatch."""
     has_ctx, has_red = "ctx" in df.columns, "reduced_ctx" in df.columns
     cols = ["correct", *(["ctx"] if has_ctx else []), *(["reduced_ctx"] if has_red else [])]
     q = None
@@ -1226,6 +1304,24 @@ def run_interaction(df: pd.DataFrame, cmp: InteractionComparison, oom: set | Non
     if has_ctx and len(q):
         same = _same_ctx(q, [f"ctx_{s}" for s in _QUAD_SIDES])
         q, mismatch = q[same], q[~same]
+    return q, mismatch
+
+
+def run_interaction(df: pd.DataFrame, cmp: InteractionComparison, oom: set | None = None,
+                    lengths: Sequence[int] = LENGTHS) -> dict:
+    """The interaction test of `cmp`, pooled over `lengths`, with its grid accounting.
+
+    A quad is the four valid trials (scen_x, scen_y) x (kv_base, kv_test) of one (length,
+    depth_idx, rep), all at the same server ctx when df has a ctx column. Per quad
+    x = (x_base - x_test) - (y_base - y_test); p: exact sign-flip test over the slot sums of
+    x (a slot sums its quads over the lengths); diff: mean x (= drop_x - drop_y, the drops
+    being the mean success losses from kv_base to kv_test) with the slot bootstrap 95 %
+    interval. Accounting: n_expected = len(lengths) x 25 quads, n_quads used, the dropped
+    ones split into different ctx, out-of-memory cells (kv_base or kv_test at that length)
+    and the rest (invalid or missing trials)."""
+    oom = oom or set()
+    has_red = "reduced_ctx" in df.columns
+    q, mismatch = _quads(df, cmp, lengths)
     v = {s: q[f"correct_{s}"].astype(int) for s in _QUAD_SIDES}
     drop_x, drop_y = v["x_base"] - v["x_test"], v["y_base"] - v["y_test"]
     x = drop_x - drop_y
@@ -1293,6 +1389,94 @@ def confirmatory_tests(df: pd.DataFrame, oom: set | None = None) -> pd.DataFrame
     return pd.DataFrame(_confirmatory_rows(df, oom))
 
 
+def h3_sensitivity(df: pd.DataFrame, registered: Mapping | None = None,
+                   lengths: Sequence[int] = LENGTHS) -> dict:
+    """Exploratory sensitivity analysis of H3 (design 12-C, "H3 sensitivity"): the hash is
+    harder than the phrase already without compression, so a larger drop may only mean it
+    starts nearer its threshold. Of the registered H3 quads (CONFIRMATORY's interaction:
+    C1, S3 and S3c under f16-f16 and q4_0-q4_0, one (length, depth_idx, rep), all four
+    trials valid and at one server ctx) only those where f16-f16 got both S3 and S3c right
+    are kept, and there q4_0-q4_0's S3 (a) is compared with its S3c (b): per quad the
+    success difference S3 - S3c, the exact sign-flip p over its slot sums and the slot
+    bootstrap interval of the mean difference, as for the confirmatory tests; b / c = quads
+    where only S3 / only S3c was right. (In these quads the registered x equals S3c - S3.)
+    Expected direction, as H3: the hash succeeds less often. significant: p < ALPHA,
+    uncorrected. With `registered` (the H3 row of the confirmatory tests), scale_dependent
+    is True when the two disagree in direction or in significance (registered: Holm p <
+    ALPHA), False when they agree, None when the registered test is missing or not
+    evaluable or no quad is kept here."""
+    cmp = next(c for c in CONFIRMATORY if c.name == "H3")
+    q, mismatch = _quads(df, cmp, lengths)
+    kept = q[q["correct_x_base"].astype(bool) & q["correct_y_base"].astype(bool)]
+    a, b_side = kept["correct_x_test"].astype(int), kept["correct_y_test"].astype(int)
+    diff = a - b_side
+    n = len(kept)
+    slot = _slot_test(kept, diff)
+    b, c = int(((a == 1) & (b_side == 0)).sum()), int(((a == 0) & (b_side == 1)).sum())
+    direction_ok = bool(n > 0 and np.sign(int(diff.sum())) == -1)
+    significant = bool(n > 0 and slot["p"] < ALPHA)
+    reg = scale_dependent = None
+    if registered is not None:
+        evaluable = bool(registered.get("evaluable"))
+        reg = {"direction_ok": bool(registered["direction_ok"]) if evaluable else None,
+               "significant": bool(registered["p_holm"] < ALPHA) if evaluable else None,
+               "verdict": registered.get("verdict")}
+        if evaluable and n > 0:
+            scale_dependent = (reg["direction_ok"] != direction_ok
+                               or reg["significant"] != significant)
+    return {"name": "H3 sensitivity",
+            "description": f"{cmp.combo} {cmp.kv_test}: {cmp.scen_x} (hash) vs {cmp.scen_y} "
+                           f"(phrase) on the H3 quads where {cmp.kv_base} got both right; "
+                           "expected: the hash succeeds less often",
+            "cond_a": _label(_cond(cmp.combo, cmp.kv_test, cmp.scen_x)),
+            "cond_b": _label(_cond(cmp.combo, cmp.kv_test, cmp.scen_y)),
+            "paired_by": list(_QUAD_KEY),
+            "n_quads_complete": len(q), "n_quads": n,
+            "n_excluded_f16_not_both_correct": len(q) - n,
+            "dropped_ctx_mismatch": len(mismatch),
+            "ctx_mismatch_lengths": _mismatch_lengths(mismatch), "n_slots": slot["n_slots"],
+            "b": b, "c": c, "rate_a": float(a.mean()) if n else math.nan,
+            "rate_b": float(b_side.mean()) if n else math.nan,
+            "diff": (b - c) / n if n else math.nan,
+            "diff_ci_low": slot["diff_ci_low"], "diff_ci_high": slot["diff_ci_high"],
+            "p": slot["p"], "expected_direction": "a_fewer_successes",
+            "direction_ok": direction_ok, "significant": significant, "registered": reg,
+            "scale_dependent": scale_dependent, "source": MEASURED, "exploratory": True}
+
+
+EIGHT_BIT = Comparison("8-bit equivalence", _cond("C1", BASELINE_KV, BASIC_SCENARIOS),
+                       _cond("C1", "q8_0-q8_0", BASIC_SCENARIOS), +1,
+                       "C1 f16-f16 vs q8_0-q8_0, S1+S2+S3 pooled over all lengths, paired by "
+                       "(scenario, length, depth, rep): diff = f16 - q8 with the slot bootstrap "
+                       "95 % interval")
+
+
+def equivalence_verdict(ci_high: float, margin: float = EQUIVALENCE_MARGIN) -> str:
+    """Design 12-C, 8-bit rule: "equivalent_within_5pp" when the upper end of the 95 %
+    interval of the success-rate difference f16 - q8 is below `margin` (q8 is at most that
+    much worse), else "undetermined" (also without an interval)."""
+    return EQUIVALENT if not _missing(ci_high) and ci_high < margin else UNDETERMINED
+
+
+def eight_bit_equivalence(df: pd.DataFrame, oom: set | None = None) -> dict | None:
+    """The 8-bit rule of design 12-C (exploratory): C1 f16-f16 vs q8_0-q8_0, S1+S2+S3
+    pooled over all lengths, as run_comparison pairs them (same ctx rule, slot bootstrap
+    interval of diff = rate f16 - rate q8), and verdict = equivalence_verdict of the upper
+    end of that interval. None when C1 has no f16-f16 or no q8_0-q8_0 trial of S1-S3."""
+    have = set(zip(df["combo"], df["kv"], df["scenario"])) if len(df) else set()
+    if not all(any(("C1", kv, sc) in have for sc in BASIC_SCENARIOS)
+               for kv in (BASELINE_KV, "q8_0-q8_0")):
+        return None
+    r = run_comparison(df, EIGHT_BIT, oom)
+    keep = ("name", "description", "cond_a", "cond_b", "paired_by", "n_expected", "n_pairs",
+            "n_slots", "n_dropped", "dropped_oom", "dropped_ctx_mismatch",
+            "ctx_mismatch_lengths", "dropped_invalid_or_missing", "n_reduced_ctx_pairs", "b",
+            "c", "rate_a", "rate_b", "diff", "diff_ci_low", "diff_ci_high")
+    return {**{k: r[k] for k in keep}, "margin": EQUIVALENCE_MARGIN,
+            "verdict": equivalence_verdict(r["diff_ci_high"]), "source": MEASURED,
+            "exploratory": True}
+
+
 def exploratory_comparisons(df: pd.DataFrame) -> list[Comparison]:
     """Uncorrected comparisons of preregistration 4-1/4-2 that have data on both sides:
     each KV condition vs f16-f16 per scenario and pooled over S1-S3 (H2 per scenario, the
@@ -1348,29 +1532,45 @@ def exploratory_tests(df: pd.DataFrame, oom: set | None = None) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------- failure shapes, speed, probabilities
+def _char_match_hist(values: Iterable[float]) -> list[int]:
+    """Counts of char_match values in CHAR_MATCH_BINS equal bins over [0, 1]: bin i holds
+    i/10 <= v < (i+1)/10, the last one also 1.0. A value a rounding error below an edge
+    (1 - 3/10 may come out as 0.6999...) counts in the bin above it."""
+    counts = [0] * CHAR_MATCH_BINS
+    for v in values:
+        i = math.floor(float(v) * CHAR_MATCH_BINS + _EPS)
+        counts[min(CHAR_MATCH_BINS - 1, max(0, i))] += 1
+    return counts
+
+
 def failure_shapes(df: pd.DataFrame) -> pd.DataFrame:
-    """Per (combo, kv, scenario), among failed trials: refusal / partial / wrong_value counts,
-    refusal, partial and silent (partial + wrong_value, H7) shares with Wilson intervals,
-    matched distractors, mean char_match, and the character-level match rate (matched
-    characters / answer characters over failures with an extracted value; answer words for
-    S3c) with a Wilson interval that treats characters as independent: descriptive only,
-    labelled in every row by char_ci_method (CHAR_CI_METHOD)."""
+    """Per (combo, kv, scenario), among failed trials: refusal / partial / wrong_value counts
+    and shares with Wilson intervals (the failure-shape distribution; H7 is described by it
+    alone, design 12-C), the H4 grouping of design 12-C, "not found or another value"
+    (refusal + wrong_value: n_not_found, not_found_rate) against "a few characters wrong"
+    (partial), matched distractors, mean char_match, char_match_hist (the char_match of the
+    n_fail_with_char_match failures that gave a value, CHAR_MATCH_BINS bins of 0.1: [0, 0.1),
+    ..., [0.9, 1.0]), and the character-level match rate (matched characters / answer
+    characters over failures with an extracted value; answer words for S3c) with a Wilson
+    interval that treats characters as independent: descriptive only, labelled in every row
+    by char_ci_method (CHAR_CI_METHOD)."""
     rows = []
     for (combo, kv, sc), part in df.groupby(["combo", "kv", "scenario"], sort=True):
         fail = part[~part["correct"].astype(bool)]
         nf = len(fail)
         counts = {k: int((fail["failure"] == k).sum()) for k in ("refusal", "partial", "wrong_value")}
+        counts["not_found"] = counts["refusal"] + counts["wrong_value"]
         row = {"combo": combo, "kv": kv, "scenario": sc, "n": len(part), "n_fail": nf,
                "n_refusal": counts["refusal"], "n_partial": counts["partial"],
-               "n_wrong_value": counts["wrong_value"],
+               "n_wrong_value": counts["wrong_value"], "n_not_found": counts["not_found"],
                "n_matched_distractor": int(fail["matched_distractor"].astype(bool).sum())
                if "matched_distractor" in fail else 0}
-        for name, k in (("refusal", counts["refusal"]), ("partial", counts["partial"]),
-                        ("silent", counts["partial"] + counts["wrong_value"])):
-            rate, lo, hi = _rate_cols(k, nf)
+        for name in ("refusal", "partial", "wrong_value", "not_found"):
+            rate, lo, hi = _rate_cols(counts[name], nf)
             row.update({f"{name}_rate": rate, f"{name}_ci_low": lo, f"{name}_ci_high": hi})
-        row["silent_many"] = bool(nf > 0 and row["silent_rate"] > SILENT_FAILURE_LEVEL)
         cm = pd.to_numeric(fail["char_match"], errors="coerce")
+        row["n_fail_with_char_match"] = int(cm.notna().sum())
+        row["char_match_hist"] = _char_match_hist(cm.dropna())
         units = pd.to_numeric(fail["char_units"], errors="coerce") if "char_units" in fail else cm * np.nan
         ok = cm.notna() & units.notna()
         matched = int(sum(round(a * u) for a, u in zip(cm[ok], units[ok])))
@@ -1527,15 +1727,25 @@ def h6_ratio(points: Sequence[MemPoint], kv_label: str, ctx: int) -> float:
 
 # ---------------------------------------------------------------- reproducibility
 def _reproducibility_detail(original: pd.DataFrame, rerun: pd.DataFrame) -> dict:
+    """Trials in both frames (same trial key): n, same (identical outputs), rate,
+    correct_agreement (when both have correct) and by_condition (per (combo, kv) of the
+    original, when it has those columns)."""
     cols = ["trial", "output"] + (["correct"] if "correct" in original and "correct" in rerun else [])
-    m = original[cols].merge(rerun[cols], on="trial", suffixes=("_o", "_r"))
+    keys = [c for c in ("combo", "kv") if c in original]
+    m = original[cols + keys].merge(rerun[cols], on="trial", suffixes=("_o", "_r"))
     out_o = m["output_o"].fillna("").astype(str)
     out_r = m["output_r"].fillna("").astype(str)
-    same = int((out_o == out_r).sum())
+    same_out = out_o == out_r
+    same = int(same_out.sum())
     detail = {"n": len(m), "same": same, "rate": same / len(m) if len(m) else math.nan}
     if "correct_o" in m:
         agree = int((m["correct_o"].astype(bool) == m["correct_r"].astype(bool)).sum())
         detail["correct_agreement"] = agree / len(m) if len(m) else math.nan
+    if len(keys) == 2:
+        detail["by_condition"] = [
+            {"combo": combo, "kv": kv, "n": len(g), "same": int(g.sum()), "rate": float(g.mean()),
+             "source": MEASURED}
+            for (combo, kv), g in same_out.groupby([m["combo"], m["kv"]], sort=True)]
     return detail
 
 
@@ -1545,6 +1755,14 @@ def reproducibility(original: pd.DataFrame, rerun: pd.DataFrame) -> float:
     if d["n"] == 0:
         raise ValueError("no trial is in both frames")
     return d["rate"]
+
+
+def split_invariance(original: pd.DataFrame, single: pd.DataFrame) -> dict:
+    """Design 12-C: of the trials run again on one GPU (rerun_1gpu, `single`) that are also
+    in `original` (the phase trials, run on the GPU pair; same trial key, valid in both),
+    the share whose output is identical character for character: n, same, rate,
+    correct_agreement and by_condition (n, same, rate per (combo, kv))."""
+    return _reproducibility_detail(original, single)
 
 
 # ---------------------------------------------------------------- whole run
@@ -1586,15 +1804,79 @@ def _oom_lengths(oom: set, combo: str, kv: str) -> set:
     return {n for c, k, n in oom if (c, k) == (combo, kv)}
 
 
+def _h1_sections(cliffs: list[dict]) -> tuple[dict, dict]:
+    """(h1_judged, h1_all), design 12-C. h1_judged: the cliff rows of the H1_JUDGED curves
+    ("measured": false, cliff None for a curve without data), how many have a cliff and
+    cliff_observed (None when neither was measured). h1_all: how many of the C1 curves of
+    H1_SCENARIOS (every KV condition) have a cliff, and which."""
+    by_curve = {(c["combo"], c["kv"], c["scenario"]): c for c in cliffs}
+    rows = []
+    for combo, kv, sc in H1_JUDGED:
+        c = by_curve.get((combo, kv, sc))
+        rows.append({**c, "measured": True} if c is not None else
+                    {"combo": combo, "kv": kv, "scenario": sc, "measured": False, "cliff": None,
+                     "source": MEASURED, "exploratory": False})
+    measured = [r for r in rows if r["measured"]]
+    judged = {"curves": rows, "n_curves": len(rows), "n_measured": len(measured),
+              "n_with_cliff": sum(bool(r["cliff"]) for r in measured),
+              "cliff_observed": any(r["cliff"] for r in measured) if measured else None,
+              "definition": H1_DEFINITION, "source": MEASURED, "exploratory": False}
+    family = [c for c in cliffs if c["combo"] == "C1" and c["scenario"] in H1_SCENARIOS]
+    every = {"n_curves": len(family), "n_with_cliff": sum(c["cliff"] for c in family),
+             "with_cliff": [f"{c['combo']} {c['kv']} {c['scenario']}"
+                            for c in family if c["cliff"]],
+             "family": "C1, every KV condition x " + ", ".join(H1_SCENARIOS),
+             "source": MEASURED, "exploratory": False}
+    return judged, every
+
+
+def _h8_rows(details: dict, onset_of: dict) -> list[dict]:
+    """H8 (exploratory, design 12-C) per basic scenario with data: the q4_0-q4_0 / f16-f16
+    ratio of the reliable lengths (MAIN_THRESHOLD) of C1 (Llama) and C3 (Gemma) side by
+    side, and gemma_more_sensitive = C3's ratio < C1's. A ratio needs both lengths (None:
+    a length is "none" or missing); gemma_more_sensitive is None without both ratios or
+    when one of the four lengths is censored (it stopped at an out-of-memory or unmeasured
+    length, so it is only a lower bound)."""
+    rows = []
+    for sc in BASIC_SCENARIOS:
+        row = {"scenario": sc, "kv": Q4_KV, "statement": H8_STATEMENT}
+        ratios, censored, seen = {}, False, False
+        for combo in ("C1", "C3"):
+            base = details.get((combo, BASELINE_KV, sc, MAIN_THRESHOLD))
+            mine = details.get((combo, Q4_KV, sc, MAIN_THRESHOLD))
+            seen |= base is not None or mine is not None
+            censored |= any(d["censored"] for d in (base, mine) if d is not None)
+            f16, q4 = (base or {}).get("length"), (mine or {}).get("length")
+            ratios[combo] = q4 / f16 if f16 and q4 is not None else None
+            key = combo.lower()
+            row.update({f"{key}_reliable_f16": f16, f"{key}_reliable_q4": q4,
+                        f"{key}_ratio_q4_over_f16": ratios[combo],
+                        f"{key}_onset_length": onset_of.get((combo, Q4_KV, sc))})
+        if not seen:
+            continue
+        more = (None if ratios["C1"] is None or ratios["C3"] is None or censored
+                else bool(ratios["C3"] < ratios["C1"]))
+        rows.append({**row, "censored": censored, "gemma_more_sensitive": more,
+                     "source": MEASURED, "exploratory": True})
+    return rows
+
+
 def _curve_sections(df: pd.DataFrame, table: pd.DataFrame, oom: set) -> dict:
-    """Reliable lengths (80/90/95 %), their f16 ratios, cliffs and H1, onset lengths, H8."""
+    """Reliable lengths (80/90/95 %, each with its slot bootstrap interval reliable_lo /
+    reliable_hi), their f16 ratios, cliffs, H1 (h1_judged, h1_all), onset lengths, H8."""
     curve_map = curves(table)
+    groups = dict(tuple(df.groupby(["combo", "kv", "scenario"], sort=True))) if len(df) else {}
     reliable, details = [], {}
     for (combo, kv, sc), rates in curve_map.items():
+        part = groups.get((combo, kv, sc))
+        resampled = _slot_resamples(part) if part is not None and len(part) else None
         for th in THRESHOLDS:
             d = reliable_detail(rates, th, _oom_lengths(oom, combo, kv))
             details[(combo, kv, sc, th)] = d
+            lo, hi = _resampled_interval(*resampled, th) if resampled else (None, None)
             reliable.append({"combo": combo, "kv": kv, "scenario": sc, "threshold": th, **d,
+                             "reliable_lo": lo, "reliable_hi": hi,
+                             "interval_method": RELIABLE_CI_METHOD,
                              "source": MEASURED, "exploratory": _exploratory(combo, sc)})
     ratios = []
     for (combo, kv, sc) in curve_map:
@@ -1612,7 +1894,7 @@ def _curve_sections(df: pd.DataFrame, table: pd.DataFrame, oom: set) -> dict:
                        "censored": bool(base["censored"] or mine["censored"]),
                        "source": MEASURED, "exploratory": True})
     cliffs = _cliff_rows(curve_map)
-    h1_rows = [c for c in cliffs if c["combo"] == "C1" and c["scenario"] in H1_SCENARIOS]
+    h1_judged, h1_all = _h1_sections(cliffs)
     onsets = []
     for (combo, kv, sc) in curve_map:
         if kv == BASELINE_KV or (combo, BASELINE_KV, sc) not in curve_map:
@@ -1628,27 +1910,17 @@ def _curve_sections(df: pd.DataFrame, table: pd.DataFrame, oom: set) -> dict:
                        "dropped_ctx_mismatch": n_mismatch, "source": MEASURED,
                        "exploratory": True})
     onset_of = {(o["combo"], o["kv"], o["scenario"]): o["onset_length"] for o in onsets}
-    ratio_of = {(r["combo"], r["kv"], r["scenario"]): r for r in ratios}
-    h8 = [{"combo": combo, "kv": kv, "scenario": sc,
-           "reliable_f16": ratio_of[(combo, kv, sc)]["reliable_f16"],
-           "reliable_kv": ratio_of[(combo, kv, sc)]["reliable_kv"],
-           "reliable_ratio": ratio_of[(combo, kv, sc)]["ratio_f16_over_kv"],
-           "onset_length": onset_of.get((combo, kv, sc)), "source": MEASURED, "exploratory": True}
-          for kv in ("q8_0-q8_0", "q4_0-q4_0") for sc in BASIC_SCENARIOS for combo in ("C1", "C3")
-          if (combo, kv, sc) in ratio_of]
-    h1 = {"cliff_observed": any(c["cliff"] for c in h1_rows), "n_curves": len(h1_rows),
-          "n_with_cliff": sum(c["cliff"] for c in h1_rows), "curves": h1_rows,
-          "source": MEASURED, "exploratory": False}
     return {"curve_map": curve_map, "details": details, "reliable_lengths": reliable,
-            "reliable_ratios": ratios, "cliffs": cliffs, "h1": h1, "onset_lengths": onsets,
-            "h8": h8}
+            "reliable_ratios": ratios, "cliffs": cliffs, "h1_judged": h1_judged,
+            "h1_all": h1_all, "onset_lengths": onsets, "h8": _h8_rows(details, onset_of)}
 
 
 def _failure_sections(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict], list[dict]]:
-    """Failure shapes per condition and H7 silent failures per combo. The C1 K-only / V-only
-    rows on S3 are the H4 failure-shape description (preregistration 2 and 4-1: description
-    under a confirmatory hypothesis tested on S3, like H1), so they are not exploratory; the
-    rest is, K only / V only on S1 and S2 included (H7)."""
+    """Failure shapes per condition and the H7 failure-shape distribution per combo (design
+    12-C: a description only, no threshold). The C1 K-only / V-only rows on S3 are the H4
+    failure-shape description (preregistration 2 and 4-1: description under a confirmatory
+    hypothesis tested on S3, like H1), so they are not exploratory; the rest is, K only /
+    V only on S1 and S2 included (H7)."""
     shapes = failure_shapes(df)
     h4_kvs = {"q4_0-f16", "f16-q4_0"}
     shape_rows = []
@@ -1658,12 +1930,13 @@ def _failure_sections(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict], list[
     h7 = []
     for combo, part in (df.groupby("combo", sort=True) if len(df) else []):
         fail = part[~part["correct"]]
-        k = int(fail["failure"].isin(["partial", "wrong_value"]).sum())
-        rate, lo, hi = _rate_cols(k, len(fail))
-        h7.append({"combo": combo, "n_fail": len(fail), "n_silent": k, "silent_rate": rate,
-                   "ci_low": lo, "ci_high": hi,
-                   "silent_many": bool(len(fail) and rate > SILENT_FAILURE_LEVEL),
-                   "source": MEASURED, "exploratory": True})
+        row = {"combo": combo, "n_fail": len(fail)}
+        for name in ("refusal", "partial", "wrong_value"):
+            k = int((fail["failure"] == name).sum())
+            rate, lo, hi = _rate_cols(k, len(fail))
+            row.update({f"n_{name}": k, f"{name}_rate": rate, f"{name}_ci_low": lo,
+                        f"{name}_ci_high": hi})
+        h7.append({**row, "source": MEASURED, "exploratory": True})
     return shapes, shape_rows, h7
 
 
@@ -1671,7 +1944,14 @@ def _memory_sections(mem: list[MemPoint], curve_map: dict, details: dict) -> dic
     """Fit lengths for GPU_SIZES_GIB x RESERVES_GIB, the H5 table and H6 ratios. Each of
     these rows carries shared_gpu over the memory points it was computed from (_shared_any:
     true if any point had other GPU processes, null if unknown); fit and H5 rows carry
-    "extrapolated" (fit_length_detail)."""
+    "extrapolated" (fit_length_detail).
+
+    H5 (design 12-C), per curve of H5_SCENARIOS (S1 and S3, each): gap = fit_doc_length -
+    reliable_length ("none" counts as 0; positive: more fits than is read reliably),
+    gap_censored when the reliable length is censored (then the gap is an upper bound), and
+    the f16-f16 row's gap of the same combo, scenario, GPU size and reserve alongside
+    (gap_f16, gap_f16_censored; None on the f16-f16 rows). H6: judged at the largest ctx
+    where both conditions have usable points; supported iff ratio < H6_SUPPORT_BELOW."""
     by_cond: dict[Cond, list[MemPoint]] = {}
     for p in mem:
         by_cond.setdefault((p.combo_id, p.kv), []).append(p)
@@ -1696,6 +1976,8 @@ def _memory_sections(mem: list[MemPoint], curve_map: dict, details: dict) -> dic
     fit_of = {(f["combo"], f["kv"], f["gpu_gib"], f["reserve_gib"]): f for f in fits}
     h5 = []
     for (combo, kv, sc) in curve_map:
+        if sc not in H5_SCENARIOS:
+            continue
         d = details[(combo, kv, sc, MAIN_THRESHOLD)]
         for g in GPU_SIZES_GIB:
             for r in RESERVES_GIB:
@@ -1710,17 +1992,16 @@ def _memory_sections(mem: list[MemPoint], curve_map: dict, details: dict) -> dic
                                                "source": MEASURED},
                            "usable_length": min(f["doc_length"], rel or 0),
                            "usable_censored": bool(d["censored"] and f["doc_length"] > (rel or 0)),
-                           "verdict_vs_f16": None, "shared_gpu": f["shared_gpu"],
-                           "source": COMPUTED, "exploratory": True})
+                           "gap": f["doc_length"] - (rel or 0), "gap_censored": bool(d["censored"]),
+                           "gap_f16": None, "gap_f16_censored": None,
+                           "shared_gpu": f["shared_gpu"], "source": COMPUTED, "exploratory": True})
     h5_base = {(h["combo"], h["scenario"], h["gpu_gib"], h["reserve_gib"]): h
                for h in h5 if h["kv"] == BASELINE_KV}
     for h in h5:
         base = h5_base.get((h["combo"], h["scenario"], h["gpu_gib"], h["reserve_gib"]))
         if h["kv"] == BASELINE_KV or base is None:
             continue
-        a, b = h["usable_length"], base["usable_length"]
-        h["verdict_vs_f16"] = "gain" if a > b else "no_gain" if a == b else "net_loss"
-        h["verdict_uncertain"] = bool(h["usable_censored"] or base["usable_censored"])
+        h["gap_f16"], h["gap_f16_censored"] = base["gap"], base["gap_censored"]
     h6_rows, h6_judge = [], []
     ok_mem = _ok(mem)
     for combo in sorted({p.combo_id for p in ok_mem}):
@@ -1743,7 +2024,7 @@ def _memory_sections(mem: list[MemPoint], curve_map: dict, details: dict) -> dic
                 h6_rows.append(per_ctx[ctx])
             if ctxs:      # judged at the largest ctx where both are "ok"
                 top = per_ctx[max(ctxs)]
-                h6_judge.append({**top, "below_one": top["ratio"] < 1})
+                h6_judge.append({**top, "supported": bool(top["ratio"] < H6_SUPPORT_BELOW)})
     return {"fit_lengths": fits, "fit_unavailable": unavailable, "h5": h5,
             "h6": {"ratios": h6_rows, "judgement": h6_judge}}
 
@@ -1758,7 +2039,7 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
     if not any(_job_kind(j) == "phase" for j in runs.runs[0].jobs):
         raise AnalysisError(f"no phase<N> result folder in {runs.runs[0].path}")
     main = runs.load("phase")
-    rerun = runs.load("rerun")
+    rerun, single = runs.load("rerun"), runs.load("rerun_1gpu")
     df, oom = main.df, main.oom
     shared = {(c["combo"], c["kv"]): c["shared_gpu"] for c in main.report["conditions"]}
     full_n = len(DEPTHS) * REPS
@@ -1771,6 +2052,7 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
     # rows as dicts (not through a DataFrame): H3 has quads and no b / c, the others pairs
     conf_rows = [{**_jsonable(r), "source": MEASURED, "exploratory": False}
                  for r in _confirmatory_rows(df, oom)]
+    h3_sens = h3_sensitivity(df, next(r for r in conf_rows if r["hypothesis"] == "H3"))
     expl_rows = [{**r, "source": MEASURED, "exploratory": True}
                  for r in _records(exploratory_tests(df, oom))]
     shapes, shape_rows, h7 = _failure_sections(df)
@@ -1779,12 +2061,18 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
     ms = _memory_sections(mem, cs["curve_map"], cs["details"])
     flag_shared = lambda rows: [{**r, "shared_gpu": shared.get((r["combo"], r["kv"])),
                                  "source": MEASURED, "exploratory": True} for r in rows]
-    repro = None
-    if len(rerun.df_all) or rerun.status:
-        repro = {**_reproducibility_detail(df, rerun.df), "n_rerun_valid": len(rerun.df),
-                 "n_rerun_invalid": int((~rerun.df_all["valid"].astype(bool)).sum()),
-                 "kv_mismatch": rerun.report["kv_mismatch"], "source": MEASURED,
-                 "exploratory": True}
+
+    def against_phases(again: Loaded, measure) -> dict | None:
+        """Outputs of a rerun-subset folder against the phase trials; None without it.
+        n_rerun_reduced_ctx: its valid trials answered at a server ctx below CTX_SIZE (one
+        16 GB GPU may run out of memory where the pair did not)."""
+        if not (len(again.df_all) or again.status):
+            return None
+        return {**measure(df, again.df), "n_rerun_valid": len(again.df),
+                "n_rerun_invalid": int((~again.df_all["valid"].astype(bool)).sum()),
+                "n_rerun_reduced_ctx": int(again.df["reduced_ctx"].sum()) if len(again.df) else 0,
+                "kv_mismatch": again.report["kv_mismatch"], "source": MEASURED,
+                "exploratory": True}
 
     summary = {
         "run_id": run_id,
@@ -1794,12 +2082,16 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
         "parameters": {"alpha": ALPHA, "correction": "holm", "evaluable_share": EVALUABLE_SHARE,
                        "z": Z95, "thresholds": THRESHOLDS,
                        "main_threshold": MAIN_THRESHOLD, "cliff_drop": CLIFF_DROP,
-                       "silent_failure_level": SILENT_FAILURE_LEVEL, "gpu_sizes_gib": GPU_SIZES_GIB,
+                       "h1_judged_curves": [" ".join(c) for c in H1_JUDGED],
+                       "equivalence_margin": EQUIVALENCE_MARGIN,
+                       "h5_scenarios": H5_SCENARIOS, "h6_support_below": H6_SUPPORT_BELOW,
+                       "char_match_bins": CHAR_MATCH_BINS, "gpu_sizes_gib": GPU_SIZES_GIB,
                        "reserves_gib": RESERVES_GIB, "ctx_size": CTX_SIZE,
                        "ctx_headroom": CTX_HEADROOM, "lengths": LENGTHS, "depths": DEPTHS,
                        "reps": REPS, "bootstrap_reps": BOOTSTRAP_REPS, "bootstrap_seed": SEED},
         "paired_methods": {
-            "applies_to": ["confirmatory.tests", "exploratory_tests"],
+            "applies_to": ["confirmatory.tests", "exploratory_tests", "h3_sensitivity",
+                           "eight_bit"],
             "unit": "slot (depth_idx, rep), 25 slots",
             "p": "exact two-sided sign-flip test over the slot sums of the paired differences "
                  "(a slot's sum holds every pair of that slot: over lengths, and over "
@@ -1845,7 +2137,10 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
                          "n_tests": len(conf_rows),
                          "n_evaluable": sum(bool(r["evaluable"]) for r in conf_rows),
                          "source": MEASURED, "tests": conf_rows},
-        "h1": cs["h1"],
+        "h1_judged": cs["h1_judged"],
+        "h1_all": cs["h1_all"],
+        "h3_sensitivity": h3_sens,
+        "eight_bit": eight_bit_equivalence(df, oom),
         "exploratory_tests": expl_rows,
         "reliable_lengths": cs["reliable_lengths"],
         "reliable_ratios": cs["reliable_ratios"],
@@ -1871,7 +2166,8 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
         "failure_shapes": shape_rows,
         "h7": h7,
         "h8": cs["h8"],
-        "reproducibility": repro,
+        "reproducibility": against_phases(rerun, _reproducibility_detail),    # on the pair
+        "split_invariance": against_phases(single, split_invariance),        # one GPU (12-C)
     }
     summary = _jsonable(summary)
     out_dir.mkdir(parents=True, exist_ok=True)

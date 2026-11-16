@@ -10,7 +10,7 @@ class Scenario(str, Enum):
     S2 = "S2"    # 7-digit number
     S3 = "S3"    # 32-char lowercase hex hash
     S3C = "S3c"  # length-matched phrase (control for S3)
-    S4 = "S4"    # look-alike distractors
+    S4 = "S4"    # look-alike distractors (no phase runs it since design 12-C; tasks code kept)
     S6 = "S6"    # log document
 
 
@@ -60,7 +60,7 @@ SEED = 20261208
 # Memory (the memory curve's ctx sizes, MEMORY_CURVE_CTXS, follow ctx_ladder below)
 RESERVE_GIB = 1.0
 RESERVE_RANGE_GIB = (0.5, 1.5)
-GPU_SIZES_GIB = (8, 12, 24)
+GPU_SIZES_GIB = (8, 12, 16)   # design 12-C: inside the range a 16 GB card measures
 
 # KV conditions (K type first, then V type)
 BASIC_KVS: tuple[KVSpec, ...] = (
@@ -83,14 +83,14 @@ COMBOS: dict[str, Combo] = {
 
 _BASIC_SCENARIOS = (Scenario.S1, Scenario.S2, Scenario.S3)
 
-# Run order: design 6-1-1 items 1-6 (item 7, the memory curve, is not a phase)
+# Run order: design 6-1-1 items 1-5 (12-C dropped item 6, C1 x S4; item 7, the memory curve,
+# is not a phase)
 PHASES: tuple[Phase, ...] = (
     Phase(1, "C1", BASIC_KVS, _BASIC_SCENARIOS + (Scenario.S3C,)),
     Phase(2, "C1", C1_EXTRA_KVS, _BASIC_SCENARIOS),
     Phase(3, "C1", BASIC_KVS, (Scenario.S6,)),
     Phase(4, "C3", BASIC_KVS, _BASIC_SCENARIOS),
     Phase(5, "C2", BASIC_KVS, _BASIC_SCENARIOS),
-    Phase(6, "C1", BASIC_KVS, (Scenario.S4,)),
 )
 
 
