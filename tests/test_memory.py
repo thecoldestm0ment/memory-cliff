@@ -189,6 +189,27 @@ def test_gpu_peaks_per_gpu():
     assert memory.gpu_peaks([]) == {}
 
 
+def test_read_gpu_csv_counts_cut_off_rows(tmp_path):
+    # nvidia-smi stopped mid-write (GpuSampler.stop): the last row is cut off
+    good = ("# SYNTHETIC\n"
+            "2026/11/20 10:00:00.000, 0, 900, 16384, 0\n"
+            "2026/11/20 10:00:00.000, 1, 800, 16384, 0\n")
+    for cut in ("2026/11/20 10:00:00.200, 0, 91",            # fewer fields: does not parse
+                "2026/11/20 10:00:00.200, 0, 9100, 163",     # parses as an old row without GPU
+                "2026/11/20 10:0"):
+        path = tmp_path / "gpu.csv"
+        path.write_text(good + cut)
+        samples, bad = memory.read_gpu_csv(path)
+        assert bad == 1 and [(s.gpu_index, s.used_mib) for s in samples] == [(0, 900), (1, 800)]
+    with pytest.raises(ValueError):
+        parse_gpu_csv(good + "2026/11/20 10:00:00.200, 0, 91")      # parse_gpu_csv stays strict
+    # a file written before the GPU number column still reads, without bad rows
+    old = tmp_path / "old.csv"
+    old.write_text(FIXTURES.joinpath("nvidia_smi_gpu.csv").read_text())
+    samples, bad = memory.read_gpu_csv(old)
+    assert bad == 0 and len(samples) == 3 and {s.gpu_index for s in samples} == {None}
+
+
 def test_other_processes_filtered_by_selected_gpus(monkeypatch):
     # apps fixture: one foreign process on GPU uuid of index 3
     _fake_smi(monkeypatch)

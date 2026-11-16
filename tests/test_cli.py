@@ -1777,16 +1777,19 @@ def _placement_job(tmp_path, gpus=(0, 1), length=2048) -> cli.Job:
     job = _job(tmp_path, tasks, name=f"placement_C1_gpus{'-'.join(map(str, gpus))}",
                phase="placement")
     job.gpus, job.gpu_uuids = tuple(gpus), tuple(_uuid(g) for g in gpus)
+    job.ensure_meta()                     # as _run_one_condition does before any trial
     return job
 
 
-def _write_gpu_csv(path: Path, used: dict[int, list[int]], total: int = 16384) -> None:
-    """A GpuSampler file of a pair: one row per GPU per sample, `used` MiB in turn."""
+def _write_gpu_csv(path: Path, used: dict[int, list[int]], total: int = 16384,
+                   tail: str = "") -> None:
+    """A GpuSampler file of a pair: one row per GPU per sample, `used` MiB in turn, then
+    `tail` (e.g. a row cut off when the sampler was stopped)."""
     rows = [f"2026/11/20 10:00:{step:02d}.000, {gpu}, {values[step]}, {total}, 50"
-            for step in range(max(map(len, used.values())))
+            for step in range(max(map(len, used.values()), default=0))
             for gpu, values in used.items() if step < len(values)]
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(rows) + "\n")
+    path.write_text("".join(row + "\n" for row in rows) + tail)
 
 
 def _write_placement_answers(job: cli.Job, kv: KVSpec, invalid=()) -> None:
@@ -1853,10 +1856,46 @@ def test_placement_report_needs_valid_trials_and_readings(tmp_path, monkeypatch)
     assert any("kv_mismatch" in p for p in report["problems"])
 
 
-def _placement_setup(world, monkeypatch, tmp_path, peaks: dict[int, int]):
+def test_placement_report_gpu_with_only_unreadable_rows(tmp_path, monkeypatch):
+    # every row of GPU 1 is cut off or garbage: counted as bad rows; GPU 1 has no reading
+    _gpus_visible(monkeypatch, 4)
+    job = _placement_job(tmp_path)
+    _write_placement_answers(job, F16)
+    csv = job.out_dir / "gpu" / "C1_f16-f16.csv"
+    _write_gpu_csv(csv, {0: [700, 9000]},
+                   tail="2026/11/20 10:00:00.000, 1, 8\n\x00\x00garbage\n2026/11/20 10:00:01.0")
+    report = cli.placement_report(job, F16, "ok")
+    assert report["bad_rows"] == 3
+    assert report["gpu_files"] == [{"file": "C1_f16-f16.csv", "rows": 2, "bad_rows": 3}]
+    assert report["gpus"][0]["headroom_mib"] == 16384 - 9000
+    assert report["ok"] is False
+    [problem] = report["problems"]
+    assert "GPU 1" in problem and "no memory reading" in problem
+
+
+def test_placement_report_takes_gpu_names_and_uuids_from_job_meta(tmp_path, monkeypatch):
+    # after the long trials nvidia-smi is not asked again: a failure then cannot lose the report
+    _gpus_visible(monkeypatch, 4)
+    job = _placement_job(tmp_path)
+    _write_placement_answers(job, F16)
+    _write_gpu_csv(job.out_dir / "gpu" / "C1_f16-f16.csv", {0: [700, 9000], 1: [600, 9100]})
+
+    def broken(*a, **k):
+        raise subprocess.CalledProcessError(9, ["nvidia-smi"], stderr="NVIDIA-SMI has failed")
+
+    for name in ("gpu_names", "gpu_uuids", "visible_gpus", "_run_smi"):
+        monkeypatch.setattr(memory, name, broken)
+    job.gpu_uuids = ()                    # not from this invocation either: from job_meta
+    report = cli.placement_report(job, F16, "ok")
+    assert [(g["uuid"], g["name"]) for g in report["gpus"]] == [(_uuid(0), V100), (_uuid(1), V100)]
+    assert report["ok"] is True
+
+
+def _placement_setup(world, monkeypatch, tmp_path, peaks: dict[int, int], tail: str = "",
+                     **world_kw):
     """placement-check through main: 4 V100s, C2 task files at 129024 tokens, a sampler that
-    writes the idle 500 MiB and then `peaks[gpu]` for each selected GPU."""
-    w = world()
+    writes the idle 500 MiB and then `peaks[gpu]` for each selected GPU, then `tail`."""
+    w = world(**world_kw)
     _gpus_visible(monkeypatch, 4)
     monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids, indices=None: [])
     monkeypatch.setattr(cli, "probe_features", lambda b: NO_FEATS)
@@ -1868,7 +1907,7 @@ def _placement_setup(world, monkeypatch, tmp_path, peaks: dict[int, int]):
     class Sampler(_FakeSampler):
         def start(self):
             samplers.append((self.gpus, self.interval_ms))
-            _write_gpu_csv(self.out_csv, {g: [500, peaks[g]] for g in self.gpus})
+            _write_gpu_csv(self.out_csv, {g: [500, peaks[g]] for g in self.gpus}, tail=tail)
 
     monkeypatch.setattr(cli, "GpuSampler", Sampler)
     files = _job(tmp_path, [_task(S1, 2048)])
@@ -1913,6 +1952,44 @@ def test_placement_check_cli_three_trials_on_pair(world, tmp_path, monkeypatch, 
                         ).read_text())
     assert other["ok"] is False and [g["headroom_mib"] for g in other["gpus"]] == [4384, 300]
     assert w.servers[-1].port == 8091
+
+
+def test_placement_check_survives_a_cut_off_sampler_row(world, tmp_path, monkeypatch, capsys):
+    # nvidia-smi stopped mid-write: placement.json is still written; the other rows decide
+    peaks = {0: 14000, 1: 13500}
+    _, _, common = _placement_setup(world, monkeypatch, tmp_path, peaks,
+                                    tail="2026/11/20 10:00:02.000, 0, 91")
+    assert main(["placement-check", "--gpus", "0,1", *common]) == 0
+    report = json.loads((tmp_path / "results" / "run1" / "placement_C2_gpus0-1" / "placement.json"
+                         ).read_text())
+    assert report["ok"] is True and report["bad_rows"] == 1
+    assert report["gpu_files"] == [{"file": "C2_f16-f16.csv", "rows": 4, "bad_rows": 1}]
+    assert [g["peak_mib"] for g in report["gpus"]] == [14000, 13500]
+    assert "1 GPU memory row" in capsys.readouterr().err          # a warning, not a failure
+
+
+def test_placement_check_names_out_of_memory(world, tmp_path, monkeypatch, capsys):
+    # llama-server starts at 131072 but runs out of memory on the first 129024-token request
+    _, _, common = _placement_setup(world, monkeypatch, tmp_path, {0: 15000, 1: 15000},
+                                    crash_at=129024)
+    assert main(["placement-check", "--gpus", "0,1", *common]) == 1
+    report = json.loads((tmp_path / "results" / "run1" / "placement_C2_gpus0-1" / "placement.json"
+                         ).read_text())
+    assert report["status"] == "ok" and report["oom_lengths"] == [129024]
+    assert report["ok"] is False and not any(t["valid"] for t in report["trials"])
+    err = capsys.readouterr().err
+    assert "out of memory at 129024 tokens" in err and "not recorded" not in err
+
+
+def test_reversed_gpus_reach_the_server_in_that_order(world, tmp_path, monkeypatch):
+    # --gpus 1,0: CUDA numbers the visible devices in the order given, so GPU 1 is device 0
+    w = world()
+    _smi_four_v100(monkeypatch)
+    common = _small_phase_setup(monkeypatch, tmp_path)
+    assert main(["run", "--phase", "1", "--gpus", "1,0", *common]) == 0
+    assert {s.env["CUDA_VISIBLE_DEVICES"] for s in w.servers} == {f"{_uuid(1)},{_uuid(0)}"}
+    meta = json.loads((tmp_path / "results" / "run1" / "phase1" / "job_meta.json").read_text())
+    assert meta["gpus"] == [1, 0] and meta["gpu_uuids"] == [_uuid(1), _uuid(0)]
 
 
 def test_placement_check_options(monkeypatch, tmp_path):

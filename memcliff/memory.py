@@ -1,7 +1,8 @@
 """GPU memory recording (nvidia-smi) and the memory curve (design 6-4).
 
 `GpuSampler` logs GPU memory every second (placement-check: every 200 ms) while trials
-run; `gpu_peaks` sums such a log up per GPU. `measure_memory_curve` starts llama-server at
+run; `read_gpu_csv` reads such a log (counting rows cut off when the sampler stopped) and
+`gpu_peaks` sums it up per GPU. `measure_memory_curve` starts llama-server at
 several max-context sizes per KV condition and records GPU memory before/after loading
 plus the KV and compute buffer sizes from the server log (device compute buffers in
 `compute_mib`, host ones in `host_compute_mib`).
@@ -85,21 +86,45 @@ def _int_or_zero(value: str) -> int:
         return 0
 
 
+def _gpu_row(line: str) -> GpuSample:
+    """One GpuSampler CSV row; ValueError when it has neither 5 nor 4 fields or a bad index."""
+    fields = [f.strip() for f in line.rsplit(",", 4)]
+    if len(fields) == 5:
+        ts, index, used, total, util = fields
+        gpu: int | None = int(index)
+    else:
+        ts, used, total, util = fields      # ValueError for any other number of fields
+        gpu = None
+    return GpuSample(ts, _int_or_zero(used), _int_or_zero(total), _int_or_zero(util), gpu)
+
+
 def parse_gpu_csv(text: str) -> list[GpuSample]:
     """Rows of a GpuSampler CSV: "ts, index, used, total, util" (GPU_QUERY: one row per GPU
-    per sample), or "ts, used, total, util" of files written before the index column."""
-    samples = []
-    for line in _data_lines(text):
-        fields = [f.strip() for f in line.rsplit(",", 4)]
-        if len(fields) == 5:
-            ts, index, used, total, util = fields
-            gpu: int | None = int(index)
-        else:
-            ts, used, total, util = fields      # ValueError for any other number of fields
-            gpu = None
-        samples.append(GpuSample(ts, _int_or_zero(used), _int_or_zero(total), _int_or_zero(util),
-                                 gpu))
-    return samples
+    per sample), or "ts, used, total, util" of files written before the index column.
+    Strict: ValueError for a row that does not parse (read_gpu_csv counts them instead)."""
+    return [_gpu_row(line) for line in _data_lines(text)]
+
+
+def read_gpu_csv(path: Path) -> tuple[list[GpuSample], int]:
+    """(samples, number of bad rows) of a GpuSampler CSV file. A row that does not parse is
+    left out and counted, not raised: nvidia-smi stopped mid-write (GpuSampler.stop, its
+    SIGKILL fallback) leaves a cut-off last row. In a file whose rows carry the GPU number,
+    a row without it is such a cut-off row too (e.g. "ts, 0, 9100, 163")."""
+    lines = _data_lines(Path(path).read_text(encoding="utf-8", errors="replace"))
+    numbered = any(len(line.rsplit(",", 4)) == 5 for line in lines)
+    samples: list[GpuSample] = []
+    bad = 0
+    for line in lines:
+        try:
+            sample = _gpu_row(line)
+        except ValueError:
+            bad += 1
+            continue
+        if numbered and sample.gpu_index is None:
+            bad += 1
+            continue
+        samples.append(sample)
+    return samples, bad
 
 
 def gpu_peaks(samples: Sequence[GpuSample]) -> dict[int, tuple[int, int, int]]:

@@ -22,9 +22,11 @@ Commands, in the order docs/runbook.md uses them:
   placement-check  design 12-B, on each pair before the phases: --combo C2 --kv f16-f16
                 --length 129024 (the defaults: the longest condition) x S1-S3, depth 0.5,
                 rep 0 into placement_<combo>_gpus<N-M> with GPU memory every 200 ms;
-                writes placement.json (memory per GPU, speed per trial). Passes if every
-                trial is valid and every GPU kept PLACEMENT_MIN_HEADROOM_MIB free at its peak
-                (-ts 1,1 splits the layers evenly, not the memory)
+                writes placement.json (memory per GPU, speed per trial, out-of-memory
+                lengths, unreadable sampler rows as bad_rows). Passes (exit 0) only if the
+                condition's status is "ok", all three trials are valid, and every GPU has
+                memory readings and kept at least PLACEMENT_MIN_HEADROOM_MIB (1024) free at
+                its peak (-ts 1,1 splits the layers evenly, not the memory); else exit 1
   memory-curve  design 6-4 memory curve for one combo on one GPU (needs nvidia-smi)
   bundle        memcliff_<run_id>.tar.gz of results/<run_id> and tasks/*/manifest.json
   analyze       at home: score results/<run_id> (+ --remeasure-run-id runs) against tasks/ and
@@ -1095,32 +1097,49 @@ def _placement_folder(combo_id: str, gpus: Sequence[int]) -> str:
     return f"placement_{combo_id}_gpus{'-'.join(map(str, gpus))}"
 
 
-def _gpu_samples(job: Job, kv: KVSpec) -> list[GpuSample]:
+def _gpu_samples(job: Job, kv: KVSpec) -> tuple[list[GpuSample], list[dict]]:
     """Rows of every GPU memory file of the condition in the job folder, in the order they
-    were written (<combo>_<kv>.csv, then .1.csv, ...: one per run of the command)."""
+    were written (<combo>_<kv>.csv, then .1.csv, ...: one per run of the command), and per
+    file {"file", "rows", "bad_rows"}: a row cut off when the sampler stopped is left out
+    and counted (memory.read_gpu_csv), not fatal."""
     stem = f"{job.combo.id}_{kv.label}"
-    files = []
+    found = []
     for path in (job.out_dir / "gpu").glob(f"{stem}*.csv"):
         m = re.fullmatch(re.escape(stem) + r"(?:\.(\d+))?\.csv", path.name)
         if m:
-            files.append((int(m.group(1) or 0), path))
+            found.append((int(m.group(1) or 0), path))
     samples: list[GpuSample] = []
-    for _, path in sorted(files):
-        samples += memory.parse_gpu_csv(path.read_text(errors="replace"))
-    return samples
+    files = []
+    for _, path in sorted(found):
+        rows, bad = memory.read_gpu_csv(path)
+        samples += rows
+        files.append({"file": path.name, "rows": len(rows), "bad_rows": bad})
+    return samples, files
 
 
 def placement_report(job: Job, kv: KVSpec, status: str) -> dict:
     """The placement check of `job` (one KV condition; `status` is what the condition ended
     with): GPU memory per selected GPU over every run of it (first and peak reading, total,
-    headroom = total - peak), and per trial its speed, validity and correctness. "ok": the
-    condition ended "ok", every trial is valid and every GPU kept at least
+    headroom = total - peak; names and uuids from job_meta.json, so nvidia-smi is not asked
+    again after the trials), the lengths the condition's last status line records as out of
+    memory, and per trial its speed, validity and correctness. "ok": the condition ended
+    "ok", every trial is valid and every GPU has readings and kept at least
     PLACEMENT_MIN_HEADROOM_MIB free; "problems" says what is not."""
-    peaks = memory.gpu_peaks(_gpu_samples(job, kv))
-    names = dict(zip(job.gpus, _gpu_names(job.gpus)))
-    uuids = dict(zip(job.gpus, job.gpu_uuids))
+    samples, files = _gpu_samples(job, kv)
+    peaks = memory.gpu_peaks(samples)
+    meta = _read_json_file(job.out_dir / JOB_META, "job_meta",
+                           f"Move {job.out_dir} aside and run placement-check again")
+    names = dict(zip(meta.get("gpus") or [], meta.get("gpu_names") or []))
+    uuids = dict(zip(meta.get("gpus") or [], meta.get("gpu_uuids") or []))
+    lines = [r for r in _read_jsonl(job.status_path)
+             if r.get("combo") == job.combo.id and r.get("kv") == kv.label]
+    oom = sorted({int(n) for n in lines[-1].get("oom_lengths") or []}) if lines else []
     problems = [] if status == "ok" else [
         f"the condition ended with status {status!r} (see {job.status_path})"]
+    if oom:
+        problems.append(f"out of memory at {', '.join(map(str, oom))} tokens on "
+                        f"{_gpu_text(job.gpus)} (oom_lengths in {job.status_path}): llama-server "
+                        "could not process documents of that length")
     gpus = []
     for g in job.gpus:
         first, peak, total = peaks.get(g, (None, None, None))
@@ -1146,10 +1165,14 @@ def placement_report(job: Job, kv: KVSpec, status: str) -> dict:
                        "correct": valid and score(t.scenario, t.answer, rec.get("output") or "",
                                                   t.distractors).correct})
         if not valid:
-            why = rec.get("error") or ("not recorded" if not rec else rec.get("failure"))
+            if t.length in oom:
+                why = "out of memory"
+            else:
+                why = rec.get("error") or ("not recorded" if not rec else rec.get("failure"))
             problems.append(f"{t.scenario.value} trial ({t.length} tokens) is not valid: {why}")
     return {"combo": job.combo.id, "kv": kv.label, "length": max(c[1] for c in job.cells),
-            "status": status, "min_headroom_mib": PLACEMENT_MIN_HEADROOM_MIB, "gpus": gpus,
+            "status": status, "oom_lengths": oom, "min_headroom_mib": PLACEMENT_MIN_HEADROOM_MIB,
+            "gpus": gpus, "gpu_files": files, "bad_rows": sum(f["bad_rows"] for f in files),
             "trials": trials, "ok": not problems, "problems": problems, "created": _now()}
 
 
@@ -1167,6 +1190,10 @@ def cmd_placement_check(args: argparse.Namespace) -> int:
         report = placement_report(job, args.kv, status)
         out = job.out_dir / PLACEMENT_FILE
         out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    if report.get("bad_rows"):
+        _warn(f"{report['bad_rows']} GPU memory row(s) in {job.out_dir / 'gpu'} could not be "
+              "read (cut off when the sampler stopped) and were left out; placement.json counts "
+              "them as bad_rows")
     if report["gpus"]:
         _say("\nGPU memory (MiB):")
         _print_table(["gpu", "name", "total", "first", "peak", "headroom"],
