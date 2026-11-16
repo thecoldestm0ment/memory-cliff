@@ -40,7 +40,8 @@ command -v conda >/dev/null 2>&1 || die "conda not found on PATH. Load it first,
 # 1. create (or, with --update, fill) the environment
 if [ -e "$env_dir" ]; then
   [ "$update" -eq 1 ] || die "$env_dir already exists. Pass --update to install the packages
-       into it, or choose another place with --env-dir."
+       into it, or choose another place with --env-dir.
+       If a previous create failed partway, remove $env_dir and run this script again."
   echo "installing into the existing environment $env_dir"
   conda install -y -p "$env_dir" -c conda-forge --override-channels "${PACKAGES[@]}"
 else

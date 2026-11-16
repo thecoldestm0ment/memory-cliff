@@ -71,7 +71,7 @@ detect_arch() {
   out="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null)" || out=""
   cap="${out%%$'\n'*}"
   cap="${cap//[[:space:]]/}"
-  if ! [[ "$cap" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  if ! [[ "$cap" =~ ^[0-9]+\.[0-9]+$ ]]; then
     die "could not read the GPU compute capability; set CUDA_ARCHITECTURES (V100: 70)"
   fi
   CUDA_ARCHITECTURES="${cap//./}"

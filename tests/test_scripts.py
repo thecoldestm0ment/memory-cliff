@@ -29,6 +29,7 @@ def _exe(path: Path, body: str) -> Path:
 
 def _run(args: list[str], path: list[Path], env_extra: dict[str, str] | None = None,
          cwd: Path | None = None) -> subprocess.CompletedProcess:
+    _assert_hermetic(path)
     env = {"HOME": os.environ.get("HOME", "/tmp"), "PATH": os.pathsep.join(map(str, path))}
     env.update(env_extra or {})
     return subprocess.run([BASH, *args], env=env, cwd=cwd, capture_output=True, text=True,
@@ -39,9 +40,30 @@ def _out(proc: subprocess.CompletedProcess) -> str:
     return proc.stdout + proc.stderr
 
 
-def _system_dirs() -> list[Path]:
-    """Directories with coreutils, without nvidia-smi, git or a conda env's tools."""
-    return [Path("/usr/bin"), Path("/bin")]
+# Tools that the scripts (and the fake tools) run besides shell builtins. Only these are on
+# PATH, as symlinks in a temp dir: a real nvidia-smi or conda (on the GPU server the driver
+# puts nvidia-smi in /usr/bin) can never be found.
+TOOLS = ("dirname", "tr", "nproc", "head", "mkdir", "chmod", "touch")
+GUARDED = ("nvidia-smi", "conda", "git")
+
+
+def _tools(tmp_path: Path, names: tuple[str, ...] = TOOLS) -> Path:
+    d = tmp_path / "tools"
+    d.mkdir(exist_ok=True)
+    for name in names:
+        target = shutil.which(name)
+        assert target, f"{name} is needed by the tests"
+        if not (d / name).exists():
+            os.symlink(target, d / name)
+    return d
+
+
+def _assert_hermetic(path: list[Path]) -> None:
+    """Every nvidia-smi, conda or git on a test PATH must be one of our fakes (fake-<name>)."""
+    for d in path:
+        for name in GUARDED:
+            if (Path(d) / name).exists() and Path(d).name != f"fake-{name}":
+                raise AssertionError(f"test PATH is not hermetic: {Path(d) / name}")
 
 
 def _fake_repo(tmp_path: Path, conda_gcc: bool = True) -> Path:
@@ -69,7 +91,21 @@ def _fake_bin(tmp_path: Path, name: str, body: str) -> Path:
 def _print_config(tmp_path: Path, repo: Path, extra_dirs: list[Path],
                   env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return _run([str(repo / "scripts" / "build_llamacpp.sh"), "--print-config"],
-                [*extra_dirs, *_system_dirs()], env_extra)
+                [*extra_dirs, _tools(tmp_path)], env_extra)
+
+
+# --- the test PATH itself ---------------------------------------------------------------
+
+def test_test_path_is_hermetic(tmp_path):
+    tools = _tools(tmp_path)
+    assert sorted(p.name for p in tools.iterdir()) == sorted(TOOLS)
+    _assert_hermetic([tools, _fake_bin(tmp_path, "nvidia-smi", "exit 0"),
+                      _fake_bin(tmp_path, "conda", "exit 0")])
+    for name in GUARDED:                       # e.g. the driver's /usr/bin/nvidia-smi
+        system_dir = tmp_path / f"system-{name}"
+        _exe(system_dir / name, "exit 0")
+        with pytest.raises(AssertionError, match="not hermetic"):
+            _run(["-c", "true"], [tools, system_dir])
 
 
 # --- both scripts ---------------------------------------------------------------------
@@ -144,8 +180,8 @@ def test_print_config_env_arch_wins(tmp_path):
     assert "CUDA_ARCHITECTURES=70" in out and "CUDA_ARCHITECTURES=86" not in out
 
 
-@pytest.mark.parametrize("body", ["exit 0", "exit 1", 'echo "[N/A]"', 'echo ""'],
-                         ids=["empty", "fails", "not-a-number", "blank-line"])
+@pytest.mark.parametrize("body", ["exit 0", "exit 1", 'echo "[N/A]"', 'echo ""', 'echo "7"'],
+                         ids=["empty", "fails", "not-a-number", "blank-line", "no-dot"])
 def test_print_config_fails_when_nvidia_smi_gives_no_cap(tmp_path, body):
     repo = _fake_repo(tmp_path)
     smi = _fake_bin(tmp_path, "nvidia-smi", body)
@@ -160,10 +196,7 @@ def test_print_config_fails_when_nvidia_smi_gives_no_cap(tmp_path, body):
 
 def test_build_without_git_says_activate(tmp_path):
     repo = _fake_repo(tmp_path)
-    tools = tmp_path / "tools"
-    tools.mkdir()
-    for name in ("dirname", "tr", "nproc"):
-        os.symlink(shutil.which(name), tools / name)
+    tools = _tools(tmp_path, ("dirname", "tr", "nproc"))
     proc = _run([str(repo / "scripts" / "build_llamacpp.sh"), str(tmp_path / "llama.cpp")],
                 [tools], {"CUDA_ARCHITECTURES": "70"})
     out = _out(proc)
@@ -194,7 +227,7 @@ def _setup(tmp_path: Path, args: list[str], with_conda: bool = True,
            env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     dirs = [_fake_bin(tmp_path, "conda", FAKE_CONDA)] if with_conda else []
     env = {"CONDA_LOG": str(tmp_path / "conda.log"), **(env_extra or {})}
-    return _run([str(SETUP), *args], [*dirs, *_system_dirs()], env, cwd=tmp_path)
+    return _run([str(SETUP), *args], [*dirs, _tools(tmp_path)], env, cwd=tmp_path)
 
 
 def _conda_calls(tmp_path: Path) -> list[str]:
@@ -209,6 +242,7 @@ def test_setup_refuses_existing_env_without_update(tmp_path):
     out = _out(proc)
     assert proc.returncode != 0, out
     assert "--update" in out and str(env_dir) in out
+    assert "failed partway" in out and "remove" in out
     assert _conda_calls(tmp_path) == []
 
 
