@@ -1019,3 +1019,22 @@ def test_h4_grouping_and_char_match_histogram(): ...
 - 실행 순서서: 단계 배정 A 1 → 5, B 2 → 4 → 3; `rerun-subset` 두 명령; S4·단계 6 언급 삭제
 - `tests/test_docs.py`: 실행 순서서에 `--phase 6`이 없고 `rerun-subset --kvs q4_0-q4_0 --gpus 0`이 있음; 사전 분석 계획에 "부록"과 "사전 분석 계획"이 있음
 커밋 `docs: preregistered analysis plan split into core and appendix; runbook for the 12-C plan`
+
+### Task 20: 코드 평가 반영 (실험 전 필수 3개 + 권장 4개)
+
+**Spec:** 볼트 `코드 평가 (Fable, 2026-11-17).md` 2·3·5절, 사용자 결정 2026-11-17 ("모두 반영"). AI 흔적 정리(4절 표)는 실험 뒤 — 이 작업에서 하지 않는다.
+
+**Files:** `memcliff/cli.py`, `memcliff/runner.py`, `memcliff/server.py`, `memcliff/tokenizer.py`, `memcliff/memory.py`, `memcliff/config.py`, `docs/runbook.md`, `docs/preregistration.md`(부록 B의 해당 문장 + 변경 기록 한 줄), 테스트
+
+**내용:**
+1. **서버 최대 길이 사다리 끄기**: `run`·`rerun-subset`·`copy-check`·`dry-run`·`placement-check`는 `CTX_SIZE`(131072) 하나로만 시작한다. 시작 실패(OOM)나 실행 중 OOM이면 그 조건에 줄인-ctx 기록을 남기지 않고 상태 줄 `oom`으로 끝내고 다음 조건으로 간다(재개하면 다시 시도). 지금 동작(사다리)은 `--allow-reduced-ctx`를 줄 때만. `--retry-oom`의 의미를 이에 맞게 정리하거나, 사다리 전용이면 `--allow-reduced-ctx`와 함께일 때만 받는다. 메모리 곡선은 원래 ctx마다 따로 재므로 그대로. 테스트: `test_run_oom_at_full_ctx_records_nothing_and_resume_retries`, `test_allow_reduced_ctx_keeps_ladder`
+2. **커밋 비교를 경고로**: `JOB_META_KEYS`에서 `repo`를 비교 대상에서 빼고 기록만 한다(재개 시 다르면 경고 한 줄: 이전·현재 커밋). 시도 기록(stamp)과 상태 줄에 `repo_commit`(짧은 SHA, dirty 표시 포함)을 넣는다. 과제·모델·빌드·llama-server 버전·env_vars·GPU 비교는 그대로. 사전 분석 계획의 "커밋되지 않으면 실행 거부" 규칙(사전 분석 계획 파일 자체의 커밋 확인)은 그대로. 테스트: `test_resume_after_code_change_warns_and_continues`, `test_trial_records_carry_repo_commit`
+3. **프록시 우회**: 127.0.0.1 llama-server로 가는 모든 HTTP 호출(server 상태 확인, runner 요청, tokenizer, memory 곡선)이 환경의 프록시를 쓰지 않게 한다 (공용 `requests.Session`에 `trust_env = False`, 또는 호출마다 `proxies={"http": None, "https": None}`). 테스트: `test_local_calls_ignore_http_proxy` (환경에 `http_proxy`를 두고 요청 객체가 프록시 없이 나가는지)
+4. **잠금 실패**: `flock`이 `BlockingIOError` 말고 다른 `OSError`(NFS의 ENOLCK 등)를 내면 경고 한 줄 후 잠금 없이 진행. 테스트 하나
+5. **단계 1 순서**: 단계 1의 KV 조건 순서를 f16-f16 → q4_0-q4_0 → q8_0-q8_0으로 (확증 데이터 먼저). 다른 단계의 순서는 그대로
+6. **요청 시간 제한 옵션**: 조건 실행 명령에 `--request-timeout SECONDS`(기본 `REQUEST_TIMEOUT_S` 1800). job_meta에 기록하되 비교하지 않음
+7. **메모리 곡선**: nvidia-smi 읽기 실패·시간 초과는 3회 재시도(1초 간격) 후에도 실패하면 그 점을 `status "error"`로 기록하고 다음 점으로(전체 중단 없음). 같은 `--run-id`로 다시 실행하면 이미 `ok`·`oom`으로 기록된 (kv, ctx) 점은 건너뛴다(`error` 점은 다시 잰다). 테스트 2개
+8. **실행 순서서**: 셸 설정 줄에 `export no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost` 추가. V100의 Llama에서는 `--capture-fallback`이 "no line matched FALLBACK_RE"를 내는 것이 정상이라고 적기(대체 경고 줄로 FALLBACK_RE를 좁히는 단계는 C3에서 경고가 나올 때만). 결과 해석 메모: "V100에서는 K·V를 저장은 양자화 그대로, 계산은 임시 f16으로 바꿔 함". 포트를 다른 사용자가 쓰면 그 쌍의 `--port`를 다른 번호로 일관되게 바꾸기. 배치 점검에 4비트 한 줄(`placement-check --combo C1 --kv q4_0-q4_0 --gpus 0,1 --port 8090`) 추가. `--allow-reduced-ctx`는 쓰지 않는다고 적기. 0단계에 `free -g`. 줄인-ctx 멈춤 안내(예전 10번 항목)는 새 동작(oom으로 끝남 → 집으로 연락)에 맞게 고치기
+9. 사전 분석 계획 부록 B: ctx 사다리 문장을 "본 실행은 131,072 하나, 메모리 부족이면 기록 없이 멈춤"으로, 커밋 비교 문장을 "기록·경고"로. 변경 기록 한 줄(2026-11-17, 코드 평가 반영)
+
+**커밋:** `fix: no reduced-ctx data in runs, code changes warn on resume, local calls bypass proxies; runbook` (Claude 줄 없음)
