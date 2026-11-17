@@ -14,6 +14,10 @@ selected GPUs, memory readings, the sampler and the check for other processes co
 them (design 12-A: a process on another GPU does not share our pair); the memory curve
 is measured on one GPU. llama-server itself is given its GPUs by uuid (`gpu_uuids`,
 design 12-B).
+
+A memory curve resumes: run again on the same file, it measures only the points not yet
+settled (measure_memory_curve). A GPU memory reading that fails is retried; one that keeps
+failing makes that point "error", not the whole curve.
 """
 from __future__ import annotations
 
@@ -33,6 +37,7 @@ import requests
 
 from memcliff.config import MEMORY_LONG_N_PREDICT, PEAK_SAMPLE_MS, KVSpec
 from memcliff.server import (
+    LOCAL_HTTP,
     KVMismatch,
     LlamaServer,
     LogInfo,
@@ -69,8 +74,8 @@ class MemPoint:
     combo_id: str
     kv: str            # KVSpec.label
     ctx: int
-    idle_mib: int      # GPU used before starting the server
-    loaded_mib: int    # GPU used after the server is ready (= idle_mib unless status "ok")
+    idle_mib: int | None    # GPU used before starting the server (None: could not be read)
+    loaded_mib: int | None  # GPU used after the server is ready (= idle_mib unless status "ok")
     kv_mib: float      # from the server log
     compute_mib: float  # device (GPU) compute buffers from the server log
     status: str        # "ok" | "kv_mismatch" | "oom" | "error"
@@ -295,6 +300,73 @@ WARMUP_BODY = {"prompt": "Hello", "n_predict": 1, "temperature": 0.0, "cache_pro
 WARMUP_TIMEOUT_S = 600
 LOADED_READINGS = 3
 LOADED_READING_GAP_S = 0.5
+GPU_READ_RETRIES = 3          # a failed or timed-out GPU memory reading is tried again ...
+GPU_READ_RETRY_GAP_S = 1.0    # ... this long after each failure
+# a point whose last record has one of these statuses is not measured again on resume
+SETTLED = frozenset({"ok", "oom", "kv_mismatch"})
+
+
+class GpuReadError(RuntimeError):
+    """GPU memory could not be read, also after GPU_READ_RETRIES retries."""
+
+
+def _retrying(read_used: Callable[[], int], sleep: Callable[[float], None]) -> Callable[[], int]:
+    """`read_used`, tried again up to GPU_READ_RETRIES times GPU_READ_RETRY_GAP_S apart when
+    it fails (nvidia-smi error, timeout, unreadable output); then GpuReadError."""
+    def read() -> int:
+        for attempt in range(GPU_READ_RETRIES + 1):
+            if attempt:
+                sleep(GPU_READ_RETRY_GAP_S)
+            try:
+                return read_used()
+            except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as e:
+                last = e
+        raise GpuReadError(f"nvidia-smi could not read the GPU memory, also after "
+                           f"{GPU_READ_RETRIES} retries {GPU_READ_RETRY_GAP_S:g} s apart: "
+                           f"{type(last).__name__}: {last}")
+    return read
+
+
+def _settled(p: MemPoint) -> bool:
+    """A recorded point that a resumed curve keeps: it started ("ok", or "kv_mismatch",
+    which a new --run-id re-measures) or ran out of memory, and its long request, if any,
+    did not end in "error"."""
+    return p.status in SETTLED and p.long_status != "error"
+
+
+def _recorded_points(path: Path) -> list[MemPoint]:
+    """The points already in a curve file, in order. A last line without its newline (a
+    write cut off by an interruption) is removed from the file; any other line that is not a
+    point is a ValueError naming the file."""
+    if not path.exists():
+        return []
+    data = path.read_bytes()
+    if data and not data.endswith(b"\n"):
+        with path.open("r+b") as f:
+            f.truncate(data.rfind(b"\n") + 1)
+        data = data[:data.rfind(b"\n") + 1]
+    points = []
+    for i, line in enumerate(data.decode("utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            points.append(MemPoint(**json.loads(line)))
+        except (ValueError, TypeError):
+            raise ValueError(f"{path}: line {i} is not a memory point; the curve file is not "
+                             "edited by hand: send it home") from None
+    return points
+
+
+def _point_files(log_dir: Path, name: str) -> tuple[Path, Path]:
+    """(server log, GPU samples) of a point: <name>.log and <name>.gpu.csv, or <name>.<n>.*
+    with the first n that keeps the files of an earlier measurement of the point."""
+    n = 0
+    while True:
+        stem = name if n == 0 else f"{name}.{n}"
+        log, csv = log_dir / f"{stem}.log", log_dir / f"{stem}.gpu.csv"
+        if not (log.exists() or csv.exists()):
+            return log, csv
+        n += 1
 
 
 def _kv_status(info: LogInfo, kv: KVSpec) -> str:
@@ -409,21 +481,33 @@ def _shared_now(gpu_procs: Callable[[], Sequence | None] | None) -> bool | None:
 def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterable[KVSpec],
                          ctxs: Iterable[int], out_path: Path, *,
                          feats: ServerFeatures | None = None, port: int = 8090,
-                         log_dir: Path | None = None, post: Callable = requests.post,
+                         log_dir: Path | None = None, post: Callable = LOCAL_HTTP.post,
                          sleep: Callable[[float], None] = time.sleep,
                          used_mib: Callable[[], int] | None = None,
                          gpu_procs: Callable[[], Sequence | None] | None = None,
                          gpus: tuple[int, ...] = (0,),
                          uuids: Sequence[str] = (),
                          long_prompts: Mapping[int, tuple[str, int]] | None = None,
-                         sampler: Callable[[Path], ContextManager[GpuSampler]] | None = None
+                         sampler: Callable[[Path], ContextManager[GpuSampler]] | None = None,
+                         on_error: Callable[[str], None] | None = None
                          ) -> list[MemPoint]:
     """Start the server for each kv × ctx and record GPU memory; appends JSON lines to out_path.
 
     Status: "ok"; "kv_mismatch" (K/V types differ from `kv` or a fallback warning was logged,
     at startup or after warm-up — the measured MiB values are kept but describe the
-    configuration llama.cpp actually used); "oom"; "error" (start failure, unparsable log or
-    failed warm-up request — MiB values 0.0, loaded_mib = idle_mib).
+    configuration llama.cpp actually used); "oom"; "error" (start failure, unparsable log,
+    failed warm-up request, or a GPU memory reading that failed also after GPU_READ_RETRIES
+    retries GPU_READ_RETRY_GAP_S apart — MiB values 0.0, loaded_mib = idle_mib, and idle_mib
+    None when it was that reading). A failed reading ends only its point: `on_error` gets one
+    line saying which point and why, and the next point is measured.
+
+    Resume: points already in `out_path` (a file of an earlier, interrupted or failed run of
+    the same curve) are not measured again when their last record is settled (_settled:
+    status "ok", "oom" or "kv_mismatch" and a long request, if any, not "error"); the others
+    are measured and appended. A last line cut off by an interruption is removed first. A
+    re-measured point's server log and GPU samples go to <name>.<n>.log / .gpu.csv
+    (_point_files), so the earlier ones are kept. Returns one point per kv × ctx, in that
+    order: the settled point recorded before, or the one measured now.
 
     The long request (design 12-B): at a point with status "ok" whose ctx has a prompt in
     `long_prompts` (ctx -> (prompt, prompt_tokens)), after the loaded readings the sampler
@@ -459,7 +543,7 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
         raise ValueError(f"the long request's peak is read on one GPU, not on GPUs {gpus}")
     if feats is None:
         feats = probe_features(binary)
-    read_used = used_mib if used_mib is not None else (lambda: _used_mib(gpus))
+    read_used = _retrying(used_mib if used_mib is not None else (lambda: _used_mib(gpus)), sleep)
     if sampler is None:
         sampler = ((lambda path: nullcontext()) if used_mib is not None else
                    (lambda path: GpuSampler(path, interval_ms=PEAK_SAMPLE_MS, gpus=gpus)))
@@ -468,37 +552,54 @@ def measure_memory_curve(binary: Path, combo: str, model_path: Path, kvs: Iterab
     log_dir = Path(log_dir) if log_dir is not None else out_path.parent / "memory_logs"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     ctxs = tuple(ctxs)
+    last = {(p.kv, p.ctx): p for p in _recorded_points(out_path) if p.combo_id == combo}
     points: list[MemPoint] = []
     with open(out_path, "a") as out:
         for kv in kvs:
             for ctx in ctxs:
+                recorded = last.get((kv.label, ctx))
+                if recorded is not None and _settled(recorded):
+                    points.append(recorded)
+                    continue
                 shared = _shared_now(gpu_procs)
-                idle = read_used()
-                cmd = server_command(binary, model_path, kv, ctx, port, feats, gpus=gpus)
-                server = LlamaServer(cmd, log_dir / f"{combo}_{kv.label}_{ctx}.log", port,
-                                     env=env)
+                log_path, csv_path = _point_files(log_dir, f"{combo}_{kv.label}_{ctx}")
+                failed: GpuReadError | None = None
                 try:
-                    info = server.start()
-                    loaded, info, status = _warm_and_read(server, info, kv, port, post, sleep,
-                                                          read_used)
-                    long: tuple = (None, None, None, None)
-                    if status == "ok" and ctx in long_prompts:
-                        prompt, prompt_tokens = long_prompts[ctx]
-                        long = _long_request(server, kv, port, prompt, prompt_tokens, post,
-                                             read_used, sampler,
-                                             log_dir / f"{combo}_{kv.label}_{ctx}.gpu.csv",
-                                             gpus[0])
-                    point = MemPoint(combo, kv.label, ctx, idle, loaded, info.kv_mib,
-                                     info.compute_mib, status, info.host_compute_mib, shared,
-                                     *long)
-                except ServerOOM:
-                    point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "oom", 0.0, shared)
-                except (ServerStartError, LogParseError, requests.RequestException):
-                    point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "error", 0.0,
+                    idle = read_used()
+                except GpuReadError as e:       # no server is started for this point
+                    point = MemPoint(combo, kv.label, ctx, None, None, 0.0, 0.0, "error", 0.0,
                                      shared)
-                finally:
-                    server.stop()
+                    failed = e
+                else:
+                    cmd = server_command(binary, model_path, kv, ctx, port, feats, gpus=gpus)
+                    server = LlamaServer(cmd, log_path, port, env=env)
+                    try:
+                        info = server.start()
+                        loaded, info, status = _warm_and_read(server, info, kv, port, post,
+                                                              sleep, read_used)
+                        long: tuple = (None, None, None, None)
+                        if status == "ok" and ctx in long_prompts:
+                            prompt, prompt_tokens = long_prompts[ctx]
+                            long = _long_request(server, kv, port, prompt, prompt_tokens, post,
+                                                 read_used, sampler, csv_path, gpus[0])
+                        point = MemPoint(combo, kv.label, ctx, idle, loaded, info.kv_mib,
+                                         info.compute_mib, status, info.host_compute_mib,
+                                         shared, *long)
+                    except ServerOOM:
+                        point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "oom", 0.0,
+                                         shared)
+                    except (ServerStartError, LogParseError, requests.RequestException,
+                            GpuReadError) as e:
+                        point = MemPoint(combo, kv.label, ctx, idle, idle, 0.0, 0.0, "error",
+                                         0.0, shared)
+                        failed = e if isinstance(e, GpuReadError) else None
+                    finally:
+                        server.stop()
                 out.write(json.dumps(asdict(point)) + "\n")
                 out.flush()
                 points.append(point)
+                if failed is not None and on_error is not None:
+                    on_error(f"{combo} {kv.label} ctx {ctx}: {failed}; this point is recorded "
+                             "as \"error\" and the curve goes on (run the same command again "
+                             "to measure the point again)")
     return points

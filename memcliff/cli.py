@@ -37,7 +37,10 @@ Commands, in the order docs/runbook.md uses them:
                 point that starts, one real S1 task of ctx - 2048 tokens (depth 0.5, rep 0,
                 from --tasks-dir: gen-tasks first) is processed with GPU memory sampled every
                 200 ms for its peak (design 12-B). Exit 1 if a point or a long request ends
-                in "error" or "kv_mismatch" (out of memory is a result)
+                in "error" or "kv_mismatch" (out of memory is a result). The same command
+                again resumes the curve: settled points are kept, "error" points measured
+                again (memory.measure_memory_curve); job_meta_<combo>.json is compared like a
+                job folder's and records each resume under "resumes"
   bundle        memcliff_<run_id>.tar.gz of results/<run_id> and tasks/*/manifest.json
   analyze       at home: score results/<run_id> (+ --remeasure-run-id runs) against tasks/ and
                 write summary.json and CSV tables to analysis/<run_id>/ (memcliff/analysis.py)
@@ -57,41 +60,59 @@ the option selects the GPUs.
 One writer per job folder: dry-run, copy-check, run, rerun-subset and placement-check first
 check that --port is free (exit 2 before anything is written), then hold an exclusive lock
 on <job>/.lock (flock) until they end, however they end; a second command for the same
-folder (e.g. the same --phase on both pairs) exits 2 before starting any server.
+folder (e.g. the same --phase on both pairs) exits 2 before starting any server. A file
+system that cannot lock at all (flock fails with another error than "held", e.g. ENOLCK
+on NFS) gets a one-line warning and the command runs without the lock.
 
 One condition (dry-run, copy-check, run, rerun-subset, placement-check): note other
 processes on its GPUs -> sample GPU memory (when nvidia-smi exists) -> start llama-server
-down config.ctx_ladder() while it is out of memory -> check that its slot context is the
-requested ctx (else status "error", detail "n_ctx mismatch ...") and the K/V types in its
-log -> run the pending trials that fit that server, re-checking the log after the first
-answer (llama.cpp prints the CUDA K/V fallback warning only at the first kernel call)
-and at the end -> stop -> append one line to <job>/status.jsonl:
+at config.CTX_SIZE -> check that its slot context is the requested ctx (else status
+"error", detail "n_ctx mismatch ...") and the K/V types in its log -> run the pending
+trials, each request with --request-timeout seconds (default runner.REQUEST_TIMEOUT_S),
+re-checking the log after the first answer (llama.cpp prints the CUDA K/V fallback
+warning only at the first kernel call) and at the end -> stop -> append one line to
+<job>/status.jsonl:
 
   {"phase", "combo", "kv", "status": "ok"|"oom"|"kv_mismatch"|"error", "ctx_used",
-   "oom_lengths": [...], "shared_gpu", "gpus": [...], "log", "ts"}   (+ "detail" when not ok)
+   "oom_lengths": [...], "shared_gpu", "gpus": [...], "log", "repo_commit", "ts"}
+   (+ "detail" when not ok)
 
-"ok" means the trials that fit a server were run; "oom" that no server could start at
-any size. "oom_lengths" are the document lengths left unmeasured for lack of memory,
-at start or because the server died out of memory mid-run (it is then restarted one
-ladder step smaller for the trials that still fit). "ctx_used" is the size of the last
-server; every answer record carries the "ctx" of the server that produced it.
+Out of memory (llama-server does not start at CTX_SIZE, or dies out of memory during the
+run): the condition ends with status "oom" and nothing is run at a smaller ctx, so every
+trial is measured at CTX_SIZE (a reduced-ctx trial pairs with nothing measured at
+CTX_SIZE: analysis drops such pairs); the trials answered before stay recorded, and the
+next condition runs. "oom_lengths" are the document lengths left unmeasured; "ctx_used"
+is the size of the last server (None if none started). Re-running the command tries the
+condition again: without --allow-reduced-ctx an "oom" is never final.
 
-Re-running a command resumes it: recorded trials are skipped, request failures are
-retried, and the lengths in the condition's most recent "ok" line's "oom_lengths" are
-not tried again unless --retry-oom is given (their earlier result stands). A condition
-with nothing left to run is reported complete without a new line. A condition with a
-kv_mismatch line in a job folder is not run again in that folder (re-measure it in a new
---run-id); a kv_mismatch line for it in another job folder of the run only prints a
-warning before it runs (analysis excludes per job folder).
+--allow-reduced-ctx (the runbook does not use it) keeps the old ladder: start llama-server
+down config.ctx_ladder() while it is out of memory and run the pending trials that fit;
+after an out-of-memory death mid-run, restart one ladder step smaller for the trials that
+still fit. "ok" then means the trials that fit a server were run, "oom" that no server
+could start at any size, and the lengths in a condition's most recent "ok" line's
+"oom_lengths" are not tried again on resume unless --retry-oom is given (which needs
+--allow-reduced-ctx). Every answer record carries the "ctx" of the server that produced
+it and the "repo_commit" of the code that ran it.
+
+Re-running a command resumes it: recorded trials are skipped and request failures are
+retried. A condition with nothing left to run is reported complete without a new line. A
+condition with a kv_mismatch line in a job folder is not run again in that folder
+(re-measure it in a new --run-id); a kv_mismatch line for it in another job folder of the
+run only prints a warning before it runs (analysis excludes per job folder).
 
 Every job folder gets job_meta.json at its first start (task file sha256s, repo commit
 and dirty flag, `llama-server --version`, build options, model file, the names and
-values of all LLAMA_*, GGML_* and CUDA_* environment variables, and the selected GPUs:
-"gpus" numbers and "gpu_names"); resuming with any of these changed is refused, so one
-folder never mixes versions. Only the GPU numbers may differ while their count and names
-stay the same: a phase started on GPUs 0,1 may resume on 2,3. job_meta also records the
-"gpu_uuids" it was started with, which a resume does not compare. llama-server itself
-runs without any LLAMA_ARG_* variable. check, run, dry-run, copy-check, rerun-subset,
+values of all LLAMA_*, GGML_* and CUDA_* environment variables, the selected GPUs:
+"gpus" numbers and "gpu_names", and "request_timeout_s"); resuming with a different task
+file, llama-server, build, model, environment variable or GPU is refused, so one folder
+never mixes versions. Only the GPU numbers may differ while their count and names stay
+the same: a phase started on GPUs 0,1 may resume on 2,3. The repo commit is not compared
+(a `git pull` mid-phase is the only repair on the server): a different one prints one
+warning line, and every status line and answer record carries "repo_commit" (short sha,
+"-dirty" when tracked files differ from it). job_meta also records the "gpu_uuids" it was
+started with, and request_timeout_s, which a resume does not compare. llama-server itself
+runs without any LLAMA_ARG_* variable. Every HTTP call to it goes to 127.0.0.1 without the
+environment's proxy (server.LOCAL_HTTP). check, run, dry-run, copy-check, rerun-subset,
 placement-check and memory-curve refuse to start while GGML_CUDA_ENABLE_UNIFIED_MEMORY
 is set to anything but "" or "0". "shared_gpu" is true, false, or null when the GPU state
 is unknown (no nvidia-smi, or it failed); a process on a GPU the command does not use does
@@ -133,21 +154,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Sequence
 
-import requests
-
 from memcliff import memory
 from memcliff.config import (
-    COMBOS, CTX_HEADROOM, DEPTHS, LENGTHS, MEMORY_CURVE_CTXS, MEMORY_LONG_DEPTH_IDX,
+    COMBOS, CTX_HEADROOM, CTX_SIZE, DEPTHS, LENGTHS, MEMORY_CURVE_CTXS, MEMORY_LONG_DEPTH_IDX,
     MEMORY_LONG_REP, MEMORY_LONG_SCENARIO, PHASES, REPS, RESERVE_GIB, Combo, KVSpec, Scenario,
     ctx_ladder, lengths_for_ctx, trial_key,
 )
 from memcliff.haystack import load_corpus
 from memcliff.memory import GpuSample, GpuSampler, measure_memory_curve
-from memcliff.runner import RunAborted, completed_keys, record_line, run_condition
+from memcliff.runner import (
+    REQUEST_TIMEOUT_S, RunAborted, completed_keys, record_line, run_condition,
+)
 from memcliff.scoring import score
 from memcliff.server import (
-    FALLBACK_RE, CtxMismatch, KVMismatch, LlamaServer, LogParseError, ServerFeatures, ServerOOM,
-    ServerStartError, _is_oom, check_ctx, check_kv, parse_server_log, probe_features,
+    FALLBACK_RE, LOCAL_HTTP, CtxMismatch, KVMismatch, LlamaServer, LogParseError, ServerFeatures,
+    ServerOOM, ServerStartError, _is_oom, check_ctx, check_kv, parse_server_log, probe_features,
     server_command, server_env,
 )
 from memcliff.tasks import TASKS_GENERATOR, Task, build_tasks, read_tasks, write_tasks
@@ -163,9 +184,10 @@ MANIFEST = "manifest.json"
 MANIFEST_GENERATOR = "generator"   # manifest key: tasks.TASKS_GENERATOR of the files' builder
 JOB_META = "job_meta.json"
 LOCK_FILE = ".lock"     # <job>/.lock: one command writes a job folder at a time
-# job_meta.json entries that must not change while a job folder is resumed ("gpu_uuids" is
-# recorded too but not compared: a phase may resume on another pair)
-JOB_META_KEYS = ("repo", "llama_server_version", "build_options", "model", "tasks", "env_vars",
+# job_meta.json entries that must not change while a job folder is resumed. Recorded but not
+# compared: "repo" (a different commit is warned about, _repo_warning: a git pull is the only
+# repair on the server), "gpu_uuids" (a phase may resume on another pair), "request_timeout_s"
+JOB_META_KEYS = ("llama_server_version", "build_options", "model", "tasks", "env_vars",
                  "gpus", "gpu_names")
 # entries of which only a part must not change (default: all of it): "gpus" by its count,
 # so a phase can resume on another pair of the same GPU model ("gpu_names")
@@ -178,6 +200,9 @@ UNIFIED_MEMORY_VAR = "GGML_CUDA_ENABLE_UNIFIED_MEMORY"
 # commands that refuse to start while UNIFIED_MEMORY_VAR is on
 GPU_COMMANDS = frozenset({"check", "run", "dry-run", "copy-check", "rerun-subset",
                           "placement-check", "memory-curve"})
+RETRY_OOM_ALONE = (f"--retry-oom goes only with --allow-reduced-ctx: without it nothing is left "
+                   f"out as out of memory (every trial not yet recorded is tried again at ctx "
+                   f"{CTX_SIZE}), so leave --retry-oom out")
 
 # FlashAttention K/V combinations the CUDA build must contain (design 6-5)
 REQUIRED_FA_QUANTS = ("f16-f16", "q8_0-q8_0", "q4_0-q4_0", "q4_0-f16", "f16-q4_0", "q8_0-q4_0")
@@ -406,6 +431,25 @@ def _repo_state() -> dict:
             "dirty": None if status is None else bool(status)}
 
 
+def _commit_label(repo: dict | None) -> str | None:
+    """A _repo_state() record as the short commit of the records ("repo_commit"), with
+    "-dirty" when tracked files differed from it, e.g. "7ce3fee-dirty"; None when git could
+    not tell the commit."""
+    commit = (repo or {}).get("commit")
+    if not commit:
+        return None
+    return commit[:7] + ("-dirty" if (repo or {}).get("dirty") else "")
+
+
+def _repo_warning(folder: Path, old: dict | None, new: dict | None) -> None:
+    """One warning line when `folder` (a job folder, or a memory curve) is resumed by other
+    code than it was started with: the commit is recorded and warned about, not compared."""
+    if (old or {}) != (new or {}):
+        _warn(f"{folder} was started at commit {_commit_label(old)} and is resumed at commit "
+              f"{_commit_label(new)} (git pull?); it goes on: the records written from now on "
+              f"carry repo_commit {_commit_label(new)}")
+
+
 # check: the preregistration and repository records call git, which the server has only in
 # the conda env (design 12-B)
 GIT_MISSING = 'git is not on PATH: activate the conda env first (conda activate "$PWD/.venv")'
@@ -575,25 +619,35 @@ def _job_meta_changes(old: dict, new: dict) -> list[str]:
     return [k for k in JOB_META_KEYS if k in new and part(k, old.get(k)) != part(k, new.get(k))]
 
 
+def _changed_versions(old: dict, meta: dict, folder: Path, again: str) -> str | None:
+    """Why `folder` (started with job_meta `old`) must not be resumed with `meta`: the
+    JOB_META_KEYS that differ (_job_meta_changes), what they were and are, and `again`, how
+    to start it again; None when none differs."""
+    changed = _job_meta_changes(old, meta)
+    if not changed:
+        return None
+    details = "; ".join(f"{k}: {_short(old.get(k))} -> {_short(meta.get(k))}" for k in changed)
+    gpu_hint = ""
+    if {"gpus", "gpu_names"} & set(changed) and isinstance(old.get("gpus"), list):
+        gpu_hint = (f" To resume here, pass --gpus with {len(old['gpus'])} GPU(s) of the "
+                    f"model it was started on ({_short(old.get('gpu_names'))}); the GPU "
+                    "numbers may differ.")
+    return (f"{folder} was started with a different {', '.join(changed)} ({details}). "
+            f"Resuming would mix versions in one result folder: {again}.{gpu_hint}")
+
+
 def _ensure_job_meta(path: Path, meta: dict) -> None:
-    """Write `path` at a job folder's first start; later, refuse if anything differs."""
+    """Write `path` at a job folder's first start; later, refuse if a compared entry differs
+    (JOB_META_KEYS) and warn if the commit does (_repo_warning)."""
     if path.exists():
         old = _read_json_file(path, "job_meta", f"It is written at the folder's first start and "
                               f"only compared afterwards: restore it from a bundle, or move "
                               f"{path.parent} aside to start this step again (docs/runbook.md)")
-        changed = _job_meta_changes(old, meta)
-        if changed:
-            details = "; ".join(f"{k}: {_short(old.get(k))} -> {_short(meta.get(k))}"
-                                for k in changed)
-            gpu_hint = ""
-            if {"gpus", "gpu_names"} & set(changed) and isinstance(old.get("gpus"), list):
-                gpu_hint = (f" To resume here, pass --gpus with {len(old['gpus'])} GPU(s) of the "
-                            f"model it was started on ({_short(old.get('gpu_names'))}); the GPU "
-                            "numbers may differ.")
-            raise SetupError(
-                f"{path.parent} was started with a different {', '.join(changed)} ({details}). "
-                "Resuming would mix versions in one result folder: use a new --run-id "
-                f"(or move {path.parent} aside to start this step again).{gpu_hint}")
+        problem = _changed_versions(old, meta, path.parent, f"use a new --run-id (or move "
+                                    f"{path.parent} aside to start this step again)")
+        if problem:
+            raise SetupError(problem)
+        _repo_warning(path.parent, old.get("repo"), meta.get("repo"))
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({**meta, "created": _now()}, indent=2, ensure_ascii=False) + "\n")
@@ -614,10 +668,14 @@ class Job:
     binary: Path
     model_path: Path
     port: int
-    retry_oom: bool = False   # also retry lengths an earlier "ok" line recorded as out of memory
+    # --allow-reduced-ctx: step down config.ctx_ladder() on out of memory (else CTX_SIZE only)
+    allow_reduced_ctx: bool = False
+    retry_oom: bool = False   # with allow_reduced_ctx: also retry an "ok" line's oom_lengths
+    request_timeout_s: float = REQUEST_TIMEOUT_S   # one trial's request (--request-timeout)
     gpus: tuple[int, ...] = ()  # nvidia-smi numbers of the GPUs llama-server uses; () = any
     gpu_uuids: tuple[str, ...] = ()  # their uuids, given to llama-server; () = by number
     sample_ms: int = 1000     # GPU memory sampling interval (placement-check: 200)
+    repo_commit: str | None = None  # _commit_label of this command's code, set by ensure_meta
     _tasks: list[Task] | None = field(default=None, repr=False)
     _feats: ServerFeatures | None = field(default=None, repr=False)
     _task_files: dict[str, str] = field(default_factory=dict, repr=False)  # name -> sha256
@@ -651,16 +709,18 @@ class Job:
         return self._feats
 
     def ensure_meta(self) -> None:
-        """job_meta.json: written at the folder's first start, compared on every resume.
-        Call after tasks() so the task file digests are known."""
+        """job_meta.json: written at the folder's first start, compared on every resume; and
+        repo_commit, the commit of this command's code for its records. Call after tasks()
+        so the task file digests are known."""
         if self._meta_checked:
             return
         meta = {**_version_meta(self.binary, self.model_path),
                 "tasks": {"model_id": self.combo.model.id,
                           "files": dict(sorted(self._task_files.items()))},
                 "gpus": list(self.gpus), "gpu_names": _gpu_names(self.gpus),
-                "gpu_uuids": list(self.gpu_uuids)}
+                "gpu_uuids": list(self.gpu_uuids), "request_timeout_s": self.request_timeout_s}
         _ensure_job_meta(self.out_dir / JOB_META, meta)
+        self.repo_commit = _commit_label(meta["repo"])
         self._meta_checked = True
 
 
@@ -709,7 +769,9 @@ def _make_job(args: argparse.Namespace, name: str, phase: int | str, combo: Comb
                out_dir=Path(args.results_dir) / args.run_id / name,
                tasks_dir=Path(args.tasks_dir), binary=Path(args.binary).expanduser(),
                model_path=_model_path(args, combo), port=args.port,
+               allow_reduced_ctx=getattr(args, "allow_reduced_ctx", False),
                retry_oom=getattr(args, "retry_oom", False),
+               request_timeout_s=getattr(args, "request_timeout", REQUEST_TIMEOUT_S),
                gpus=tuple(getattr(args, "gpus", None) or ()),
                gpu_uuids=tuple(getattr(args, "gpu_uuids", None) or ()))
 
@@ -719,7 +781,9 @@ def _sole_writer(job: Job) -> Iterator[None]:
     """For the whole of a command that writes `job`'s folder: --port must be free (else
     SetupError before anything is written), then an exclusive, non-waiting flock on
     <job>/.lock (else SetupError: another command writes this folder). The lock goes with
-    the file descriptor, so it is released however the command ends (signals, kill -9)."""
+    the file descriptor, so it is released however the command ends (signals, kill -9).
+    A file system that cannot lock (flock fails otherwise, e.g. ENOLCK on NFS) gets one
+    warning line and the command runs without the lock."""
     if not _port_free(job.port):
         raise SetupError(_port_busy_message(job.port))
     job.out_dir.mkdir(parents=True, exist_ok=True)
@@ -730,6 +794,10 @@ def _sole_writer(job: Job) -> Iterator[None]:
         except BlockingIOError:
             raise SetupError(f"another memcliff command is writing {job.out_dir} (same --phase "
                              "on both pairs?); nothing was started here") from None
+        except OSError as e:
+            _warn(f"could not lock {job.out_dir / LOCK_FILE} ({e}): this file system does not "
+                  "support flock; going on without the lock, so make sure no other command "
+                  "writes this folder (never the same --phase on both pairs)")
         yield
     finally:
         os.close(fd)
@@ -739,16 +807,19 @@ def _sole_writer(job: Job) -> Iterator[None]:
 def _start_with_ladder(start: Callable[[int], object],
                        ladder: Sequence[int] | None = None) -> dict:
     """Call `start(ctx)` for each ctx of `ladder` (default config.ctx_ladder(), largest
-    first), moving down while it raises ServerOOM; other errors propagate.
+    first), moving down while it raises ServerOOM; other errors propagate. A condition
+    without --allow-reduced-ctx passes the one-step ladder [CTX_SIZE].
 
     Returns {"status": "ok", "ctx_used", "oom_lengths": LENGTHS that do not fit ctx_used,
     "server": what start returned}, or {"status": "oom", "ctx_used": None,
     "oom_lengths": all LENGTHS, "server": None} when every step is out of memory."""
-    for ctx in (ctx_ladder() if ladder is None else ladder):
+    steps = list(ctx_ladder() if ladder is None else ladder)
+    for i, ctx in enumerate(steps):
         try:
             server = start(ctx)
         except ServerOOM:
-            _say(f"    out of memory at ctx {ctx}; trying the next smaller size")
+            more = "; trying the next smaller size" if i + 1 < len(steps) else ""
+            _say(f"    out of memory at ctx {ctx}{more}")
             continue
         fits = set(lengths_for_ctx(ctx))
         return {"status": "ok", "ctx_used": ctx,
@@ -787,7 +858,7 @@ def _start_server(job: Job, kv: KVSpec, ctx: int, feats: ServerFeatures,
     return srv, info
 
 
-def _progress_post(label: str, total: int, post: Callable = requests.post) -> Callable:
+def _progress_post(label: str, total: int, post: Callable = LOCAL_HTTP.post) -> Callable:
     sent = 0
     t0 = time.monotonic()
 
@@ -844,7 +915,9 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
               "(docs/runbook.md)")
         return "kv_mismatch"
     known_oom: set[int] = set()
-    if not job.retry_oom:   # an earlier "ok" run already found these lengths do not fit
+    # with the ladder only: an earlier "ok" run already found these lengths do not fit (at
+    # CTX_SIZE alone an "oom" is never final: every unrecorded trial is tried again)
+    if job.allow_reduced_ctx and not job.retry_oom:
         last_ok = next((r for r in reversed(history) if r.get("status") == "ok"), None)
         if last_ok is not None:
             known_oom = {int(n) for n in last_ok.get("oom_lengths") or []}
@@ -877,7 +950,7 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
     fallback: bool | None = None
     oom: set[int] = set(kept_oom)   # carried into this line so the next resume keeps them
     logs: list[Path] = []
-    ladder: list[int] = list(ctx_ladder())
+    ladder: list[int] = list(ctx_ladder()) if job.allow_reduced_ctx else [CTX_SIZE]
     remaining = pending
     sampler = None
     if memory.nvidia_smi_available():
@@ -893,7 +966,11 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
             if res["ctx_used"] is None:
                 oom |= {t.length for t in remaining}
                 if ctx_used is None:
-                    status, detail = "oom", "out of memory at every server size"
+                    status, detail = "oom", (
+                        "out of memory at every server size" if job.allow_reduced_ctx else
+                        f"out of memory at ctx {CTX_SIZE}: llama-server did not start. Nothing "
+                        "is run at a smaller ctx without --allow-reduced-ctx; the same command "
+                        "tries this condition again (docs/runbook.md)")
                 break
             srv, info = res["server"]
             ctx_used = res["ctx_used"]
@@ -906,13 +983,22 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
                 hook = None if capture else (lambda s=srv: check_kv(parse_server_log(s.read_log()), kv))
                 try:
                     run_condition(job.base_url, run_now, combo.id, kv, answers,
-                                  post=_progress_post(label, len(run_now)), after_first=hook,
-                                  stamp={"ctx": ctx_used})
+                                  post=_progress_post(label, len(run_now)),
+                                  timeout_s=job.request_timeout_s, after_first=hook,
+                                  stamp={"ctx": ctx_used, "repo_commit": job.repo_commit})
                 except RunAborted:
                     if not _is_oom(srv.read_log()[started:]):
                         raise
                     done = completed_keys(answers)
                     remaining = [t for t in run_now if _trial(combo, kv, t) not in done]
+                    if not job.allow_reduced_ctx:
+                        oom |= {t.length for t in remaining}
+                        status, detail = "oom", (
+                            f"llama-server ran out of memory during the run at ctx {ctx_used}; "
+                            f"the {len(remaining)} trial(s) left are not run at a smaller ctx "
+                            "without --allow-reduced-ctx; the same command tries them again "
+                            "(docs/runbook.md)")
+                        break
                     ladder = [c for c in ctx_ladder() if c < ctx_used]
                     _say(f"    llama-server ran out of memory during the run at ctx {ctx_used}; "
                          "restarting one step smaller for the trials that still fit")
@@ -935,7 +1021,8 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
     after = _other_gpu_processes(job.gpus)
     rec = {"phase": job.phase, "combo": combo.id, "kv": kv.label, "status": status,
            "ctx_used": ctx_used, "oom_lengths": sorted(oom), "shared_gpu": _shared_flag(before, after),
-           "gpus": list(job.gpus), "log": str(logs[-1]) if logs else None, "ts": _now()}
+           "gpus": list(job.gpus), "log": str(logs[-1]) if logs else None,
+           "repo_commit": job.repo_commit, "ts": _now()}
     if capture:
         rec["fallback_warning"] = fallback
     if detail:
@@ -1284,13 +1371,10 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
     mem_dir = Path(args.results_dir) / args.run_id / "memory"
     out = mem_dir / f"{combo.id}.jsonl"
     meta_path = mem_dir / f"job_meta_{combo.id}.json"
-    if out.exists():
-        aside = mem_dir / f"aborted-{_utc_stamp()}"
-        _err(f"{out} exists (a finished or an aborted curve) and is never appended to. To measure "
-             f"{combo.id} again, first move the curve, its job_meta and its logs aside "
-             f"(docs/runbook.md step 10): mkdir -p {aside} && mv {out} {meta_path} "
-             f"{mem_dir / 'logs' / combo.id} {aside}/")
-        return 2
+    aside = mem_dir / f"aborted-{_utc_stamp()}"
+    move_aside = (f"move the curve, its job_meta and its logs aside to measure {combo.id} again "
+                  f"(docs/runbook.md step 10): mkdir -p {aside} && mv {out} {meta_path} "
+                  f"{mem_dir / 'logs' / combo.id} {aside}/")
     binary = Path(args.binary).expanduser()
     _require_binary(binary)
     model = _model_path(args, combo)
@@ -1300,19 +1384,31 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
     if not _port_free(args.port):
         raise SetupError(_port_busy_message(args.port))
     kvs = _combo_kvs(combo.id)
-    # a curve is never resumed (the file above must not exist): this records the versions
-    # and the other GPU processes before and after the curve (each point records its own
-    # check as shared_gpu)
+    # job_meta_<combo>.json records the versions and the other GPU processes before and after
+    # the curve (each point records its own check as shared_gpu). A resumed curve (its file
+    # exists) is compared with it like a job folder; the resume is added under "resumes"
     uuids = args.gpu_uuids      # () without nvidia-smi: the server gets the GPU number
     meta = {**_version_meta(binary, model),
             "tasks": {"model_id": combo.model.id, "files": task_files},
             "gpus": list(gpus), "gpu_names": _gpu_names(gpus),
             "gpu_uuids": list(uuids), "allow_shared": bool(args.allow_shared),
             "gpu_processes_before": _procs_json(others), "created": _now()}
+    record = this_run = meta
+    if out.exists():
+        record = _read_json_file(meta_path, "memory curve job_meta",
+                                 f"It is written when the curve starts: {move_aside}")
+        problem = _changed_versions(record, meta, out, move_aside)
+        if problem:
+            raise SetupError(problem)
+        _repo_warning(out, record.get("repo"), meta.get("repo"))
+        this_run = {k: meta[k] for k in ("created", "repo", "allow_shared",
+                                         "gpu_processes_before")}
+        this_run["points_before"] = len(_read_jsonl(out))
+        record.setdefault("resumes", []).append(this_run)
 
     def write_meta() -> None:
         meta_path.parent.mkdir(parents=True, exist_ok=True)
-        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+        meta_path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n")
 
     write_meta()
     if others:
@@ -1321,17 +1417,21 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
     _say(f"memory-curve: {combo.id} x {', '.join(kv.label for kv in kvs)} x ctx "
          f"{', '.join(map(str, MEMORY_CURVE_CTXS))} on {_gpu_text(gpus)}, one "
          f"{MEMORY_LONG_SCENARIO.value} task of ctx - {CTX_HEADROOM} tokens per point -> {out}")
+    if this_run is not meta:
+        _say(f"resuming {out}: points recorded \"ok\" or \"oom\" are kept, the others (and "
+             "\"error\" points) are measured")
     try:
         points = measure_memory_curve(binary, combo.id, model, kvs, MEMORY_CURVE_CTXS, out,
                                       feats=feats, port=args.port,
                                       log_dir=mem_dir / "logs" / combo.id,
                                       used_mib=None if has_gpu else (lambda: 0),
                                       gpu_procs=lambda: _other_gpu_processes(gpus), gpus=gpus,
-                                      uuids=uuids, long_prompts=long_prompts)
+                                      uuids=uuids, long_prompts=long_prompts, on_error=_warn)
     finally:
-        meta["gpu_processes_after"] = _procs_json(_other_gpu_processes(gpus))
+        this_run["gpu_processes_after"] = _procs_json(_other_gpu_processes(gpus))
         write_meta()
-    rows = [[p.kv, str(p.ctx), p.status, str(p.idle_mib), str(p.loaded_mib), _fmt(p.peak_mib, "d"),
+    rows = [[p.kv, str(p.ctx), p.status, _fmt(p.idle_mib, "d"), _fmt(p.loaded_mib, "d"),
+             _fmt(p.peak_mib, "d"),
              _fmt(p.long_status, "s"), _fmt(p.long_seconds, ".1f"), f"{p.kv_mib:.0f}",
              f"{p.compute_mib:.0f}", f"{p.host_compute_mib or 0:.0f}"]
             for p in points]
@@ -1814,6 +1914,17 @@ def _scenario_list(text: str) -> tuple[Scenario, ...]:
             f"scenarios must be from {', '.join(s.value for s in Scenario)}") from None
 
 
+def _seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0.0
+    if not value > 0 or value == float("inf"):
+        raise argparse.ArgumentTypeError(f"bad number of seconds {text!r}: a number above 0, "
+                                         "e.g. 3600")
+    return value
+
+
 def _gpu_number(text: str) -> int:
     try:
         n = int(text)
@@ -1850,10 +1961,21 @@ def _parser() -> argparse.ArgumentParser:
                         help="use this GGUF instead of the combo's file (home smoke run)")
     server.add_argument("--port", type=int, default=DEFAULT_PORT,
                         help=f"llama-server port (default: {DEFAULT_PORT})")
-    resume = argparse.ArgumentParser(add_help=False)
+    resume = argparse.ArgumentParser(add_help=False)     # the commands that run conditions
+    resume.add_argument("--allow-reduced-ctx", action="store_true",
+                        help=f"if llama-server is out of memory at ctx {CTX_SIZE}, start it "
+                             "smaller and run the lengths that fit (the old ladder; their trials "
+                             "pair with nothing at full ctx). Default: the condition ends "
+                             "\"oom\" with nothing run smaller, and the same command tries it "
+                             "again")
     resume.add_argument("--retry-oom", action="store_true",
-                        help="also retry the lengths an earlier run of a condition recorded as "
-                             "out of memory (default: they stay unmeasured)")
+                        help="with --allow-reduced-ctx only: also retry the lengths an earlier "
+                             "run of a condition recorded as out of memory (default: they stay "
+                             "unmeasured)")
+    resume.add_argument("--request-timeout", type=_seconds, default=REQUEST_TIMEOUT_S,
+                        metavar="SECONDS",
+                        help=f"time limit of one trial's request (default: {REQUEST_TIMEOUT_S:g}); "
+                             "recorded in job_meta.json, not compared on resume")
     gpus = argparse.ArgumentParser(add_help=False)
     gpus.add_argument("--gpus", type=_gpu_list, default=None, metavar="LIST",
                       help="GPUs for llama-server, numbered as nvidia-smi shows them, e.g. 0,1 "
@@ -1998,6 +2120,9 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     except SystemExit as e:  # --help, or a usage error already printed by argparse
         return e.code if isinstance(e.code, int) else 2
+    if getattr(args, "retry_oom", False) and not args.allow_reduced_ctx:
+        _err(RETRY_OOM_ALONE)
+        return 2
     if args.command in GPU_COMMANDS:
         problem = _unified_memory_problem()
         if problem:

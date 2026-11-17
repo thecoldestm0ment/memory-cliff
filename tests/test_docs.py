@@ -23,7 +23,11 @@ PREREG_BODY = PREREG.split("\n## 변경 기록", 1)[0]      # everything before 
 
 RUNBOOK_NEEDS = ['conda activate "$PWD/.venv"', "CUDA_ARCHITECTURES=70", "placement-check",
                  "--gpus 0,1", "--gpus 2,3", "--port 8091", "setup_server_env.sh",
-                 "memory-curve --combo C1 --gpu 0", "unset CUDA_VISIBLE_DEVICES"]
+                 "memory-curve --combo C1 --gpu 0", "unset CUDA_VISIBLE_DEVICES",
+                 # code review 2026-11-17 (Task 20)
+                 "export no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost",
+                 "placement-check --combo C1 --kv q4_0-q4_0 --gpus 0,1 --port 8090",
+                 "$ free -g", "--allow-reduced-ctx", "--request-timeout"]
 PREREG_NEEDS = ["-sm layer", "V100", "49", "UUID", "부호 뒤집기", "외삽"]
 # the confirmatory tests are three (H2, H3, H4, design 12-B): no document may count four
 FORBIDDEN_IN_DOCS = ["확증 가설 4개", "검정 4개"]
@@ -40,16 +44,20 @@ QUOTED_MESSAGES = [
     "placement check OK: send",
     "placement check FAILED: stop here and send placement.json home",
     "could not be read (cut off when the sampler stopped)",
-    "; trying the next smaller size",
+    "llama-server did not start",
     "llama-server ran out of memory during the run at ctx",
     "STOP: kv_mismatch in",
     "another job folder of this --run-id has a kv_mismatch line",
-    "exists (a finished or an aborted curve) and is never appended to",
+    "move the curve, its job_meta and its logs aside",
+    'points recorded "ok" or "oom" are kept, the others (and "error" points) are measured',
+    'this point is recorded as "error" and the curve goes on',
+    "no line matched FALLBACK_RE",
+    "and is resumed at commit",
+    "going on without the lock",
     "is not committed, or differs from the committed version",
     "other processes are using",
     "was started with a different",
     "tasks this command needs are not in",
-    "not measured (out of memory in an earlier run; --retry-oom tries them again)",
     "the llama.cpp build is a CUDA build (GGML_CUDA=ON) but nvidia-smi",
     "the CUDA build has GGML_CUDA_FA=",
     "n_ctx mismatch",
@@ -142,6 +150,17 @@ def test_preregistration_claims_match_the_tests():
         assert gone not in PREREG_BODY
     assert PREREG_BODY.count("공식 안내와 어긋나는 증거를 찾지 못함") >= 2     # 2절 H2, 4-1
     assert "49자 이상이면 `wrong_value`" in PREREG
+
+
+def test_runbook_runs_every_condition_at_full_ctx():
+    # code review 2026-11-17: a trial at a reduced server ctx pairs with nothing measured at
+    # 131072 (H2/H3), so no runbook command turns the old ladder on; the runbook says why
+    commands = _runbook_commands()
+    assert [c for c in commands if "--allow-reduced-ctx" in c or "--retry-oom" in c] == []
+    assert "**이 순서서에서 쓰지 않는다.**" in RUNBOOK
+    # every shell setup line keeps the calls to 127.0.0.1 off a proxy
+    setup = [c for c in commands if c.startswith("cd ~/memory-cliff && conda activate")]
+    assert len(setup) == 3 and all("export no_proxy=127.0.0.1,localhost" in c for c in setup)
 
 
 def test_runbook_follows_the_12c_plan():

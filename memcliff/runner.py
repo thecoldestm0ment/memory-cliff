@@ -31,6 +31,7 @@ from typing import Callable
 import requests
 
 from memcliff.config import N_PREDICT, N_PROBS, SEED, KVSpec, trial_key
+from memcliff.server import LOCAL_HTTP
 from memcliff.tasks import Task
 
 TOKEN_TOLERANCE = 2      # allowed |tokens_evaluated - prompt_tokens|
@@ -200,10 +201,11 @@ def _record(task: Task, combo_id: str, kv: KVSpec, resp: dict | None,
 
 
 def run_condition(base_url: str, tasks: list[Task], combo_id: str, kv: KVSpec,
-                  out_path: Path, post=requests.post, timeout_s: float = REQUEST_TIMEOUT_S,
+                  out_path: Path, post=LOCAL_HTTP.post, timeout_s: float = REQUEST_TIMEOUT_S,
                   after_first: Callable[[], None] | None = None,
                   stamp: dict | None = None) -> RunSummary:
-    """Run every task not yet recorded in `out_path`, one request at a time.
+    """Run every task not yet recorded in `out_path`, one request at a time (`post`: the
+    proxy-free server.LOCAL_HTTP; `timeout_s` per request, cli --request-timeout).
 
     Request failures (exception, non-2xx, a body that is not a JSON object) and invalid
     responses are recorded with valid=False; on resume only request failures are retried.
@@ -212,8 +214,8 @@ def run_condition(base_url: str, tasks: list[Task], combo_id: str, kv: KVSpec,
     MAX_REQUEST_FAILURES request failures in a row raise RunAborted. `after_first`
     runs once, right after the first successful (2xx, JSON) response of this
     invocation and before its record is written; its exceptions propagate.
-    `stamp` (e.g. {"ctx": 131072}) is added to every record written by this call; its
-    keys must not be AnswerRecord fields."""
+    `stamp` (e.g. {"ctx": 131072, "repo_commit": "7ce3fee"}) is added to every record written
+    by this call; its keys must not be AnswerRecord fields."""
     stamp = dict(stamp or {})
     clash = set(stamp) & {f.name for f in fields(AnswerRecord)}
     if clash:

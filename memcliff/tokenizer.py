@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-import requests
+from memcliff.server import local_session
 
 
 class Tokenizer(Protocol):
@@ -16,12 +16,13 @@ class Tokenizer(Protocol):
 
 
 class ServerTokenizer:
-    """Tokenizer backed by llama-server's /tokenize, /detokenize, /apply-template."""
+    """Tokenizer backed by llama-server's /tokenize, /detokenize, /apply-template (on
+    127.0.0.1: no proxy, server.local_session)."""
 
     def __init__(self, base_url: str, timeout_s: float = 60) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_s = timeout_s
-        self._session = requests.Session()
+        self._session = local_session()
 
     def _post(self, path: str, payload: dict) -> dict:
         resp = self._session.post(f"{self.base_url}{path}", json=payload,

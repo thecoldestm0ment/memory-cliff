@@ -31,7 +31,8 @@ $ nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format
 $ ls -l /usr/local/cuda-12.4/bin/nvcc && /usr/local/cuda-12.4/bin/nvcc --version   # release 12.4
 $ df -h ~                           # 여유 50 GB 이상
 $ curl -sI https://github.com | head -1; curl -sI https://huggingface.co | head -1
-$ nproc; free -g
+$ nproc
+$ free -g                           # Mem: 줄의 total·available (GB)
 $ command -v tmux screen
 ```
 
@@ -46,6 +47,7 @@ $ command -v tmux screen
 | `nvcc` | `release 12.4` | 선배에게 CUDA 툴킷 위치를 묻는다 |
 | 디스크 | 50 GB 이상 (모델 약 21 GB, conda 환경, llama.cpp 빌드, 과제·결과) | 정리하거나 집에 문의 |
 | github.com·huggingface.co | `HTTP/2 200` (또는 301/302) | 프록시 설정을 선배에게 확인 |
+| `free -g` | `Mem:` 줄의 `total`과 `available`을 적는다 (Gemma(C3)는 긴 문서를 읽을 때 8,192토큰마다 그때까지의 상태를 호스트 RAM에 저장한다) | `available`이 몇 GB밖에 안 되면(다른 사용자가 RAM을 거의 다 씀) 적어서 집으로 |
 | tmux | 경로가 나옴 | 9단계의 `nohup` 방법을 쓴다 |
 
 ---
@@ -75,7 +77,7 @@ $ df -T ~/memory-cliff                     # Type 열 = 파일 시스템 종류
 $ bash scripts/setup_server_env.sh         # 저장소 안 .venv에 conda 환경 (수십 분)
 ```
 - 집에서 다른 브랜치를 알려 주면 `~/mc-tools/bin/git checkout <브랜치>` 뒤 다시 `git log -1 --oneline`.
-- `df -T`의 종류가 `nfs`(또는 `nfs4`)면 적어서 집으로 보낸다. 결과 폴더의 잠금(`.lock`)이 flock을 쓰기 때문이다. 멈출 필요는 없다.
+- `df -T`의 종류가 `nfs`(또는 `nfs4`)면 적어서 집으로 보낸다. 결과 폴더의 잠금(`.lock`)이 flock을 쓰기 때문이다. 멈출 필요는 없다. 그 파일 시스템이 잠금을 못 하면 실험 명령이 `warning: could not lock ...` 한 줄을 내고 잠금 없이 돈다 (문제 해결 절).
 - `setup_server_env.sh`는 conda-forge에서 Python 3.11, git, cmake, make, gcc 12(`gxx=12`), 분석용 패키지(numpy, pandas, scipy, matplotlib, requests, pytest)를 `~/memory-cliff/.venv`에 받는다. 끝에 버전 확인 줄들과 다음이 나온다:
 ```text
 environment ready: /home/<나>/memory-cliff/.venv
@@ -87,10 +89,11 @@ next, type:
 
 ### 셸 설정 줄 (지금, 그리고 새 ssh 접속·새 tmux 창마다)
 ```bash
-$ cd ~/memory-cliff && conda activate "$PWD/.venv" && unset CUDA_VISIBLE_DEVICES
+$ cd ~/memory-cliff && conda activate "$PWD/.venv" && unset CUDA_VISIBLE_DEVICES && export no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
 ```
 - **이후 모든 단계는 이 줄을 친 셸에서 한다.** 빌드, `check`, 사전 분석 계획 확인이 이 환경의 `git`·`python`·gcc 12를 쓴다. 이 줄 없이 실행하면 git이 없어서 멈춘다.
 - `unset CUDA_VISIBLE_DEVICES`: GPU는 명령의 `--gpus`(메모리 곡선은 `--gpu`)로 고른다. 셸에 `CUDA_VISIBLE_DEVICES`가 있으면 명령이 실행을 거부한다. 이 변수를 `~/.bashrc` 등에 넣지 않는다.
+- `export no_proxy=... NO_PROXY=...`: 셸에 프록시(`http_proxy` 등)가 설정돼 있어도 이 서버 안(127.0.0.1)의 llama-server로 가는 연결은 프록시를 거치지 않게 한다. memcliff 자체도 그 연결에 프록시를 쓰지 않지만 한 번 더 막아 둔다. github·huggingface 연결은 그대로 프록시 설정을 따른다.
 - `LLAMA_`·`GGML_`·`CUDA_`로 시작하는 환경 변수는 결과 폴더마다 기록되고, 이어서 실행할 때 다르면 실행이 거부된다. 모든 창에서 **같은 설정 줄**을 쓰는 이유다.
 - `conda activate`가 `conda init`을 먼저 하라고 하면, 그 셸에서 `source "$(conda info --base)/etc/profile.d/conda.sh"`를 치고 설정 줄을 다시 친다.
 
@@ -233,9 +236,10 @@ $ python -m memcliff dry-run --combo C2 --gpus 0,1
 - C3(Gemma 3 12B)·C2(Llama 8B Q8_0): 각각 기본 3조건 × 6회 = 18회. 결과: `results/run1/dry_run_C3/`, `results/run1/dry_run_C2/` (모델마다 폴더가 따로라 `job_meta.json`도 모델마다).
 - 기대하는 요약표: 모든 조건 `status ok`, `ctx 131072`, `valid 6/6`, `invalid 0`, `K/V in log`가 조건과 같음(예: `q4_0/f16`), `fallback no`. C3은 KV 캐시가 두 개라도 `f16/f16`처럼 한 쌍으로 나온다.
 - **C3(Gemma)에서 빠른 주의 연산(FlashAttention)이 안 되면 멈춘다.** Gemma(머리 크기 256)의 커널이 V100에서 지원되지 않을 수 있다 (설계 12-A). C3 조건의 `status`가 `error`이거나 `kv_mismatch`면 더 진행하지 않고 8-2단계처럼 묶어서 집으로 보낸다. 집에서 Gemma를 다른 모델로 바꿀지, C3를 뺄지 정한다.
-- 첫 C1 실행의 `--capture-fallback (C1 q5_1-q5_1)` 부분에 **대체 경고 줄**이 나온다 (예: `... no FlashAttention vector kernel compiled for K/V types q5_1-q5_1, converting K and V to f16 instead (slow) ...`). 이 줄이 본 실험의 대체 경고 감지를 좁히는 데 쓰인다.
+- 첫 C1 실행의 `--capture-fallback (C1 q5_1-q5_1)` 부분에는 V100에서 `no line matched FALLBACK_RE (a CPU build, a build that has this K/V kernel, or a changed warning text): send this log home`가 나오는 것이 **정상**이다. V100에서 Llama(C1·C2, GQA 4)는 대체 경고를 내는 벡터 커널을 쓰지 않기 때문이다 (llama.cpp b12342: V100에서 벡터 커널은 Q 열 수 × GQA ≤ 2일 때만 쓰이므로, Gemma(GQA 2)의 생성 단계에서만 쓰일 수 있다). 그 로그는 8단계 묶음으로 집에 간다. 대체 경고 줄(예: `... converting K and V to f16 instead (slow)`)로 본 실험의 대체 경고 감지(`FALLBACK_RE`)를 좁히는 일은 **C3(Gemma) dry-run에서 그런 경고가 나왔을 때만** 집에서 한다.
+- 결과 해석 메모: V100에서는 모든 KV 형식에서 K·V를 **저장은 양자화된 그대로** 하고, **계산할 때만 임시로 f16으로 바꿔** 한다 (TILE·MMA 커널). 그래서 메모리 측정은 그대로 유효하고, 보고서에는 "저장만 양자화, 계산은 f16 변환"으로 적는다.
 - 섞은 조건(`q4_0-f16`, `f16-q4_0`, `q8_0-q4_0`)이 `kv_mismatch`면 빌드에 그 조합이 빠진 것이다 → `CUDA_ARCHITECTURES=70 bash scripts/build_llamacpp.sh --clean`으로 다시 빌드한 뒤, 이전 시험 결과를 옮기고(`mv results/run1/dry_run results/run1/dry_run.old`; C3·C2면 `dry_run_C3`·`dry_run_C2`도 같은 식으로) 6단계를 다시 한다. 옮기지 않으면 "was started with a different build_options" 메시지로 실행을 거부한다.
-- `ctx`가 131072보다 작으면(메모리 부족으로 줄어듦) 32 GB 쌍에서는 예상 밖이다. **멈추고** 집으로 보낸다.
+- `status`가 `oom`이면(서버가 131,072로 켜지지 않았거나 처리 중에 메모리가 모자람) 32 GB 쌍에서는 예상 밖이다. **멈추고** 집으로 보낸다 (문제 해결 절의 "메모리 부족"). 서버 최대 길이를 줄여서 재는 일은 없다 (9단계).
 - `status error`이고 `detail`이 `n_ctx mismatch`면 서버가 요청한 길이(131,072)보다 짧은 슬롯으로 켜진 것이다 (문제 해결 절).
 
 ---
@@ -257,9 +261,12 @@ $ python -m memcliff copy-check --gpus 0,1
 ```bash
 $ python -m memcliff placement-check --combo C2 --kv f16-f16 --length 129024 --gpus 0,1 --port 8090
 $ python -m memcliff placement-check --combo C2 --kv f16-f16 --length 129024 --gpus 2,3 --port 8091
+$ python -m memcliff placement-check --combo C1 --kv q4_0-q4_0 --gpus 0,1 --port 8090
 ```
-- 한 줄씩 차례로 한다. S1·S2·S3 세 시도(위치 0.5, 반복 0)를 처리한다.
-- 결과 폴더: `results/run1/placement_C2_gpus0-1/`, `results/run1/placement_C2_gpus2-3/`. 각각 `placement.json`이 생긴다.
+- 한 줄씩 차례로 한다. 줄마다 S1·S2·S3 세 시도(위치 0.5, 반복 0)를 처리한다.
+- 셋째 줄은 4비트 KV(C1 q4_0-q4_0)의 129,024토큰 읽기 속도를 쌍 A에서 잰다 (양자화 KV는 f16과 속도가 다를 수 있어 일정 계산에 쓴다). 길이는 기본값 129,024다.
+- 결과 폴더: `results/run1/placement_C2_gpus0-1/`, `results/run1/placement_C2_gpus2-3/`, `results/run1/placement_C1_gpus0-1/`. 각각 `placement.json`이 생긴다.
+- `trials:` 표의 `seconds`(한 시도의 읽기 시간)가 900초를 넘으면 집에서 본 실행의 요청 시간 제한(`--request-timeout`, 기본 1,800초)을 올려 알려 준다 (8-3단계).
 - 화면: `GPU memory (MiB):` 표(`gpu`, `name`, `total`, `first`, `peak`, `headroom`)와 `trials:` 표(`scenario`, `tokens`, `tokens/s`, `seconds`, `valid`, `correct`).
 - 통과(종료 코드 0)면 마지막 줄이 `placement check OK: send results/run1/placement_C2_gpus0-1/placement.json home (its speeds set the schedule)`다 (쌍 B는 `gpus2-3`). 통과 조건: 조건이 `ok`, 세 시도 모두 유효, 카드마다 최대 사용 때도 1,024 MiB 이상 남음.
 - 실패(종료 코드 1, `echo $?`로 `1`)면 그 이유가 담긴 `error:` 줄들(여유가 모자란 GPU 번호, 메모리 부족 길이, 유효하지 않은 시도)과 마지막 `error: placement check FAILED: stop here and send placement.json home (...)`이 나온다. **실패하면 멈춘다.** 9단계로 가지 않고 8-2단계로 묶어서 집으로 보낸다.
@@ -277,7 +284,7 @@ PS> Get-FileHash memcliff_run1.tar.gz -Algorithm SHA256
 ```
   `Get-FileHash`의 값(대문자)이 서버에서 나온 sha256과 같은지 본다 (대소문자는 무시).
 - 함께 보낼 메모: 0단계 결과(uuid 줄, `-lms 200`의 간격, `df -T`의 종류), 6단계의 CUDA 장치 줄, 단계마다의 요약표.
-- 집에서 할 일: dry-run·copy-check·배치 점검 결과 확인, 대체 경고 줄로 `FALLBACK_RE`를 좁혀 커밋(사전 분석 계획의 변경 기록에 적음), 필요하면 해시 길이 재결정, **배치 점검의 속도로 일정을 다시 계산**.
+- 집에서 할 일: dry-run·copy-check·배치 점검 결과 확인, C3에서 대체 경고 줄이 나왔으면 그 줄로 `FALLBACK_RE`를 좁혀 커밋(사전 분석 계획의 변경 기록에 적음), 필요하면 해시 길이 재결정, **배치 점검의 속도로 일정을 다시 계산**(필요하면 `--request-timeout` 값도).
 
 ### 8-3. 집에서 "진행"과 일정이 오면
 ```bash
@@ -288,7 +295,12 @@ $ python -m memcliff check --gpus 0,1   # 바뀐 커밋으로 env-<시각>.json�
 ```
 - `git pull`로 과제 생성기 버전이 올라간 경우에만 5단계를 `--force`로 다시 한다 (집에서 알려 준다. 잊으면 9단계 명령이 `... were built by an older generator ...`로 거부한다).
 - 이 단계 뒤의 첫 `run --phase 1`이 만드는 `results/run1/phase1/job_meta.json`의 커밋이 **사전 분석 계획에 고정된 코드 버전**이다.
-- **9단계를 시작한 뒤에는 단계 사이에도 `git pull`을 하지 않는다** (집에서 따로 지시할 때만). 커밋이 바뀌면 이미 시작한 결과 폴더는 이어서 실행되지 않는다.
+- 집에서 요청 시간 제한을 알려 주면(예: `--request-timeout 3600`) 9·11단계의 `run`·`rerun-subset` 명령에서 `--port`(또는 `--gpus`) 뒤, `2>&1 | tee ...` 앞에 붙인다 (예: `... --gpus 0,1 --port 8090 --request-timeout 3600 2>&1 | tee ...`). 알려 주지 않으면 붙이지 않는다 (기본 1,800초).
+- **9단계를 시작한 뒤에는 단계 사이에도 `git pull`을 하지 않는다** (집에서 고친 코드를 받으라고 할 때만). 받으라고 하면: 도는 명령을 멈추고(Ctrl-C 또는 `kill -INT`), `git pull`, `python -m pytest -q` 뒤 **같은 명령을 다시 실행하면 이어서 돈다**. 그때 아래 경고가 한 줄 나오는 것은 정상이고, 그 뒤의 시도 기록과 상태 줄에는 새 커밋(`repo_commit`)이 남는다:
+```text
+warning: results/run1/phase1 was started at commit 6175ebd and is resumed at commit 9c0ffee (git pull?); it goes on: the records written from now on carry repo_commit 9c0ffee
+```
+  과제·llama-server·빌드·모델·환경 변수·GPU 수나 종류가 바뀌었으면 여전히 이어서 실행되지 않는다 (`... was started with a different ...`).
 
 ---
 
@@ -302,7 +314,7 @@ $ python -m memcliff check --gpus 0,1   # 바뀐 커밋으로 env-<시각>.json�
 
 | 단계 | 내용 | 시도 수 | 쌍 |
 | --- | --- | --- | --- |
-| 1 | C1 f16-f16 → q8_0-q8_0 → q4_0-q4_0 × S1·S2·S3·S3c | 2,400 | A |
+| 1 | C1 f16-f16 → q4_0-q4_0 → q8_0-q8_0 × S1·S2·S3·S3c (확증 검정의 두 조건 먼저) | 2,400 | A |
 | 2 | C1 q4_0-f16 → f16-q4_0 → q8_0-q4_0 × S1~S3 | 1,800 | B |
 | 3 | C1 기본 3조건 × S6 (로그) | 600 | B |
 | 4 | C3 Gemma 기본 3조건 × S1~S3 | 1,800 | B |
@@ -318,12 +330,12 @@ $ tmux new -s memcliff
 ```
 **창 A** (tmux의 첫 창, 번호 0):
 ```bash
-$ cd ~/memory-cliff && conda activate "$PWD/.venv" && unset CUDA_VISIBLE_DEVICES
+$ cd ~/memory-cliff && conda activate "$PWD/.venv" && unset CUDA_VISIBLE_DEVICES && export no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
 $ python -m memcliff run --phase 1 --gpus 0,1 --port 8090 2>&1 | tee -ai results/run1/console_phase1.log
 ```
 `Ctrl-b c`로 새 창을 연다. **창 B** (번호 1):
 ```bash
-$ cd ~/memory-cliff && conda activate "$PWD/.venv" && unset CUDA_VISIBLE_DEVICES
+$ cd ~/memory-cliff && conda activate "$PWD/.venv" && unset CUDA_VISIBLE_DEVICES && export no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
 $ python -m memcliff run --phase 2 --gpus 2,3 --port 8091 2>&1 | tee -ai results/run1/console_phase2.log
 ```
 - `Ctrl-b 0`·`Ctrl-b 1`: 창 A·B로 옮긴다. `Ctrl-b d`: tmux에서 나온다 (둘 다 계속 돈다). 다시 볼 때 `tmux attach -t memcliff`.
@@ -364,23 +376,23 @@ $ pkill -u "$USER" -f "llama-server.*--port 8090"   # 쌍 A의 서버만. 쌍 B�
 - tmux·nohup 없이 그냥 띄운 실행은 터미널이 닫히면 같은 방식으로 멈춘다.
 
 화면에 나오는 것:
-- 처음에 `phase 1: C1 (llama31-8b-q4km) x f16-f16, q8_0-q8_0, q4_0-q4_0 x S1, S2, S3, S3c`.
+- 처음에 `phase 1: C1 (llama31-8b-q4km) x f16-f16, q4_0-q4_0, q8_0-q8_0 x S1, S2, S3, S3c`.
 - 조건마다 `[C1 f16-f16] 800 of 800 trials to run` → `starting llama-server f16-f16 ctx 131072` → 10회마다 `[C1 f16-f16] trial 10/800, 3.2 min` → `[C1 f16-f16] ok (ctx 131072, ... min)`.
 - 끝에 요약표 (`condition`, `status`, `ctx`, `valid`, `invalid`, `K/V in log`, `fallback`, `oom_lengths`, `log`).
-- 조건마다 `results/run1/phase1/status.jsonl`에 한 줄: `{"phase": 1, "combo": "C1", "kv": "f16-f16", "status": "ok", "ctx_used": 131072, "oom_lengths": [], "shared_gpu": false, "gpus": [0, 1], "log": "...", "ts": "..."}`. 시도마다의 기록(`answers_*.jsonl`)에는 그 시도를 처리한 서버 크기 `ctx`가 들어간다.
-- 결과 폴더를 처음 시작할 때 `job_meta.json`(과제 sha256, 저장소 커밋, llama-server 버전, 빌드 옵션, 모델 파일, 환경 변수, GPU 번호·이름·uuid)이 생긴다.
+- 조건마다 `results/run1/phase1/status.jsonl`에 한 줄: `{"phase": 1, "combo": "C1", "kv": "f16-f16", "status": "ok", "ctx_used": 131072, "oom_lengths": [], "shared_gpu": false, "gpus": [0, 1], "log": "...", "repo_commit": "6175ebd", "ts": "..."}`. 시도마다의 기록(`answers_*.jsonl`)에는 그 시도를 처리한 서버 크기 `ctx`와 코드 커밋 `repo_commit`(짧은 커밋, 고친 파일이 있으면 `-dirty`)이 들어간다.
+- 결과 폴더를 처음 시작할 때 `job_meta.json`(과제 sha256, 저장소 커밋, llama-server 버전, 빌드 옵션, 모델 파일, 환경 변수, GPU 번호·이름·uuid, 요청 시간 제한)이 생긴다.
 - 결과 폴더의 `.lock` 파일은 정상이다. 명령이 그 폴더를 쓰는 동안 잡는 잠금이고, 명령이 어떻게 끝나든 풀린다. 명령이 도는 동안 지우지 않는다. `.lock`만 있는 결과 폴더(시작 준비 중에 멈춘 명령)도 해가 없다.
 
 **단계가 끝날 때마다 (그리고 아침마다) 확인:**
-1. 요약표의 `status`가 모두 `ok`. `error`면 문제 해결 절의 `status: "error"`를, `kv_mismatch`면 아래 3번을 본다.
-2. **`ctx`가 모두 `131072`이고 `oom_lengths`가 `-`.** 상태 줄로도 확인할 수 있다 (아무것도 나오지 않아야 한다. `"status": "error"` 줄이 나오면 1번으로):
+1. 요약표의 `status`가 모두 `ok`. `error`면 문제 해결 절의 `status: "error"`를, `oom`이면 아래 2번을, `kv_mismatch`면 아래 3번을 본다.
+2. **`status`가 `oom`인 조건이 없고, `ctx`가 모두 `131072`이고 `oom_lengths`가 `-`.** 상태 줄로도 확인할 수 있다 (아무것도 나오지 않아야 한다. `"status": "error"` 줄이 나오면 1번으로):
 ```bash
 $ grep -h -v '"ctx_used": 131072, "oom_lengths": \[\]' results/run1/phase*/status.jsonl
 ```
-   실행 중에 `out of memory at ctx 131072; trying the next smaller size`나 `llama-server ran out of memory during the run at ctx 131072; restarting one step smaller for the trials that still fit`가 보여도 같다. **그 쌍을 멈추고**(Ctrl-C 또는 `kill -INT`) 다음 단계로 가지 않고, 결과를 묶어 집으로 보낸다. 다른 쌍은 계속 돌려도 된다. 이유: 32 GB 쌍에서는 모든 조건이 131,072로 켜질 것으로 보고 8-1단계가 가장 큰 조건으로 확인했다. 줄인 서버 최대 길이로 잰 시도는 같은 `ctx`의 시도와만 짝지어지므로(사전 분석 계획 4-1), 예를 들어 f16-f16이 줄어들면 H2를 평가할 수 없게 된다.
+   실행 중에 `out of memory at ctx 131072`나 `llama-server ran out of memory during the run at ctx 131072`가 보이면, 그 조건은 그 자리에서 `oom`으로 끝나고 명령은 다음 조건으로 넘어간다. 그때까지 131,072로 잰 시도 기록은 그대로 남는다. 문제 해결 절의 "메모리 부족"대로 한다 (그 쌍은 다음 단계로 가지 않고 집에 연락).
 3. `STOP: kv_mismatch in ...`이 없음 (아래).
 
-**서버 최대 길이 줄이기**는 안전장치로 남아 있다. 서버가 131,072로 켜지지 않으면 100,352 → 67,584 → … 로 한 단계씩 줄여 다시 켜고, 들어가는 길이까지만 잰다. 못 잰 길이는 `oom_lengths`에 남고 분석에서 "메모리 부족 길이"가 된다. 실행 중 서버가 메모리 부족으로 죽으면 한 단계 작은 크기로 다시 켜서 남은 시도를 잇는다. 같은 명령을 다시 실행해도 이미 메모리 부족으로 기록된 길이는 다시 시도하지 않는다 (`... complete ...; lengths [129024] not measured (out of memory in an earlier run; --retry-oom tries them again)`). 이 서버에서는 위 2번대로 멈추는 일이고, `--retry-oom`은 집과 상의한 뒤에만 붙인다.
+**서버 최대 길이는 131,072 하나다.** 메모리가 모자라면 그 조건은 `status: "oom"`으로 끝나고, 더 작은 서버로는 아무것도 재지 않는다. 줄인 크기로 잰 시도는 131,072로 잰 다른 조건의 시도와 짝지을 수 없어서(사전 분석 계획 4-1), 예를 들어 f16-f16이 줄어들면 H2를 평가할 수 없게 되기 때문이다. 같은 명령을 다시 실행하면 그 조건의 남은 시도를 다시 131,072로 시도한다 (메모리 부족은 "다시 시도할 일"이지 결과가 아니다). 예전의 줄이기를 켜는 `--allow-reduced-ctx`와 그것과만 쓰는 `--retry-oom`은 **이 순서서에서 쓰지 않는다.**
 
 **`kv_mismatch`가 나오면 그 쌍을 여기서 멈춘다.** 화면 끝에 `STOP: kv_mismatch in ...`이 나온다. 같은 명령을 다시 실행하지 말고 결과를 묶어(`bundle`) 집으로 보낸다. 그 조건은 **그 결과 폴더**(예: `run1/phase2`)에서 제외되고 (같은 조건의 다른 단계 결과는 그대로 쓰인다), 빌드를 고친 뒤 집에서 알려 주는 **새 `--run-id`**(예: `--run-id run2`)로 그 단계를 다시 잰다. 집에서 계속하라고 한 뒤 다른 단계에서 같은 조건을 돌리면 `warning: ... another job folder of this --run-id has a kv_mismatch line ...`이 나오지만 그대로 진행된다.
 
@@ -402,10 +414,15 @@ $ python -m memcliff memory-curve --combo C3 --gpu 0
 - 시간: 세 모델 합쳐 2~4시간 (어림; 집에서 다시 계산한 일정이 더 정확하다). tmux 안에서 한다.
 - 처음 줄: `memory-curve: C1 x f16-f16, ... x ctx 4096, ..., 131072 on GPU 0, one S1 task of ctx - 2048 tokens per point -> results/run1/memory/C1.jsonl`.
 - 끝에 표: `kv`, `ctx`, `status`, `idle MiB`, `loaded MiB`, `peak MiB`, `long`, `long s`, `KV MiB`, `GPU compute MiB`, `host compute MiB`. 큰 ctx에서 `status`나 `long`이 `oom`인 것은 정상이다 (16 GB 한 장에 들어가지 않음).
-- **`status`나 `long` 열에 `error` 또는 `kv_mismatch`가 있으면** 명령이 종료 코드 1로 끝난다 (`echo $?` → `1`). **멈추고** 다음 조합으로 가지 않는다. 결과를 묶어 집으로 보낸다.
-- 결과: `results/run1/memory/<조합>.jsonl`, `memory/job_meta_<조합>.json`(버전, 곡선 전후의 다른 GPU 프로세스), `memory/logs/<조합>/`(서버 로그와 점마다의 GPU 기록 `*.gpu.csv`).
+- **`status`나 `long` 열에 `error`가 있으면** 명령이 종료 코드 1로 끝난다 (`echo $?` → `1`). **같은 명령을 한 번 다시 실행한다**: 곡선은 이어서 잰다 (아래). 다시 해도 `error`가 남거나, `kv_mismatch`가 있으면 **멈추고** 다음 조합으로 가지 않는다. 결과를 묶어 집으로 보낸다.
+- GPU 메모리 읽기(`nvidia-smi`)가 실패하거나 멈추면 1초 간격으로 세 번 더 읽는다. 그래도 안 되면 그 점만 `error`로 남기고 다음 점으로 간다 (곡선 전체가 멈추지 않는다). 그때 나오는 줄 (예):
+```text
+warning: C1 f16-f16 ctx 4096: nvidia-smi could not read the GPU memory, also after 3 retries 1 s apart: TimeoutExpired: Command 'nvidia-smi' timed out after 30 seconds; this point is recorded as "error" and the curve goes on (run the same command again to measure the point again)
+```
+- 결과: `results/run1/memory/<조합>.jsonl`, `memory/job_meta_<조합>.json`(버전, 곡선 전후의 다른 GPU 프로세스, 이어서 잰 경우 `resumes`), `memory/logs/<조합>/`(서버 로그와 점마다의 GPU 기록 `*.gpu.csv`; 다시 잰 점은 `.1.log`처럼 번호가 붙고 앞의 것도 남는다).
 - `--gpu 0`을 빠뜨리면 `several GPUs are visible: pass --gpu, e.g. --gpu 0 ...`로 멈춘다.
-- 곡선은 이어서 재지 않는다. **중간에 끊긴 곡선**(Ctrl-C, 접속 끊김, 오류)이나 다시 재야 하는 곡선은 그 조합의 곡선 파일, **짝인 `job_meta_<조합>.json`**, 로그 폴더를 함께 옮긴 뒤 같은 명령을 다시 실행한다. 옮기지 않으면 `... exists (a finished or an aborted curve) and is never appended to. ...`로 거부하고 옮길 명령을 알려 준다. 분석은 `memory/<조합>.jsonl`만 읽으므로 옮긴 파일은 쓰이지 않는다. C1의 예:
+- **곡선은 이어서 잰다.** 중간에 끊긴 곡선(Ctrl-C, 접속 끊김)이나 `error` 점이 있는 곡선은 같은 명령을 다시 실행한다. 이미 `ok`·`oom`으로 기록된 점은 건너뛰고, `error` 점과 아직 없는 점만 잰다. 처음에 `resuming results/run1/memory/C1.jsonl: points recorded "ok" or "oom" are kept, the others (and "error" points) are measured`가 나온다. 이어서 잴 때 llama-server·빌드·모델·과제·환경 변수·GPU가 처음과 다르면 `... was started with a different ... move the curve, its job_meta and its logs aside to measure C1 again ...`로 거부한다 (커밋만 다르면 경고 한 줄 뒤 이어서 잰다).
+- **처음부터 다시 재야 하는 곡선**(위처럼 거부되었거나 집에서 지시한 경우)만 그 조합의 곡선 파일, **짝인 `job_meta_<조합>.json`**, 로그 폴더를 함께 옮긴 뒤 같은 명령을 실행한다. 분석은 `memory/<조합>.jsonl`만 읽으므로 옮긴 파일은 쓰이지 않는다. C1의 예:
 ```bash
 $ D=results/run1/memory/aborted-$(date -u +%Y%m%dT%H%M%SZ)
 $ mkdir -p $D && mv results/run1/memory/C1.jsonl results/run1/memory/job_meta_C1.json results/run1/memory/logs/C1 $D/
@@ -424,7 +441,7 @@ $ python -m memcliff rerun-subset --kvs q4_0-q4_0 --gpus 0 2>&1 | tee -ai result
 ```
 - 첫 줄: f16-f16 120회를 같은 GPU 쌍으로 다시 돌린다 → `results/run1/rerun/` (재현성).
 - 둘째 줄: q4_0-q4_0 120회를 **GPU 한 장**(GPU 0)으로 돌린다 → `results/run1/rerun_1gpu/` (두 장으로 나눈 결과가 한 장에도 맞는지, 설계 12-C). `--gpus 0`처럼 한 장을 주면 결과 폴더가 `rerun_1gpu`가 된다.
-- 두 명령 모두 9단계처럼 요약표의 `ctx`와 `STOP: kv_mismatch`를 확인한다.
+- 두 명령 모두 9단계처럼 요약표의 `status`(`oom` 없음), `ctx`, `STOP: kv_mismatch`를 확인한다.
 
 ## 12단계: 마지막 묶기와 복사
 ```bash
@@ -448,14 +465,18 @@ PS> Get-FileHash memcliff_run1.tar.gz -Algorithm SHA256
 - 터미널이 강제로 끊겨 llama-server가 남았는지 확인: `pgrep -u "$USER" -fa llama-server`. 남았으면 9단계처럼 그 쌍의 포트로만 끈다 (`pkill -u "$USER" -f "llama-server.*--port 8090"`, 쌍 B는 8091).
 - 한 단계를 다른 쌍에서 이어 해도 된다 (GPU 2장, 같은 V100이면 허용; GPU 번호와 포트만 바꿈). 집과 상의한 뒤에만 한다.
 - `status.jsonl`에는 실행할 때마다 줄이 붙는다 (지우거나 고치지 않는다). 결과 폴더의 `.lock`도 지우지 않는다.
-- `... was started with a different ... use a new --run-id`: 그 결과 폴더를 시작한 뒤 저장소 커밋·과제·llama-server·빌드·모델·환경 변수·GPU 수나 종류 중 무엇이 바뀌었다. 이어서 실행하면 버전이 섞이므로 거부된 것이다. 서버에서 무엇을 바꿨는지(`git status`, `git log -1`) 확인하고 집에 물어본다. 되돌릴 수 없으면 집에서 알려 주는 새 `--run-id`로 실행한다.
+- `... was started with a different ... use a new --run-id`: 그 결과 폴더를 시작한 뒤 과제·llama-server·빌드·모델·환경 변수·GPU 수나 종류 중 무엇이 바뀌었다. 이어서 실행하면 버전이 섞이므로 거부된 것이다. 서버에서 무엇을 바꿨는지(`git status`, `git log -1`) 확인하고 집에 물어본다. 되돌릴 수 없으면 집에서 알려 주는 새 `--run-id`로 실행한다.
+- 저장소 커밋만 바뀌었으면(집의 지시로 `git pull`) 거부하지 않고 `warning: ... was started at commit ... and is resumed at commit ...` 한 줄 뒤 이어서 돈다 (8-3단계). 그 뒤의 기록에는 새 커밋(`repo_commit`)이 남는다.
 
 ## 문제 해결
 메시지는 `error:`로 시작하는 줄에 나온다. 아래 인용은 코드의 문구 그대로다 (`...`은 경우마다 다른 부분).
 
-**메모리 부족 (`status: "oom"` 또는 `oom_lengths`)**
-- 이 서버(GPU 쌍)에서는 예상 밖이다. 9단계 "단계가 끝날 때마다"의 2번대로 그 쌍을 멈추고 집으로 보낸다.
-- 모든 크기에서 `oom`이면 다른 프로세스가 GPU를 쓰는지 `nvidia-smi`로 본다. 남은 llama-server가 있으면 그 쌍의 포트로만 끈다 (`pkill -u "$USER" -f "llama-server.*--port 8090"`, 쌍 B는 8091). 다시 실행할지는 집과 상의한다.
+**메모리 부족 (`status: "oom"`)**
+- 이 서버(GPU 쌍)에서는 예상 밖이다. 그 조건은 llama-server가 131,072로 켜지지 않았거나(`detail`: `out of memory at ctx 131072: llama-server did not start. ...`) 처리 중에 메모리가 모자라 죽은 것이다(`llama-server ran out of memory during the run at ctx 131072; ...`). 더 작은 서버로는 아무것도 재지 않았고, 그때까지 131,072로 잰 시도는 그대로 남는다. 명령은 다음 조건으로 넘어가 끝까지 돈다 (종료 코드 1).
+- `nvidia-smi`로 그 쌍의 GPU에 다른 사람의 프로세스가 있는지 본다. 남은 llama-server가 있으면 그 쌍의 포트로만 끈다 (`pkill -u "$USER" -f "llama-server.*--port 8090"`, 쌍 B는 8091).
+- **그 쌍은 다음 단계로 가지 않고 집에 연락한다**: `bundle`로 묶어 보내고, 다른 프로세스가 보였는지 함께 적는다. 다른 쌍은 계속 돌려도 된다.
+- 다른 사람의 프로세스가 원인이었고 그것이 끝났으면, 집의 답을 기다리는 동안 **같은 명령을 한 번 다시 실행해도 된다**. 기록된 시도는 건너뛰고 메모리 부족으로 못 잰 시도만 131,072로 다시 한다. 다시 `oom`이면 멈추고 집의 답을 기다린다.
+- `--allow-reduced-ctx`(서버 최대 길이를 줄여서 재기)는 쓰지 않는다 (9단계).
 
 **`kv_mismatch`**
 - **본 실행(`run`, `rerun-subset`) 중이면 멈추는 지점이다.** 같은 명령을 다시 실행하지 않는다. `bundle`로 결과를 묶어 집으로 보낸다.
@@ -498,6 +519,12 @@ error: another memcliff command is writing results/run1/phase1 (same --phase on 
 error: port 8090 is in use (pair B uses --port 8091). If no other memcliff command uses it, a llama-server was left running: `pgrep -u $USER -fa llama-server` shows each one's --port; stop only the one on 8090 (`kill <pid>`)
 ```
   명령에 그 쌍의 포트를 붙였는지 먼저 본다 (쌍 A `--port 8090`, 쌍 B `--port 8091`). 맞는데도 나오면 `pgrep -u "$USER" -fa llama-server`로 그 포트의 서버만 찾아 `kill <pid>`.
+  `pgrep`에 그 포트를 쓰는 내 llama-server가 없는데도 나오면 **다른 사용자**가 그 포트를 쓰는 것이다. 그 쌍의 포트를 아무도 쓰지 않는 다른 번호로 바꾼다 (예: 8092; `ss -ltn | grep ':8092 '`로 아무것도 나오지 않는 번호, 다른 쌍의 번호는 안 됨). 그 뒤 **그 쌍의 모든 명령**(placement-check, run, rerun-subset)에 바꾼 번호를 똑같이 붙이고, 바꾼 번호를 메모해 집으로 보낸다. 결과에는 영향이 없고, 이어서 실행할 때도 포트는 비교하지 않는다.
+- 잠금이 안 되는 파일 시스템 (1단계의 `df -T`가 `nfs` 등):
+```text
+warning: could not lock results/run1/phase1/.lock ([Errno 37] No locks available): this file system does not support flock; going on without the lock, so make sure no other command writes this folder (never the same --phase on both pairs)
+```
+  명령은 잠금 없이 그대로 돈다. 그 대신 두 창에 같은 `--phase`를 치면 막아 주지 못하므로 9단계의 쌍 배정을 반드시 지킨다. 이 줄이 나왔다고 집에 알린다.
 - `error: git is not on PATH: activate the conda env first (conda activate "$PWD/.venv")` (`check`): 셸 설정 줄을 치고 다시.
 - `GGML_CUDA_ENABLE_UNIFIED_MEMORY=... is set`: `unset GGML_CUDA_ENABLE_UNIFIED_MEMORY` 뒤 같은 명령을 다시 실행한다. 셸 설정 파일(`~/.bashrc` 등)에 들어 있으면 선배·집에 문의한다.
 - `the llama.cpp build is a CUDA build (GGML_CUDA=ON) but nvidia-smi ...`: `nvidia-smi`가 PATH에 있어야 한다 (선배에게 문의).

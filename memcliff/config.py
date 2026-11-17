@@ -73,6 +73,12 @@ C1_EXTRA_KVS: tuple[KVSpec, ...] = (
     KVSpec("f16", "q4_0"),
     KVSpec("q8_0", "q4_0"),
 )
+# phase 1 runs the confirmatory conditions first (f16-f16 and q4_0-q4_0: H2, H3), then q8_0-q8_0
+PHASE1_KVS: tuple[KVSpec, ...] = (
+    KVSpec("f16", "f16"),
+    KVSpec("q4_0", "q4_0"),
+    KVSpec("q8_0", "q8_0"),
+)
 
 # Model/combo table (GGUF file names may be adjusted once models are downloaded)
 COMBOS: dict[str, Combo] = {
@@ -86,7 +92,7 @@ _BASIC_SCENARIOS = (Scenario.S1, Scenario.S2, Scenario.S3)
 # Run order: design 6-1-1 items 1-5 (12-C dropped item 6, C1 x S4; item 7, the memory curve,
 # is not a phase)
 PHASES: tuple[Phase, ...] = (
-    Phase(1, "C1", BASIC_KVS, _BASIC_SCENARIOS + (Scenario.S3C,)),
+    Phase(1, "C1", PHASE1_KVS, _BASIC_SCENARIOS + (Scenario.S3C,)),
     Phase(2, "C1", C1_EXTRA_KVS, _BASIC_SCENARIOS),
     Phase(3, "C1", BASIC_KVS, (Scenario.S6,)),
     Phase(4, "C3", BASIC_KVS, _BASIC_SCENARIOS),
@@ -100,7 +106,8 @@ def trial_key(combo_id: str, kv_label: str, scenario: Scenario, length: int,
 
 
 def ctx_ladder() -> tuple[int, ...]:
-    """Server ctx sizes to step down through on OOM, largest first."""
+    """Server ctx sizes, largest (CTX_SIZE) first: the memory curve's points, and the steps
+    down on OOM of a condition run with --allow-reduced-ctx (without it only CTX_SIZE)."""
     return tuple(sorted({n + CTX_HEADROOM for n in LENGTHS}, reverse=True))
 
 

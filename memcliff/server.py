@@ -19,6 +19,11 @@ the GPUs by uuid, so a different reading of the numbers cannot pick other GPUs.
 The effective context is read from the log as well: llama.cpp caps the server slot
 (e.g. at the model's training context) without failing, so `check_ctx` compares the
 slot context with the requested `-c`.
+
+Every HTTP call to llama-server on 127.0.0.1 (readiness check here, trials, tokenizer,
+memory curve) goes through `local_session()`, which ignores the proxy variables of the
+environment (`http_proxy`, `HTTP_PROXY`, `all_proxy`, ...): with one set, requests would
+send them to the proxy and llama-server would never look ready.
 """
 from __future__ import annotations
 
@@ -34,6 +39,18 @@ from typing import IO, Mapping, Sequence
 import requests
 
 from memcliff.config import KVSpec
+
+
+def local_session() -> requests.Session:
+    """A requests session for llama-server on 127.0.0.1 that ignores the environment's proxy
+    variables (and .netrc): trust_env False."""
+    session = requests.Session()
+    session.trust_env = False
+    return session
+
+
+# the session of every call to the local llama-server (calls are sequential in one process)
+LOCAL_HTTP = local_session()
 
 
 class ServerStartError(RuntimeError):
@@ -291,7 +308,7 @@ class LlamaServer:
                            f"log tail:\n{self._tail()}")
                     raise (ServerOOM if _is_oom(text) else ServerStartError)(msg)
                 try:
-                    if requests.get(url, timeout=2).status_code == 200:
+                    if LOCAL_HTTP.get(url, timeout=2).status_code == 200:
                         break
                 except requests.RequestException:
                     pass  # not listening yet

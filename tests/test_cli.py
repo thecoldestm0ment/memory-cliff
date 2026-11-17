@@ -2,18 +2,24 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
+import http.server
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import tarfile
+import threading
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
+import requests
 
 from memcliff import cli, memory, runner
 from memcliff import tasks as tasks_mod
@@ -22,8 +28,11 @@ from memcliff.config import (
     COMBOS, LENGTHS, MEMORY_CURVE_CTXS, KVSpec, Scenario, ctx_ladder, trial_key,
 )
 from memcliff.runner import RunAborted, RunSummary
-from memcliff.server import ServerFeatures, ServerOOM, ServerStartError, parse_server_log
+from memcliff.server import (
+    LlamaServer, ServerFeatures, ServerOOM, ServerStartError, parse_server_log,
+)
 from memcliff.tasks import Task, read_tasks, write_tasks
+from memcliff.tokenizer import ServerTokenizer
 
 FIXTURES = Path(__file__).parent / "fixtures"
 C1 = COMBOS["C1"]
@@ -182,6 +191,7 @@ class World:
         self.tried: list[int] = []
         self.calls: list[list[int]] = []
         self.stamps: list = []
+        self.timeouts: list = []
         world = self
 
         class FakeServer:
@@ -223,6 +233,7 @@ class World:
                       after_first=None, stamp=None):
         self.calls.append([t.length for t in tasks])
         self.stamps.append(stamp)
+        self.timeouts.append(timeout_s)
         srv = self.servers[-1]
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
         with open(out_path, "a") as f:
@@ -286,7 +297,7 @@ def test_condition_ok_writes_status_line(world, tmp_path):
     assert cli._run_one_condition(C1, F16, job) == "ok"
     [rec] = _status_lines(job)
     assert set(rec) == {"phase", "combo", "kv", "status", "ctx_used", "oom_lengths",
-                        "shared_gpu", "gpus", "log", "ts"}
+                        "shared_gpu", "gpus", "log", "repo_commit", "ts"}
     assert rec["gpus"] == []                  # no GPU selected (CPU at home)
     assert rec["phase"] == 1 and rec["combo"] == "C1" and rec["kv"] == "f16-f16"
     assert rec["status"] == "ok" and rec["ctx_used"] == 131072 and rec["oom_lengths"] == []
@@ -308,6 +319,7 @@ def test_status_line_is_fsynced(tmp_path, monkeypatch):
 def test_condition_start_oom_steps_down_and_records_oom_lengths(world, tmp_path):
     w = world(max_ctx=100352)
     job = _job(tmp_path, [_task(S1, 2048), _task(S1, 129024)])
+    job.allow_reduced_ctx = True                  # the ladder (--allow-reduced-ctx) from here on
     assert cli._run_one_condition(C1, F16, job) == "ok"
     [rec] = _status_lines(job)
     assert w.tried == [131072, 100352] and w.calls == [[2048]]
@@ -317,6 +329,7 @@ def test_condition_start_oom_steps_down_and_records_oom_lengths(world, tmp_path)
 def test_condition_every_ctx_oom(world, tmp_path):
     w = world(max_ctx=0)
     job = _job(tmp_path, [_task(S1, 2048), _task(S1, 8192)])
+    job.allow_reduced_ctx = True
     assert cli._run_one_condition(C1, F16, job) == "oom"
     [rec] = _status_lines(job)
     assert rec["status"] == "oom" and rec["ctx_used"] is None and rec["oom_lengths"] == [2048, 8192]
@@ -327,6 +340,7 @@ def test_mid_run_oom_restarts_one_step_smaller(world, tmp_path):
     # server dies out of memory at 98304 tokens: restart at 100352 for what still fits
     w = world(crash_at=98304)
     job = _job(tmp_path, [_task(S1, 2048), _task(S1, 98304), _task(S1, 129024)])
+    job.allow_reduced_ctx = True
     assert cli._run_one_condition(C1, F16, job) == "ok"
     [rec] = _status_lines(job)
     assert w.tried == [131072, 100352]
@@ -338,6 +352,7 @@ def test_mid_run_oom_restarts_one_step_smaller(world, tmp_path):
 def test_mid_run_oom_at_longest_length_marks_it(world, tmp_path):
     w = world(crash_at=129024)
     job = _job(tmp_path, [_task(S1, 2048), _task(S1, 129024)])
+    job.allow_reduced_ctx = True
     assert cli._run_one_condition(C1, F16, job) == "ok"
     [rec] = _status_lines(job)
     assert w.tried == [131072] and w.calls == [[2048, 129024]]
@@ -621,14 +636,16 @@ def _fresh_job(job: cli.Job) -> cli.Job:
     return cli.Job(name=job.name, phase=job.phase, combo=job.combo, scenarios=job.scenarios,
                    cells=job.cells, out_dir=job.out_dir, tasks_dir=job.tasks_dir,
                    binary=job.binary, model_path=job.model_path, port=job.port,
-                   gpus=job.gpus, _tasks=list(job.tasks()), _feats=NO_FEATS)
+                   allow_reduced_ctx=job.allow_reduced_ctx, gpus=job.gpus,
+                   _tasks=list(job.tasks()), _feats=NO_FEATS)
 
 
 def test_records_carry_the_server_ctx(world, tmp_path):
     w = world(crash_at=98304)
     job = _job(tmp_path, [_task(S1, 2048), _task(S1, 98304), _task(S1, 129024)])
+    job.allow_reduced_ctx = True
     cli._run_one_condition(C1, F16, job)
-    assert w.stamps == [{"ctx": 131072}, {"ctx": 100352}]
+    assert [s["ctx"] for s in w.stamps] == [131072, 100352]
     recs = [json.loads(line) for line in job.answers_path(F16).read_text().splitlines()]
     assert [(r["trial"].split("|")[3], r["ctx"]) for r in recs] == [("2048", 131072),
                                                                    ("98304", 100352)]
@@ -638,6 +655,7 @@ def test_rerun_does_not_retry_lengths_recorded_as_oom(world, tmp_path, capsys):
     # C2 f16-f16 on 24 GB: 128K does not fit; re-running the phase must not lose the condition
     w = world(max_ctx=100352)
     job = _job(tmp_path, [_task(S1, 2048), _task(S1, 129024)])
+    job.allow_reduced_ctx = True
     assert cli._run_one_condition(C1, F16, job) == "ok"
     n_servers = len(w.servers)
     again = _fresh_job(job)
@@ -651,6 +669,7 @@ def test_rerun_does_not_retry_lengths_recorded_as_oom(world, tmp_path, capsys):
 def test_retry_oom_tries_the_oom_lengths_again(world, tmp_path):
     w = world(max_ctx=100352)
     job = _job(tmp_path, [_task(S1, 2048), _task(S1, 129024)])
+    job.allow_reduced_ctx = True
     cli._run_one_condition(C1, F16, job)
     w.max_ctx = 131072                                   # e.g. the GPU was shared before
     again = _fresh_job(job)
@@ -664,6 +683,7 @@ def test_retry_oom_tries_the_oom_lengths_again(world, tmp_path):
 def test_transient_error_on_rerun_keeps_oom_lengths(world, tmp_path):
     w = world(max_ctx=100352, request_fail=frozenset({(2048, 1)}))
     job = _job(tmp_path, [_task(S1, 2048, d=0), _task(S1, 2048, d=1), _task(S1, 129024)])
+    job.allow_reduced_ctx = True
     assert cli._run_one_condition(C1, F16, job) == "ok"          # one request failure left
     w.start_error = ServerStartError("port 8090 is already in use")
     assert cli._run_one_condition(C1, F16, _fresh_job(job)) == "error"
@@ -727,7 +747,7 @@ def test_job_meta_written_once_and_checked_on_resume(world, tmp_path):
     assert len(meta["repo"]["commit"]) == 40 and isinstance(meta["repo"]["dirty"], bool)
     assert meta["model"] == {"file": "model.gguf", "bytes": 4}
     cli._run_one_condition(C1, KVSpec("q8_0", "q8_0"), _fresh_job(job))   # same versions: fine
-    meta["repo"]["commit"] = "0" * 40
+    meta["llama_server_version"] = "version: 1 (0000000)"
     meta_path.write_text(json.dumps(meta))
     with pytest.raises(cli.SetupError, match="--run-id"):
         cli._run_one_condition(C1, KVSpec("q4_0", "q4_0"), _fresh_job(job))
@@ -809,8 +829,8 @@ def test_dry_run_default_is_36_trials_plus_capture(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     seen = _capture_conditions(monkeypatch)
     assert main(["dry-run", "--capture-fallback"]) == 0
-    assert [(c, kv, cap) for c, kv, cap, _ in seen] == [
-        ("C1", "f16-f16", False), ("C1", "q8_0-q8_0", False), ("C1", "q4_0-q4_0", False),
+    assert [(c, kv, cap) for c, kv, cap, _ in seen] == [            # phase order (phase 1 first)
+        ("C1", "f16-f16", False), ("C1", "q4_0-q4_0", False), ("C1", "q8_0-q8_0", False),
         ("C1", "q4_0-f16", False), ("C1", "f16-q4_0", False), ("C1", "q8_0-q4_0", False),
         ("C1", "q5_1-q5_1", True)]
     job = seen[0][3]
@@ -925,15 +945,15 @@ def test_run_phase_uses_full_grid(monkeypatch, tmp_path):
     job = seen[0][3]
     assert job.out_dir == Path("results") / "run1" / "phase1" and job.phase == 1
     assert len(job.cells) == 4 * len(LENGTHS) * 5 * 5   # S1, S2, S3, S3c
-    assert job.retry_oom is False
+    assert job.retry_oom is False and job.allow_reduced_ctx is False
 
 
 def test_retry_oom_option_reaches_the_job(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     seen = _capture_conditions(monkeypatch)
-    assert main(["run", "--phase", "5", "--retry-oom"]) == 0
-    assert all(job.retry_oom for *_, job in seen)
+    assert main(["run", "--phase", "5", "--retry-oom", "--allow-reduced-ctx"]) == 0
+    assert all(job.retry_oom and job.allow_reduced_ctx for *_, job in seen)
 
 
 # ---------------------------------------------------------------- copy-check
@@ -1237,15 +1257,38 @@ def test_memory_curve_records_processes_after_an_interrupted_curve(monkeypatch, 
     assert meta["gpu_processes_after"] == [{"pid": 9, "name": "python", "used_mib": 100}]
 
 
-def test_memory_curve_existing_file_says_how_to_move_it(monkeypatch, tmp_path, capsys):
-    args = _memory_curve_env(monkeypatch, tmp_path, [[]])
+def test_memory_curve_resumes_in_the_same_run(monkeypatch, tmp_path, capsys):
+    # an interrupted curve (or one with error points) is measured further by the same command:
+    # job_meta keeps the first start and records the resume; a changed build is refused
+    args = _memory_curve_env(monkeypatch, tmp_path, [[]] * 8)
+    calls = []
+    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: calls.append((a, k)) or [])
+    assert main(args) == 0
     mem = tmp_path / "results" / "run1" / "memory"
-    mem.mkdir(parents=True)
-    (mem / "C2.jsonl").write_text("{}\n")
-    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: pytest.fail("must not run"))
-    assert main(args) == 2
+    point = memory.MemPoint("C2", "f16-f16", 4096, 500, 6000, 512.0, 300.0, "ok", 0.0, False)
+    (mem / "C2.jsonl").write_text(json.dumps(asdict(point)) + "\n")
+    first = json.loads((mem / "job_meta_C2.json").read_text())
+    assert main(args) == 0                                  # resumed, not refused
+    assert len(calls) == 2 and calls[1][0][5] == Path("results") / "run1" / "memory" / "C2.jsonl"
+    assert calls[1][1]["on_error"] is cli._warn             # a point that fails says so
+    meta = json.loads((mem / "job_meta_C2.json").read_text())
+    assert {k: meta[k] for k in first} == first             # the first start is kept
+    [resume] = meta["resumes"]
+    assert resume["points_before"] == 1 and resume["repo"] == first["repo"]
+    assert resume["gpu_processes_before"] == [] and resume["gpu_processes_after"] == []
+    assert "warning" not in capsys.readouterr().err
+    # another commit (git pull): a warning, the curve goes on
+    changed = {**meta, "repo": {"commit": "0" * 40, "dirty": False}}
+    (mem / "job_meta_C2.json").write_text(json.dumps(changed))
+    assert main(args) == 0 and len(calls) == 3
+    assert "0000000" in capsys.readouterr().err
+    # another llama-server: refused, with the commands that start the curve again
+    changed["llama_server_version"] = "version: 1 (0000000)"
+    (mem / "job_meta_C2.json").write_text(json.dumps(changed))
+    assert main(args) == 2 and len(calls) == 3
     err = capsys.readouterr().err
-    assert "mkdir -p" in err and "mv" in err and "job_meta_C2.json" in err and "step 10" in err
+    assert "llama_server_version" in err and "mkdir -p" in err and "mv" in err
+    assert "job_meta_C2.json" in err and "step 10" in err
 
 
 def test_memory_curve_refuses_shared_gpu(monkeypatch, tmp_path, capsys):
@@ -1875,7 +1918,7 @@ def test_job_meta_compares_gpus_by_count_only():
     assert cli._job_meta_changes(meta, {**meta, "gpus": [2, 3]}) == []
     assert cli._job_meta_changes(meta, {**meta, "gpus": [0]}) == ["gpus"]
     assert cli._job_meta_changes(meta, {**meta, "gpu_names": [V100, "Tesla P100"]}) == ["gpu_names"]
-    assert cli._job_meta_changes(meta, {**meta, "repo": {"commit": "d"}}) == ["repo"]
+    assert cli._job_meta_changes(meta, {**meta, "repo": {"commit": "d"}}) == []   # warned only
     # a folder started before GPU selection existed has no gpus entry: not the same
     old = {"repo": {"commit": "c"}}
     assert cli._job_meta_changes(old, meta) == ["gpus", "gpu_names"]
@@ -2210,7 +2253,7 @@ def test_placement_check_names_out_of_memory(world, tmp_path, monkeypatch, capsy
     assert main(["placement-check", "--gpus", "0,1", *common]) == 1
     report = json.loads((tmp_path / "results" / "run1" / "placement_C2_gpus0-1" / "placement.json"
                          ).read_text())
-    assert report["status"] == "ok" and report["oom_lengths"] == [129024]
+    assert report["status"] == "oom" and report["oom_lengths"] == [129024]
     assert report["ok"] is False and not any(t["valid"] for t in report["trials"])
     err = capsys.readouterr().err
     assert "out of memory at 129024 tokens" in err and "not recorded" not in err
@@ -2372,3 +2415,233 @@ def test_bundle_while_a_command_holds_a_job_folder(monkeypatch, tmp_path):
         assert main(["bundle"]) == 0
     with tarfile.open(tmp_path / "memcliff_run1.tar.gz") as tar:
         assert "results/run1/phase2/status.jsonl" in tar.getnames()
+
+
+# ---------------------------------------------------------------- code review fixes (Task 20)
+def test_run_oom_at_full_ctx_records_nothing_and_resume_retries(world, tmp_path, capsys):
+    # another user's process holds GPU memory overnight: llama-server does not start at
+    # 131072. Nothing is measured at a smaller ctx (such trials pair with nothing: H2/H3); the
+    # condition ends "oom", the next one runs, and the same command tries it again
+    w = world(max_ctx=100352)
+    q4 = KVSpec("q4_0", "q4_0")
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 129024)])
+    assert cli._run_job(job, (F16, q4)) == 1
+    assert w.tried == [131072, 131072] and w.calls == []
+    assert not job.answers_path(F16).exists() and not job.answers_path(q4).exists()
+    lines = _status_lines(job)
+    assert [(r["kv"], r["status"], r["ctx_used"], r["oom_lengths"]) for r in lines] == [
+        ("f16-f16", "oom", None, [2048, 129024]), ("q4_0-q4_0", "oom", None, [2048, 129024])]
+    assert "131072" in lines[0]["detail"] and "--allow-reduced-ctx" in lines[0]["detail"]
+    assert "trying the next smaller size" not in capsys.readouterr().out
+    # the memory is free again: the same command runs every trial at 131072
+    w.max_ctx = 131072
+    assert cli._run_job(_fresh_job(job), (F16, q4)) == 0
+    assert w.tried[2:] == [131072, 131072] and w.calls == [[2048, 129024]] * 2
+    assert [(r["status"], r["ctx_used"], r["oom_lengths"]) for r in _status_lines(job)[2:]] == [
+        ("ok", 131072, []), ("ok", 131072, [])]
+    # out of memory during the run: the answers before it stay (all at 131072), no smaller
+    # server is started, and a resume runs only what is left
+    (tmp_path / "b").mkdir()
+    w2 = world(crash_at=129024)
+    job2 = _job(tmp_path / "b", [_task(S1, 2048), _task(S1, 129024)])
+    assert cli._run_one_condition(C1, F16, job2) == "oom"
+    [rec] = _status_lines(job2)
+    assert (rec["ctx_used"], rec["oom_lengths"]) == (131072, [129024])
+    assert "ran out of memory during the run at ctx 131072" in rec["detail"]
+    assert w2.tried == [131072] and w2.calls == [[2048, 129024]]
+    assert cli._run_one_condition(C1, F16, _fresh_job(job2)) == "ok"
+    assert w2.tried == [131072, 131072] and w2.calls[-1] == [129024]
+    recs = [json.loads(x) for x in job2.answers_path(F16).read_text().splitlines()]
+    assert {r["ctx"] for r in recs} == {131072}
+
+
+def test_allow_reduced_ctx_keeps_ladder(world, tmp_path, monkeypatch, capsys):
+    # the old behaviour stays available, only with --allow-reduced-ctx: start smaller and
+    # record the lengths that do not fit (the runbook never uses it)
+    w = world(max_ctx=100352)
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 129024)])
+    job.allow_reduced_ctx = True
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    assert w.tried == [131072, 100352] and w.calls == [[2048]]
+    [rec] = _status_lines(job)
+    assert (rec["status"], rec["ctx_used"], rec["oom_lengths"]) == ("ok", 100352, [129024])
+    assert "trying the next smaller size" in capsys.readouterr().out
+    # the option reaches the job of every condition command; without it, no ladder
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(cli, "placement_report",
+                        lambda job, kv, status: {"ok": True, "problems": [], "gpus": [], "trials": []})
+    seen = _capture_conditions(monkeypatch)
+    monkeypatch.setattr(cli, "_copy_check", lambda combo, job: [cli._run_one_condition(
+        combo, F16, job), 0][1])                         # its table needs task files
+    for command in (["run", "--phase", "1"], ["dry-run"], ["copy-check"], ["rerun-subset"],
+                    ["placement-check", "--gpus", "0,1"]):
+        for extra, expected in (([], False), (["--allow-reduced-ctx"], True)):
+            seen.clear()
+            assert main(command + extra) == 0, command + extra
+            assert seen and all(job.allow_reduced_ctx is expected for *_, job in seen)
+    # --retry-oom (lengths an earlier ladder run left out) goes only with the ladder
+    seen.clear()
+    assert main(["run", "--phase", "5", "--retry-oom"]) == 2 and seen == []
+    assert "--retry-oom goes only with --allow-reduced-ctx" in capsys.readouterr().err
+
+
+def test_resume_after_code_change_warns_and_continues(world, tmp_path, monkeypatch, capsys):
+    # a git pull mid-phase (the only repair path on the server) must not make the phase
+    # unresumable: the commit is recorded and warned about, not compared
+    w = world()
+    states = iter([{"commit": "a" * 40, "dirty": False}, {"commit": "b" * 40, "dirty": True}])
+    monkeypatch.setattr(cli, "_repo_state", lambda: next(states))
+    job = _job(tmp_path, [_task(S1, 2048)])
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    assert "warning" not in capsys.readouterr().err
+    assert cli._run_one_condition(C1, KVSpec("q4_0", "q4_0"), _fresh_job(job)) == "ok"
+    warnings = [x for x in capsys.readouterr().err.splitlines() if x.startswith("warning:")]
+    assert len(warnings) == 1 and "aaaaaaa" in warnings[0] and "bbbbbbb-dirty" in warnings[0]
+    assert len(w.servers) == 2
+    meta = json.loads((job.out_dir / "job_meta.json").read_text())
+    assert meta["repo"] == {"commit": "a" * 40, "dirty": False}       # the folder's first start
+    assert [r["repo_commit"] for r in _status_lines(job)] == ["aaaaaaa", "bbbbbbb-dirty"]
+
+
+def test_trial_records_carry_repo_commit(world, tmp_path, monkeypatch):
+    w = world()
+    monkeypatch.setattr(cli, "_repo_state",
+                        lambda: {"commit": "0123456789abcdef" + "0" * 24, "dirty": False})
+    job = _job(tmp_path, [_task(S1, 2048), _task(S1, 8192)])
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    assert w.stamps == [{"ctx": 131072, "repo_commit": "0123456"}]
+    recs = [json.loads(x) for x in job.answers_path(F16).read_text().splitlines()]
+    assert [(r["ctx"], r["repo_commit"]) for r in recs] == [(131072, "0123456")] * 2
+    assert _status_lines(job)[0]["repo_commit"] == "0123456"
+    # git could not tell: null, never a guess
+    assert cli._commit_label({"commit": None, "dirty": None}) is None
+    assert cli._commit_label({"commit": "f" * 40, "dirty": None}) == "fffffff"
+
+
+def test_lock_the_file_system_cannot_take_warns_and_goes_on(world, tmp_path, monkeypatch, capsys):
+    # e.g. NFS without lock support (ENOLCK): every command would be blocked; warn and run
+    w = world()
+    common = _small_phase_setup(monkeypatch, tmp_path)
+
+    def no_locks(fd, operation):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(cli.fcntl, "flock", no_locks)
+    assert main(["run", "--phase", "1", *common]) == 0
+    warnings = [x for x in capsys.readouterr().err.splitlines() if x.startswith("warning:")]
+    assert len(warnings) == 1 and "No locks available" in warnings[0]
+    assert "going on without the lock" in warnings[0]
+    assert len(w.servers) == 3
+
+
+def test_phase_1_runs_the_confirmatory_conditions_first(monkeypatch, tmp_path):
+    # f16-f16 and q4_0-q4_0 (H2, H3) before q8_0-q8_0; the other phases keep their order
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    order = {}
+    for n in (1, 3, 4, 5):
+        seen.clear()
+        assert main(["run", "--phase", str(n)]) == 0
+        order[n] = [kv for _, kv, _, _ in seen]
+    assert order[1] == ["f16-f16", "q4_0-q4_0", "q8_0-q8_0"]
+    assert order[3] == order[4] == order[5] == ["f16-f16", "q8_0-q8_0", "q4_0-q4_0"]
+
+
+def test_request_timeout_reaches_the_runner_and_job_meta(world, tmp_path, monkeypatch, capsys):
+    # a 129K trial slower than the default limit on these GPUs: the option raises it
+    w = world()
+    common = _small_phase_setup(monkeypatch, tmp_path)
+    assert main(["run", "--phase", "1", "--request-timeout", "3600", *common]) == 0
+    assert w.timeouts == [3600.0] * 3
+    phase1 = tmp_path / "results" / "run1" / "phase1"
+    assert json.loads((phase1 / "job_meta.json").read_text())["request_timeout_s"] == 3600.0
+    # recorded, not compared: the folder resumes with another value (here the default)
+    (phase1 / "answers_C1_q4_0-q4_0.jsonl").unlink()
+    assert main(["run", "--phase", "1", *common]) == 0
+    assert w.timeouts[3:] == [runner.REQUEST_TIMEOUT_S]
+    for bad in ("0", "-5", "soon"):
+        assert main(["run", "--phase", "1", "--request-timeout", bad, *common]) == 2
+        assert "--request-timeout" in capsys.readouterr().err
+    parser = cli._parser()
+    for command in (["dry-run"], ["copy-check"], ["rerun-subset"],
+                    ["placement-check", "--gpus", "0,1"]):
+        assert parser.parse_args(command + ["--request-timeout", "900"]).request_timeout == 900.0
+        assert parser.parse_args(command).request_timeout == runner.REQUEST_TIMEOUT_S
+
+
+class _LocalLlama(http.server.BaseHTTPRequestHandler):
+    """A stand-in llama-server on 127.0.0.1: /health (503 once, then 200), /tokenize and
+    /completion (the prompt's third word is its token count, as in _task prompts; else 1)."""
+    health_calls = 0
+
+    def _send(self, body: dict, status: int = 200) -> None:
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        type(self).health_calls += 1
+        self._send({"status": "ok"}, 503 if type(self).health_calls == 1 else 200)
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/tokenize":
+            self._send({"tokens": [1, 2]})
+            return
+        try:
+            n = int(body["prompt"].split()[2])
+        except (IndexError, ValueError):
+            n = 1
+        self._send({"content": "ans", "truncated": False, "tokens_evaluated": n,
+                    "timings": {"prompt_per_second": 500.0, "predicted_per_second": 50.0}})
+
+    def log_message(self, *args):
+        pass
+
+
+def test_local_calls_ignore_http_proxy(monkeypatch, tmp_path):
+    # an http_proxy in the shell sent the calls to 127.0.0.1 to the proxy, so llama-server
+    # never looked ready ("not ready after 600s"). Every local call must go direct
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LocalLlama)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    with socket.socket() as s:                          # a proxy port nothing listens on
+        s.bind(("127.0.0.1", 0))
+        proxy = f"http://127.0.0.1:{s.getsockname()[1]}"
+    for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy",
+                 "ALL_PROXY"):
+        monkeypatch.setenv(name, proxy)
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with pytest.raises(requests.exceptions.ProxyError):     # what the environment does
+            requests.get(f"{base}/health", timeout=5)
+        # the readiness check of llama-server
+        fake = tmp_path / "llama-server"
+        fake.write_text(f'#!/bin/sh\ncat "{FIXTURES / "server_log_cpu_q4_0_f16.txt"}"\n'
+                        "exec sleep 60\n")
+        fake.chmod(0o755)
+        with LlamaServer([str(fake)], tmp_path / "server.log", port) as srv:
+            assert srv.start(timeout_s=10).k_type == "q4_0"
+        # the tokenizer (gen-tasks), the trials, the memory curve's requests, the CLI's post
+        assert ServerTokenizer(base).tokenize("a b") == [1, 2]
+        task = _task(S1, 2048)
+        summary = runner.run_condition(base, [task], "C1", F16, tmp_path / "answers.jsonl")
+        assert (summary.done, summary.invalid) == (1, 0)
+        monkeypatch.setattr(memory, "LlamaServer", World().server_cls)
+        [point] = memory.measure_memory_curve(
+            tmp_path / "bin", "C1", tmp_path / "m.gguf", (F16,), (4096,), tmp_path / "mem.jsonl",
+            feats=NO_FEATS, port=port, log_dir=tmp_path / "logs", used_mib=lambda: 0,
+            sleep=lambda s: None, long_prompts={4096: (task.prompt, task.prompt_tokens)})
+        assert (point.status, point.long_status) == ("ok", "ok")
+        post = cli._progress_post("C1 f16-f16", 1)
+        assert post(f"{base}/completion", json={"prompt": "x"}, timeout=5).status_code == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

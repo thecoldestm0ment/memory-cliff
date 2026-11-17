@@ -1,5 +1,6 @@
 import inspect
 import json
+import subprocess
 import time
 from contextlib import contextmanager
 from dataclasses import fields
@@ -666,8 +667,9 @@ def test_long_request_peak_without_sampler_rows_is_the_reading_after(monkeypatch
     # no usable row of the curve GPU: the reading right after the request is the peak
     pts, _, _ = _long_curve(monkeypatch, tmp_path, _answer(), _row(1, 9999) + "garbage\n")
     assert (pts[0].peak_mib, pts[0].long_status) == (5200, "ok")
-    # a reading after the request above every sampled row is the peak too
-    pts, _, _ = _long_curve(monkeypatch, tmp_path, _answer(), _row(0, 5000),
+    # a reading after the request above every sampled row is the peak too (another curve: the
+    # same file would resume, keeping the point above)
+    pts, _, _ = _long_curve(monkeypatch, tmp_path / "b", _answer(), _row(0, 5000),
                             readings=(1000, 3000, 3000, 3000, 5600))
     assert pts[0].peak_mib == 5600
 
@@ -851,3 +853,81 @@ def test_sampler_unavailable(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="nvidia-smi"):
         with GpuSampler(tmp_path / "gpu.csv"):
             pass
+
+
+# --- reading failures and resuming (Task 20) -------------------------------------------
+
+def test_memory_curve_gpu_read_failure_retries_then_marks_the_point(monkeypatch, tmp_path):
+    # one failed or hung nvidia-smi read must not end the whole curve: it is retried 3 times,
+    # 1 s apart; still failing, the point is recorded as "error" and the next point is measured
+    server_cls = _fake_server_class()
+    monkeypatch.setattr(memory, "LlamaServer", server_cls)
+    hung = subprocess.TimeoutExpired("nvidia-smi", 30)
+    reads = iter([hung] * 4                                           # 4096: idle, 1 + 3 retries
+                 + [subprocess.CalledProcessError(9, "nvidia-smi"), 1000, 2000, 2000, 2000]
+                 + [1000] + [OSError("nvidia-smi: driver not loaded")] * 4)   # 32768: loaded
+
+    def read(indices=(0,)):
+        value = next(reads)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(memory, "_used_mib", read)
+    sleeps, notes = [], []
+    out = tmp_path / "mem.jsonl"
+    pts = measure_memory_curve(Path("bin"), "C1", Path("m.gguf"), (F16,), (4096, 16384, 32768),
+                               out, feats=NO_FEATS, post=server_cls.post, sleep=sleeps.append,
+                               on_error=notes.append)
+    assert [(p.ctx, p.status, p.idle_mib, p.loaded_mib) for p in pts] == [
+        (4096, "error", None, None), (16384, "ok", 1000, 2000), (32768, "error", 1000, 1000)]
+    assert sleeps == [1.0, 1.0, 1.0,  1.0, 0.5, 0.5,  1.0, 1.0, 1.0]
+    assert len(server_cls.posts) == 2               # no server for 4096: its idle reading failed
+    assert len(notes) == 2 and "ctx 4096" in notes[0] and "timed out" in notes[0]
+    assert "ctx 32768" in notes[1] and "driver not loaded" in notes[1]
+    assert all("3 retries" in n and "again" in n for n in notes)
+    assert [json.loads(x)["status"] for x in out.read_text().splitlines()] == [
+        "error", "ok", "error"]
+
+
+def test_memory_curve_resume_skips_recorded_points(monkeypatch, tmp_path):
+    # the same --run-id again: points recorded "ok" or "oom" are kept, an "error" point is
+    # measured again (its earlier server log kept), a line cut off by the interruption dropped
+    out, logs = tmp_path / "mem.jsonl", tmp_path / "logs"
+    ctxs = (4096, 16384, 32768)
+    first = _fake_server_class(fail={16384: ServerOOM("oom"), 32768: ServerStartError("boom")})
+    monkeypatch.setattr(memory, "LlamaServer", first)
+    monkeypatch.setattr(memory, "_used_mib", lambda indices=(0,): 1000)
+    common = dict(feats=NO_FEATS, log_dir=logs, sleep=NO_SLEEP)
+    args = (Path("bin"), "C1", Path("m.gguf"), (F16,), ctxs, out)
+    pts = measure_memory_curve(*args, post=first.post, **common)
+    assert [p.status for p in pts] == ["ok", "oom", "error"]
+    logs.mkdir()
+    (logs / "C1_f16-f16_32768.log").write_text("the failed start\n")   # LlamaServer writes it
+    with open(out, "a") as f:
+        f.write('{"combo_id": "C1", "kv": "f16-f16", "ctx": 65')          # cut off
+    seen = []
+    again = _fake_server_class(seen=seen)
+    monkeypatch.setattr(memory, "LlamaServer", again)
+    pts = measure_memory_curve(*args, post=again.post, **common)
+    assert [(p.ctx, p.status) for p in pts] == [(4096, "ok"), (16384, "oom"), (32768, "ok")]
+    assert [(c[c.index("-c") + 1], log.name) for c, log, _ in seen] == [
+        ("32768", "C1_f16-f16_32768.1.log")]
+    assert (logs / "C1_f16-f16_32768.log").read_text() == "the failed start\n"
+    assert [(p["ctx"], p["status"]) for p in map(json.loads, out.read_text().splitlines())] == [
+        (4096, "ok"), (16384, "oom"), (32768, "error"), (32768, "ok")]
+    # complete: nothing is started again
+    seen.clear()
+    pts = measure_memory_curve(*args, post=again.post, **common)
+    assert seen == [] and [p.status for p in pts] == ["ok", "oom", "ok"]
+
+
+def test_memory_curve_resume_repeats_a_long_request_that_failed(monkeypatch, tmp_path):
+    # status "ok" but the long request ended in "error" (e.g. no answer in time): not settled
+    pts, _, _ = _long_curve(monkeypatch, tmp_path, _fail(status=500))
+    assert (pts[0].status, pts[0].long_status) == ("ok", "error")
+    pts, posts, events = _long_curve(monkeypatch, tmp_path, _answer())
+    assert (pts[0].status, pts[0].long_status) == ("ok", "ok") and len(posts) == 2
+    assert ("sampler on", tmp_path / "logs" / "C1_f16-f16_4096.1.gpu.csv") in events
+    pts, posts, _ = _long_curve(monkeypatch, tmp_path, _answer())
+    assert posts == [] and (pts[0].status, pts[0].long_status) == ("ok", "ok")
