@@ -1038,3 +1038,22 @@ def test_h4_grouping_and_char_match_histogram(): ...
 9. 사전 분석 계획 부록 B: ctx 사다리 문장을 "본 실행은 131,072 하나, 메모리 부족이면 기록 없이 멈춤"으로, 커밋 비교 문장을 "기록·경고"로. 변경 기록 한 줄(2026-11-17, 코드 평가 반영)
 
 **커밋:** `fix: no reduced-ctx data in runs, code changes warn on resume, local calls bypass proxies; runbook` (Claude 줄 없음)
+
+### Task 21: 72시간 상한 — 핵심과 우선순위 단계, 단계 목록 실행 (설계 12-D)
+
+**Spec:** `docs/design.md` 12-D절 (승인 2026-11-17). Task 20 뒤에 한다.
+
+**Files:** `memcliff/config.py` (`PHASES`), `memcliff/cli.py` (`run --phases`, `gen-tasks`의 S1), `memcliff/analysis.py` (단계 번호에 기대는 곳이 있으면), `docs/preregistration.md`, `docs/design.md` 6-1-1·6-6, `docs/runbook.md`, 테스트
+
+**내용:**
+- `PHASES`를 12-D의 순서로 다시 정의: 1 (C1 × f16-f16·q4_0-q4_0·q8_0-q8_0 × S1·S2·S3·S3c, Task 20의 KV 순서 유지), 2 (C1 × q4_0-f16·f16-q4_0 × S3), 3 (C3 × f16-f16·q4_0-q4_0 × S3), 4 (C1 × f16-f16·q4_0-q4_0 × S6), 5 (C2 × f16-f16·q4_0-q4_0 × S3), 6 (C1 × q8_0-q4_0 × S3), 7 (C1 × q4_0-f16·f16-q4_0 × S1·S2), 8 (C3 × f16-f16·q4_0-q4_0 × S1·S2). `CORE_PHASES = (1, 2)`
+- 확증 검정 3개와 탐색 비교가 쓰는 데이터는 그대로 1·2단계에 있다. 탐색 비교 목록은 있는 데이터로만 만들어지므로(지금처럼) 빠진 단계는 조용히 빠진다. H8은 3단계(C3 S3)만으로 판정할 수 있어야 한다
+- `gen-tasks`: 메모리 곡선의 긴 요청이 S1을 쓰므로, 모든 모델에 대해 단계가 쓰는 시나리오 + **S1**을 만든다 (C2·C3도 S1 과제가 생김)
+- `run --phases 1,3,5` (쉼표 목록, `--phase N`과 함께 쓰지 않음): 적힌 순서대로 단계마다 지금의 `run --phase N`과 똑같이 실행 (단계마다 자기 결과 폴더·잠금·job_meta). 한 단계가 오류 상태로 끝나도 다음 단계로 가고, 끝에 단계별 결과를 한 줄씩 요약. Ctrl-C / SIGTERM이면 전체를 멈춤. 이미 다 끝난 단계는 "already complete"로 건너뜀
+- 사전 분석 계획: 72시간 상한, 핵심과 우선순위 목록, **자르는 규칙**(배치 점검·dry-run 속도만으로 실험 전에 정해 기록, 결과를 보고 바꾸지 않음), 하지 않는 조건 목록. 변경 기록 한 줄
+- 설계 6-1-1(실행 순서)·6-6(규모 어림)을 12-D 기준으로
+- 실행 순서서: 9단계를 "집에서 받은 단계 목록으로 쌍마다 `run --phases …` 한 명령"으로. 예: A `--phases 1`, B `--phases 2,3,4` (실제 목록은 8-3단계에서 집에서 정함). 72시간 계산에 메모리 곡선·재현성 확인 시간이 들어간다고 적기. 시간이 넘으면 `kill -INT`로 멈춰도 재개 가능
+- 테스트: `test_phases_follow_12d_priority`, `test_core_phases`, `test_gen_tasks_always_builds_s1`, `test_run_phases_runs_in_order_and_continues_after_error`, `test_run_phases_skips_complete_phase`, `test_run_phase_and_phases_exclusive`, 실행 순서서 문구 확인
+
+**커밋:** `feat: core and priority phases for the 72-hour budget; run --phases` (Claude 줄 없음)
+- (추가) 설계 문서에 남은 서버 최대 길이 사다리 설명(본 실행에서 줄여 계속 잼)을 Task 20의 새 동작(131,072 하나, 메모리 부족이면 기록 없이 멈춤, `--allow-reduced-ctx`로만 사다리)에 맞게 고친다
