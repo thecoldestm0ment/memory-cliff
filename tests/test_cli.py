@@ -99,8 +99,8 @@ def test_phase_iterates_conditions_in_order(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     monkeypatch.setattr(cli, "_port_free", lambda port: True)
     monkeypatch.setattr(cli, "_run_one_condition", lambda combo, kv, *a, **k: seen.append(kv.label) or "ok")
-    main(["run", "--phase", "2"])
-    assert seen == ["q4_0-f16", "f16-q4_0", "q8_0-q4_0"]
+    main(["run", "--phase", "3"])
+    assert seen == ["q4_0-f16", "f16-q4_0"]
 
 
 def test_oom_falls_back_to_smaller_ctx():
@@ -847,22 +847,28 @@ def test_dry_run_kvs_override(monkeypatch, tmp_path):
     assert sum(len(j.cells) for *_, j in seen) == 18
 
 
-@pytest.mark.parametrize("combo, folder", [("C1", "dry_run"), ("C3", "dry_run_C3"),
-                                           ("C2", "dry_run_C2")])
-def test_dry_run_combo_uses_its_model_kvs_and_folder(monkeypatch, tmp_path, combo, folder):
+@pytest.mark.parametrize("combo, folder, kvs, scenarios", [
+    ("C1", "dry_run", ["f16-f16", "q4_0-q4_0", "q8_0-q8_0", "q4_0-f16", "f16-q4_0", "q8_0-q4_0"],
+     (S1, S2, S3)),
+    ("C3", "dry_run_C3", ["f16-f16", "q4_0-q4_0"], (S1, S2, S3)),
+    # design 12-D: C2 runs only S3 (phase 5); its tasks are S1 (memory curve) and S3
+    ("C2", "dry_run_C2", ["f16-f16", "q4_0-q4_0"], (S1, S3))])
+def test_dry_run_combo_uses_its_model_kvs_and_folder(monkeypatch, tmp_path, combo, folder, kvs,
+                                                     scenarios):
     monkeypatch.chdir(tmp_path)
     seen = _capture_conditions(monkeypatch)
     args = ["dry-run", "--capture-fallback"] + ([] if combo == "C1" else ["--combo", combo])
     assert main(args) == 0
     regular = [(c, kv, job) for c, kv, cap, job in seen if not cap]
-    assert [kv for _, kv, _ in regular] == [kv.label for kv in cli._combo_kvs(combo)]
+    assert [kv for _, kv, _ in regular] == kvs == [kv.label for kv in cli._combo_kvs(combo)]
     assert [(c, kv) for c, kv, cap, _ in seen if cap] == [(combo, "q5_1-q5_1")]
     for c, _, job in regular:
         assert c == combo and job.combo.id == combo and job.phase == "dry_run"
         assert job.out_dir == Path("results") / "run1" / folder
         assert job.model_path.name == COMBOS[combo].model.gguf_file
-        assert job.cells == cli._cells((S1, S2, S3), (2048, 8192), (2,), (0,))
-    assert sum(len(j.cells) for _, _, j in regular) == 6 * len(cli._combo_kvs(combo))
+        assert job.scenarios == scenarios
+        assert job.cells == cli._cells(scenarios, (2048, 8192), (2,), (0,))
+    assert sum(len(j.cells) for _, _, j in regular) == 2 * len(scenarios) * len(kvs)
 
 
 def test_dry_run_kv_mismatch_names_the_combo_command(world, tmp_path, capsys):
@@ -920,15 +926,25 @@ def test_rerun_subset_kvs_must_be_c1_conditions(monkeypatch, tmp_path, capsys):
     seen = _capture_conditions(monkeypatch)
     assert main(["rerun-subset", "--kvs", "f16-f16,q5_1-q5_1"]) == 2 and seen == []
     assert "q5_1-q5_1 is not one of their KV conditions" in capsys.readouterr().err
+    # design 12-D: only phases 1 and 2 run S1-S3 for a C1 condition; K only (S3 in phase 3, S1/S2
+    # only in the optional phase 8) and K8V4 (S3 only, phase 7) have no S1-S3 trials to repeat
+    for kv in ("q4_0-f16", "q8_0-q4_0"):
+        assert main(["rerun-subset", "--kvs", kv]) == 2 and seen == []
+        assert f"{kv} is not one of their KV conditions" in capsys.readouterr().err
     assert not (tmp_path / "results").exists()
+    assert main(["rerun-subset", "--kvs", "q8_0-q8_0"]) == 0
+    assert [kv for _, kv, _, _ in seen] == ["q8_0-q8_0"]
 
 
-def test_run_has_no_phase_6(monkeypatch, tmp_path, capsys):
+def test_run_phase_numbers(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     seen = _capture_conditions(monkeypatch)
-    assert main(["run", "--phase", "6"]) == 2 and seen == []
+    assert main(["run", "--phase", "10"]) == 2 and seen == []
     assert "invalid choice" in capsys.readouterr().err
+    assert main(["run", "--phase", "7"]) == 0        # design 12-D: C1 q8_0-q4_0 x S3
+    assert [(c, kv) for c, kv, _, _ in seen] == [("C1", "q8_0-q4_0")]
+    assert seen[0][3].out_dir == Path("results") / "run1" / "phase7"
 
 
 def test_rerun_subset_needs_preregistration(monkeypatch, capsys):
@@ -1104,11 +1120,26 @@ def test_gen_tasks_s6_needs_log_file(gen_env, tmp_path, capsys):
     assert rc != 0 and "S6" in capsys.readouterr().err and w.servers == []
 
 
-def test_model_scenarios_follow_phases():
+def test_gen_tasks_always_builds_s1(gen_env, monkeypatch):
+    # the memory curve's long request is an S1 task of every model (design 12-B), so gen-tasks
+    # builds S1 besides the scenarios of the model's phases (design 12-D: C2 runs only S3).
     # S4 is in no phase since design 12-C: gen-tasks no longer builds it
+    assert cli.MEMORY_LONG_SCENARIO == S1
     assert cli._model_scenarios("llama31-8b-q4km") == (S1, S2, S3, S3C, Scenario.S6)
-    assert cli._model_scenarios("llama31-8b-q8") == (S1, S2, S3)
+    assert cli._model_scenarios("llama31-8b-q8") == (S1, S3)
     assert cli._model_scenarios("gemma3-12b-q4km") == (S1, S2, S3)
+    # also for a model none of whose phases runs S1 (here: only phase 3 of C3, S3)
+    with monkeypatch.context() as m:
+        m.setattr(cli, "PHASES", tuple(p for p in cli.PHASES if p.number == 4))
+        assert cli._model_scenarios("gemma3-12b-q4km") == (S1, S3)
+    # through the command: C2 gets S1 and S3 task files, nothing else
+    w, args, _ = gen_env
+    args = [("llama31-8b-q8" if a == "llama31-8b-q4km" else a) for a in args]
+    model_dir = Path(args[args.index("--tasks-dir") + 1]) / "llama31-8b-q8"
+    assert main(args + ["--lengths", "2048", "--reps", "1"]) == 0
+    manifest = json.loads((model_dir / "manifest.json").read_text())
+    assert sorted(k for k in manifest if k != "generator") == ["S1.jsonl", "S3.jsonl"]
+    assert len(w.servers) == 1
 
 
 def test_load_log_lines(tmp_path):
@@ -1137,7 +1168,8 @@ def _memory_tasks(tasks_dir: Path, combo_id: str, lengths=LENGTHS) -> list[Task]
     return tasks
 
 
-@pytest.mark.parametrize("combo, n_kvs", [("C1", 6), ("C2", 3), ("C3", 3)])
+# design 12-D: C2 and C3 run f16-f16 and q4_0-q4_0 only (no 8-bit KV), so their curves too
+@pytest.mark.parametrize("combo, n_kvs", [("C1", 6), ("C2", 2), ("C3", 2)])
 def test_memory_curve_kvs_and_ctxs(monkeypatch, tmp_path, combo, n_kvs):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
@@ -1276,7 +1308,12 @@ def test_memory_curve_resumes_in_the_same_run(monkeypatch, tmp_path, capsys):
     [resume] = meta["resumes"]
     assert resume["points_before"] == 1 and resume["repo"] == first["repo"]
     assert resume["gpu_processes_before"] == [] and resume["gpu_processes_after"] == []
-    assert "warning" not in capsys.readouterr().err
+    out, err = capsys.readouterr()
+    assert "warning" not in err
+    # the message says what memory._settled keeps (kv_mismatch points too; an "ok" point
+    # whose long request ended in "error" is measured again)
+    assert ('points recorded "ok", "oom" or "kv_mismatch" whose long request did not end in '
+            '"error" are kept; the others are measured') in out
     # another commit (git pull): a warning, the curve goes on
     changed = {**meta, "repo": {"commit": "0" * 40, "dirty": False}}
     (mem / "job_meta_C2.json").write_text(json.dumps(changed))
@@ -1847,17 +1884,17 @@ def test_two_pairs_write_separate_job_folders(world, tmp_path, monkeypatch, caps
     assert (run_dir / "env.json").read_text() == '{"written by": "check"}\n'
     assert sorted(p.name for p in run_dir.iterdir()) == [
         "env-20261116T000000Z.json", "env.json", "phase1", "phase2"]
-    for name, gpus in (("phase1", [0, 1]), ("phase2", [2, 3])):
+    for name, gpus, n in (("phase1", [0, 1], 2), ("phase2", [2, 3], 1)):
         meta = json.loads((run_dir / name / "job_meta.json").read_text())
         assert meta["gpus"] == gpus and meta["gpu_names"] == [V100, V100]
         lines = [json.loads(x) for x in (run_dir / name / "status.jsonl").read_text().splitlines()]
-        assert len(lines) == 3 and all(x["gpus"] == gpus and x["status"] == "ok" for x in lines)
+        assert len(lines) == n and all(x["gpus"] == gpus and x["status"] == "ok" for x in lines)
     envs: dict = {}
     for s in w.servers:
         envs.setdefault(s.port, set()).add(s.env["CUDA_VISIBLE_DEVICES"])
         assert s.cmd[s.cmd.index("-ts") + 1] == "1,1"
     assert envs == {8090: {f"{_uuid(0)},{_uuid(1)}"}, 8091: {f"{_uuid(2)},{_uuid(3)}"}}
-    assert samplers == [(0, 1)] * 3 + [(2, 3)] * 3
+    assert samplers == [(0, 1)] * 2 + [(2, 3)] * 1
     # phase 1 resumed on the other pair (same GPU model): allowed, nothing left to run
     n_servers = len(w.servers)
     assert main(["run", "--phase", "1", "--gpus", "2,3", "--port", "8091", *common]) == 0
@@ -1966,7 +2003,7 @@ def test_memory_curve_uses_one_gpu(monkeypatch, tmp_path):
     job = _job(tmp_path, [_task(S1, 2048)])
     assert main(["memory-curve", "--combo", "C2", "--gpu", "1", "--binary", str(job.binary),
                  "--model-path", str(job.model_path)]) == 0
-    assert len(w.servers) == 3 * len(MEMORY_CURVE_CTXS)
+    assert len(w.servers) == 2 * len(MEMORY_CURVE_CTXS)        # C2: f16-f16, q4_0-q4_0
     assert {s.env["CUDA_VISIBLE_DEVICES"] for s in w.servers} == {_uuid(1)}    # by uuid (12-B)
     assert all("-sm" not in s.cmd and "-ts" not in s.cmd for s in w.servers)
     assert set(reads) == {(1,)}
@@ -2027,7 +2064,7 @@ def test_run_passes_uuids_and_records_them(world, tmp_path, monkeypatch):
     _smi_four_v100(monkeypatch)
     common = _small_phase_setup(monkeypatch, tmp_path)
     assert main(["run", "--phase", "1", "--gpus", "0,1", *common]) == 0
-    assert len(w.servers) == 3
+    assert len(w.servers) == 2
     assert {s.env["CUDA_VISIBLE_DEVICES"] for s in w.servers} == {f"{_uuid(0)},{_uuid(1)}"}
     assert {s.env["CUDA_DEVICE_ORDER"] for s in w.servers} == {"PCI_BUS_ID"}
     phase1 = tmp_path / "results" / "run1" / "phase1"
@@ -2036,7 +2073,7 @@ def test_run_passes_uuids_and_records_them(world, tmp_path, monkeypatch):
     # resume on (2, 3): allowed; the condition left to run gets the other pair's uuids
     (phase1 / "answers_C1_q4_0-q4_0.jsonl").unlink()
     assert main(["run", "--phase", "1", "--gpus", "2,3", "--port", "8091", *common]) == 0
-    assert [s.env["CUDA_VISIBLE_DEVICES"] for s in w.servers[3:]] == [f"{_uuid(2)},{_uuid(3)}"]
+    assert [s.env["CUDA_VISIBLE_DEVICES"] for s in w.servers[2:]] == [f"{_uuid(2)},{_uuid(3)}"]
     assert json.loads((phase1 / "job_meta.json").read_text())["gpu_uuids"] == [_uuid(0), _uuid(1)]
 
 
@@ -2171,15 +2208,16 @@ def test_placement_report_takes_gpu_names_and_uuids_from_job_meta(tmp_path, monk
 
 def _placement_setup(world, monkeypatch, tmp_path, peaks: dict[int, int], tail: str = "",
                      **world_kw):
-    """placement-check through main: 4 V100s, C2 task files at 129024 tokens, a sampler that
-    writes the idle 500 MiB and then `peaks[gpu]` for each selected GPU, then `tail`."""
+    """placement-check through main: 4 V100s, C2 task files at 129024 tokens (S1 and S3, as
+    gen-tasks builds them for C2, design 12-D), a sampler that writes the idle 500 MiB and then
+    `peaks[gpu]` for each selected GPU, then `tail`."""
     w = world(**world_kw)
     _gpus_visible(monkeypatch, 4)
     monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids, indices=None: [])
     monkeypatch.setattr(cli, "probe_features", lambda b: NO_FEATS)
     model_id = COMBOS["C2"].model.id
     _write_task_files(tmp_path / "tasks", [
-        _task(sc, 129024, d=2, answer=CC_ANSWERS[sc], model_id=model_id) for sc in (S1, S2, S3)])
+        _task(sc, 129024, d=2, answer=CC_ANSWERS[sc], model_id=model_id) for sc in (S1, S3)])
     samplers = []
 
     class Sampler(_FakeSampler):
@@ -2194,7 +2232,7 @@ def _placement_setup(world, monkeypatch, tmp_path, peaks: dict[int, int], tail: 
     return w, samplers, common
 
 
-def test_placement_check_cli_three_trials_on_pair(world, tmp_path, monkeypatch, capsys):
+def test_placement_check_cli_trials_on_pair(world, tmp_path, monkeypatch, capsys):
     peaks = {0: 14000, 1: 13500, 2: 12000, 3: 16384 - 300}
     w, samplers, common = _placement_setup(world, monkeypatch, tmp_path, peaks)
     assert main(["placement-check", "--gpus", "0,1", *common]) == 0
@@ -2203,7 +2241,7 @@ def test_placement_check_cli_three_trials_on_pair(world, tmp_path, monkeypatch, 
     assert (report["combo"], report["kv"], report["length"], report["ok"]) == (
         "C2", "f16-f16", 129024, True)
     assert [(t["scenario"], t["prompt_tokens"], t["valid"], t["correct"], t["seconds"])
-            for t in report["trials"]] == [(sc, 129024, True, True, 252.0) for sc in ("S1", "S2", "S3")]
+            for t in report["trials"]] == [(sc, 129024, True, True, 252.0) for sc in ("S1", "S3")]
     assert [(g["index"], g["uuid"], g["name"], g["peak_mib"], g["headroom_mib"])
             for g in report["gpus"]] == [(0, _uuid(0), V100, 14000, 2384),
                                           (1, _uuid(1), V100, 13500, 2884)]
@@ -2213,7 +2251,7 @@ def test_placement_check_cli_three_trials_on_pair(world, tmp_path, monkeypatch, 
     assert srv.cmd[srv.cmd.index("-ts") + 1] == "1,1"
     assert srv.env["CUDA_VISIBLE_DEVICES"] == f"{_uuid(0)},{_uuid(1)}"
     assert srv.cmd[srv.cmd.index("-m") + 1].endswith("model.gguf")
-    assert w.calls == [[129024] * 3]
+    assert w.calls == [[129024] * 2]                   # C2: its S1 and S3 tasks (design 12-D)
     [line] = [json.loads(x) for x in (folder / "status.jsonl").read_text().splitlines()]
     assert (line["phase"], line["combo"], line["status"], line["gpus"]) == (
         "placement", "C2", "ok", [0, 1])
@@ -2286,6 +2324,12 @@ def test_placement_check_options(monkeypatch, tmp_path):
     assert job.cells == cli._cells((S1, S2, S3), (65536,), (2,), (0,))
     assert job.out_dir == Path("results") / "run1" / "placement_C3_gpus1"
     assert job.sample_ms == 200 and job.phase == "placement"
+    # the default, C2 f16-f16 at 129024: the S1 and S3 tasks C2 has (design 12-D)
+    seen.clear()
+    assert main(["placement-check", "--gpus", "0,1"]) == 0
+    [(combo, kv, _, job)] = seen
+    assert (combo, kv, job.scenarios) == ("C2", "f16-f16", (S1, S3))
+    assert job.cells == cli._cells((S1, S3), (129024,), (2,), (0,))
 
 
 # ---------------------------------------------------------------- one writer per job folder
@@ -2342,12 +2386,12 @@ def test_second_command_on_same_job_folder_refused(world, tmp_path, monkeypatch,
     common = _small_phase_setup(monkeypatch, tmp_path)
     phase1 = tmp_path / "results" / "run1" / "phase1"
     phase1.mkdir(parents=True)
-    with open(phase1 / ".lock", "w") as held:     # the same --phase running on the other pair
+    with open(phase1 / ".lock", "w") as held:     # the same phase running on the other pair
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert main(["run", "--phase", "1", "--gpus", "2,3", "--port", "8091", *common]) == 2
         err = capsys.readouterr().err
         assert f"another memcliff command is writing {phase1}" in err
-        assert "same --phase on both pairs?" in err
+        assert "the same phase on both pairs?" in err
         assert w.servers == [] and [p.name for p in phase1.iterdir()] == [".lock"]
         # another phase is another folder: it runs side by side
         assert main(["run", "--phase", "2", *common]) == 0
@@ -2366,7 +2410,7 @@ def test_second_command_on_same_job_folder_refused(world, tmp_path, monkeypatch,
 
     monkeypatch.setattr(cli, "run_condition", probing)
     assert main(["run", "--phase", "1", *common]) == 0
-    assert held_while_running == [True, True, True]
+    assert held_while_running == [True, True]
 
     def lock_is_free() -> bool:
         with open(phase1 / ".lock") as probe:
@@ -2532,21 +2576,24 @@ def test_lock_the_file_system_cannot_take_warns_and_goes_on(world, tmp_path, mon
     warnings = [x for x in capsys.readouterr().err.splitlines() if x.startswith("warning:")]
     assert len(warnings) == 1 and "No locks available" in warnings[0]
     assert "going on without the lock" in warnings[0]
-    assert len(w.servers) == 3
+    assert len(w.servers) == 2
 
 
 def test_phase_1_runs_the_confirmatory_conditions_first(monkeypatch, tmp_path):
-    # f16-f16 and q4_0-q4_0 (H2, H3) before q8_0-q8_0; the other phases keep their order
+    # phase 1 holds the confirmatory f16-f16 and q4_0-q4_0 (H2, H3), q8_0-q8_0 is phase 2 (the other
+    # pair); the other phases keep their order
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     seen = _capture_conditions(monkeypatch)
     order = {}
-    for n in (1, 3, 4, 5):
+    for n in range(1, 10):
         seen.clear()
         assert main(["run", "--phase", str(n)]) == 0
         order[n] = [kv for _, kv, _, _ in seen]
-    assert order[1] == ["f16-f16", "q4_0-q4_0", "q8_0-q8_0"]
-    assert order[3] == order[4] == order[5] == ["f16-f16", "q8_0-q8_0", "q4_0-q4_0"]
+    assert order[1] == ["f16-f16", "q4_0-q4_0"] and order[2] == ["q8_0-q8_0"]
+    assert order[3] == order[8] == ["q4_0-f16", "f16-q4_0"]
+    assert order[4] == order[5] == order[6] == order[9] == ["f16-f16", "q4_0-q4_0"]
+    assert order[7] == ["q8_0-q4_0"]
 
 
 def test_request_timeout_reaches_the_runner_and_job_meta(world, tmp_path, monkeypatch, capsys):
@@ -2554,13 +2601,13 @@ def test_request_timeout_reaches_the_runner_and_job_meta(world, tmp_path, monkey
     w = world()
     common = _small_phase_setup(monkeypatch, tmp_path)
     assert main(["run", "--phase", "1", "--request-timeout", "3600", *common]) == 0
-    assert w.timeouts == [3600.0] * 3
+    assert w.timeouts == [3600.0] * 2
     phase1 = tmp_path / "results" / "run1" / "phase1"
     assert json.loads((phase1 / "job_meta.json").read_text())["request_timeout_s"] == 3600.0
     # recorded, not compared: the folder resumes with another value (here the default)
     (phase1 / "answers_C1_q4_0-q4_0.jsonl").unlink()
     assert main(["run", "--phase", "1", *common]) == 0
-    assert w.timeouts[3:] == [runner.REQUEST_TIMEOUT_S]
+    assert w.timeouts[2:] == [runner.REQUEST_TIMEOUT_S]
     for bad in ("0", "-5", "soon"):
         assert main(["run", "--phase", "1", "--request-timeout", bad, *common]) == 2
         assert "--request-timeout" in capsys.readouterr().err
@@ -2645,3 +2692,124 @@ def test_local_calls_ignore_http_proxy(monkeypatch, tmp_path):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+# ---------------------------------------------------------------- run --phases (design 12-D)
+def _fake_phases(monkeypatch, result=lambda phase, kv: "ok"):
+    """_run_one_condition replaced: records (phase, kv) and returns result(phase, kv)."""
+    seen = []
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(cli, "_port_free", lambda port: True)
+
+    def fake(combo, kv, job, capture=False):
+        seen.append((job.phase, kv.label))
+        return result(job.phase, kv.label)
+
+    monkeypatch.setattr(cli, "_run_one_condition", fake)
+    return seen
+
+
+def _summary(out: str) -> list[str]:
+    """The per-phase lines after "summary of run --phases ..."."""
+    tail = out.split("summary of run --phases", 1)[1].splitlines()[1:]
+    return [line.strip() for line in tail if line.startswith("  phase ")]
+
+
+def test_run_phases_runs_in_order_and_continues_after_error(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    seen = _fake_phases(monkeypatch, lambda phase, kv: "error" if (phase, kv) == (4, "f16-f16")
+                        else "ok")
+    assert main(["run", "--phases", "6,4,1"]) == 1          # the order given, not 1, 4, 6
+    assert seen == [(6, "f16-f16"), (6, "q4_0-q4_0"), (4, "f16-f16"), (4, "q4_0-q4_0"),
+                    (1, "f16-f16"), (1, "q4_0-q4_0")]
+    out = capsys.readouterr().out
+    assert _summary(out) == ["phase 6: ok", "phase 4: not ok: C3 f16-f16 error", "phase 1: ok"]
+    # each phase as `run --phase N`: its own folder and lock
+    run_dir = tmp_path / "results" / "run1"
+    assert sorted(p.name for p in run_dir.iterdir()) == ["phase1", "phase4", "phase6"]
+    assert all((run_dir / f"phase{n}" / ".lock").exists() for n in (1, 4, 6))
+    # a phase that cannot start (another command writes its folder) does not stop the list:
+    # pair B's core list goes on with phase 3
+    seen.clear()
+    phase2 = run_dir / "phase2"
+    phase2.mkdir()
+    with open(phase2 / ".lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert main(["run", "--phases", "2,3", "--port", "8091"]) == 2
+    assert seen == [(3, "q4_0-f16"), (3, "f16-q4_0")]
+    out, err = capsys.readouterr()
+    assert f"another memcliff command is writing {Path('results') / 'run1' / 'phase2'}" in err
+    lines = _summary(out)
+    assert lines[0].startswith("phase 2: did not run: another memcliff command is writing")
+    assert lines[1:] == ["phase 3: ok"]
+
+
+def test_run_phases_skips_complete_phase(world, tmp_path, monkeypatch, capsys):
+    w = world()
+    common = _small_phase_setup(monkeypatch, tmp_path)      # C1 tasks, one length, one rep
+    run_dir = tmp_path / "results" / "run1"
+    assert main(["run", "--phases", "3,2", *common]) == 0
+    assert [f"{s.cmd[s.cmd.index('-ctk') + 1]}-{s.cmd[s.cmd.index('-ctv') + 1]}"
+            for s in w.servers] == ["q4_0-f16", "f16-q4_0", "q8_0-q8_0"]
+    for name, n in (("phase3", 2), ("phase2", 1)):          # its own job_meta and status lines
+        meta = json.loads((run_dir / name / "job_meta.json").read_text())
+        assert meta["tasks"]["model_id"] == C1.model.id
+        assert len((run_dir / name / "status.jsonl").read_text().splitlines()) == n
+    assert _summary(capsys.readouterr().out) == ["phase 3: ok", "phase 2: ok"]
+    # the same command again: nothing to run, no server, no new status line
+    assert main(["run", "--phases", "3,2", *common]) == 0
+    assert len(w.servers) == 3
+    out = capsys.readouterr().out
+    assert _summary(out) == ["phase 3: already complete", "phase 2: already complete"]
+    assert "phase 3: already complete (10 trials recorded in" in out
+    assert len((run_dir / "phase2" / "status.jsonl").read_text().splitlines()) == 1
+    # one trial left (interrupted before its record): phase 2 is not complete and runs it
+    answers = run_dir / "phase2" / "answers_C1_q8_0-q8_0.jsonl"
+    *kept, cut = answers.read_text().splitlines(keepends=True)
+    last = json.loads(cut)
+    answers.write_text("".join(kept))
+    assert main(["run", "--phases", "3,2", *common]) == 0
+    assert len(w.servers) == 4 and w.calls[-1] == [int(last["trial"].split("|")[3])]
+    assert _summary(capsys.readouterr().out) == ["phase 3: already complete", "phase 2: ok"]
+    # every trial recorded, but a kv_mismatch found at the end of a condition: not "complete";
+    # the phase is reported as it is (nothing is run again in that folder)
+    with open(run_dir / "phase3" / "status.jsonl", "a") as f:
+        f.write(json.dumps({"phase": 3, "combo": "C1", "kv": "q4_0-f16",
+                            "status": "kv_mismatch"}) + "\n")
+    assert main(["run", "--phases", "3,2", *common]) == 1
+    assert len(w.servers) == 4
+    out, err = capsys.readouterr()
+    assert _summary(out) == ["phase 3: not ok: C1 q4_0-f16 kv_mismatch",
+                             "phase 2: already complete"]
+    assert "STOP: kv_mismatch in q4_0-f16" in err
+
+
+def test_run_phases_interrupt_stops_the_list(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def result(phase, kv):
+        if phase == 4:
+            raise KeyboardInterrupt        # Ctrl-C, or SIGTERM through the signal handler
+        return "ok"
+
+    seen = _fake_phases(monkeypatch, result)
+    assert main(["run", "--phases", "1,4,6"]) == 130
+    assert seen == [(1, "f16-f16"), (1, "q4_0-q4_0"), (4, "f16-f16")]
+    out, err = capsys.readouterr()
+    assert _summary(out) == ["phase 1: ok", "phase 4: interrupted", "phase 6: not started"]
+    assert "interrupted; run the same command again to resume" in err
+
+
+def test_run_phase_and_phases_exclusive(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    seen = _fake_phases(monkeypatch)
+    assert main(["run", "--phase", "1", "--phases", "2,3"]) == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+    assert main(["run"]) == 2
+    assert "one of the arguments --phase --phases is required" in capsys.readouterr().err
+    for bad in ("1,1", "10", "0,2", "2,,3", "two", ""):
+        assert main(["run", "--phases", bad]) == 2
+        assert "--phases" in capsys.readouterr().err
+    assert seen == [] and not (tmp_path / "results").exists()
+    assert main(["run", "--phases", "7"]) == 0 and seen == [(7, "q8_0-q4_0")]
+    assert cli._parser().parse_args(["run", "--phases", "2, 3,4"]).phases == (2, 3, 4)

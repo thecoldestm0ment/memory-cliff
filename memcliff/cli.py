@@ -10,36 +10,47 @@ Commands, in the order docs/runbook.md uses them:
                 processes on the selected GPUs (unless --allow-shared)
   gen-tasks     tasks/<model_id>/<scenario>.jsonl + manifest.json (file -> sha256, and
                 "generator": tasks.TASKS_GENERATOR), built with the model's own tokenizer
-                through a short-lived llama-server. Every command that reads task files
-                refuses those of an older generator; gen-tasks rebuilds them with --force
-                (and will not keep them under a new manifest without it)
+                through a short-lived llama-server: the scenarios of the model's phases and
+                S1, the memory curve's long request (C1: S1 S2 S3 S3c S6, C2: S1 S3, C3: S1
+                S2 S3). Every command that reads task files refuses those of an older
+                generator; gen-tasks rebuilds them with --force (and will not keep them under
+                a new manifest without it)
   dry-run       --combo C1 (default) | C2 | C3: that combo's model and phase KV conditions,
-                S1-S3, lengths 2048/8192, depth 0.5, rep 0 (C1: 36 trials, C2/C3: 18) into
-                dry_run (C1) or dry_run_<combo>; --capture-fallback adds q5_1-q5_1 to capture
-                the FlashAttention fallback warning of the build
+                the model's tasks among S1-S3 (C2: S1, S3), lengths 2048/8192, depth 0.5,
+                rep 0 (C1: 36 trials, C3: 12, C2: 8) into dry_run (C1) or dry_run_<combo>;
+                --capture-fallback adds q5_1-q5_1 to capture the FlashAttention fallback
+                warning of the build
   copy-check    design 6-5: C1 f16-f16, 2048 tokens, S1/S2/S3/S3c x 5 depths x 5 reps;
                 passes if every scenario has >= 24 of 25 correct
-  run           one phase of design 6-1-1 (config.PHASES); refuses unless
+  run           --phase N: one phase of config.PHASES (design 12-D: core 1-3, then the
+                optional tiers 4-9); --phases 2,3: those phases in that order, each as with
+                --phase N, a phase with every trial recorded skipped as "already complete",
+                one that ends not ok or cannot start followed by the next (Ctrl-C / SIGTERM
+                stop the list), one summary line per phase at the end. Refuses unless
                 docs/preregistration.md is committed and unchanged
   rerun-subset  design 6-5 reproducibility: C1 x S1-S3 x rep 0, 120 trials per KV condition
-                (--kvs, default f16-f16,q4_0-q4_0: 240) into rerun; on one GPU (--gpus 0)
-                into rerun_1gpu instead (design 12-C: does one GPU give the pair's outputs?)
+                (--kvs, those of phases 1-2; default f16-f16,q4_0-q4_0: 240) into rerun; on one
+                GPU (--gpus 0) into rerun_1gpu instead (design 12-C: does one GPU give the
+                pair's outputs?)
   placement-check  design 12-B, on each pair before the phases: --combo C2 --kv f16-f16
-                --length 129024 (the defaults: the longest condition) x S1-S3, depth 0.5,
-                rep 0 into placement_<combo>_gpus<N-M> with GPU memory every 200 ms;
-                writes placement.json (memory per GPU, speed per trial, out-of-memory
-                lengths, unreadable sampler rows as bad_rows). Passes (exit 0) only if the
-                condition's status is "ok", all three trials are valid, and every GPU has
-                memory readings and kept at least PLACEMENT_MIN_HEADROOM_MIB (1024) free at
-                its peak (-ts 1,1 splits the layers evenly, not the memory); else exit 1
-  memory-curve  design 6-4 memory curve for one combo on one GPU (needs nvidia-smi), at the
+                --length 129024 (the defaults: the longest condition) x the model's tasks
+                among S1-S3 (C2: S1, S3), depth 0.5, rep 0 into placement_<combo>_gpus<N-M>
+                with GPU memory every 200 ms; writes placement.json (memory per GPU, speed
+                per trial, out-of-memory lengths, unreadable sampler rows as bad_rows).
+                Passes (exit 0) only if the condition's status is "ok", all its trials are
+                valid, and every GPU has memory readings and kept at least
+                PLACEMENT_MIN_HEADROOM_MIB (1024) free at its peak (-ts 1,1 splits the layers
+                evenly, not the memory); else exit 1
+  memory-curve  design 6-4 memory curve for one combo on one GPU (needs nvidia-smi): the KV
+                conditions of the combo's phases (C1: 6, C2 and C3: f16-f16, q4_0-q4_0) at the
                 experiment's server sizes (config.MEMORY_CURVE_CTXS = ctx_ladder); at each
                 point that starts, one real S1 task of ctx - 2048 tokens (depth 0.5, rep 0,
                 from --tasks-dir: gen-tasks first) is processed with GPU memory sampled every
                 200 ms for its peak (design 12-B). Exit 1 if a point or a long request ends
                 in "error" or "kv_mismatch" (out of memory is a result). The same command
-                again resumes the curve: settled points are kept, "error" points measured
-                again (memory.measure_memory_curve); job_meta_<combo>.json is compared like a
+                again resumes the curve: settled points ("ok", "oom" or "kv_mismatch", long
+                request not "error") are kept, the others measured again
+                (memory.measure_memory_curve); job_meta_<combo>.json is compared like a
                 job folder's and records each resume under "resumes"
   bundle        memcliff_<run_id>.tar.gz of results/<run_id> and tasks/*/manifest.json
   analyze       at home: score results/<run_id> (+ --remeasure-run-id runs) against tasks/ and
@@ -60,7 +71,8 @@ the option selects the GPUs.
 One writer per job folder: dry-run, copy-check, run, rerun-subset and placement-check first
 check that --port is free (exit 2 before anything is written), then hold an exclusive lock
 on <job>/.lock (flock) until they end, however they end; a second command for the same
-folder (e.g. the same --phase on both pairs) exits 2 before starting any server. A file
+folder (e.g. the same phase on both pairs) exits 2 before starting any server (run --phases
+goes on with its next phase). A file
 system that cannot lock at all (flock fails with another error than "held", e.g. ENOLCK
 on NFS) gets a one-line warning and the command runs without the lock.
 
@@ -157,8 +169,8 @@ from typing import Callable, Iterable, Iterator, Sequence
 from memcliff import memory
 from memcliff.config import (
     COMBOS, CTX_HEADROOM, CTX_SIZE, DEPTHS, LENGTHS, MEMORY_CURVE_CTXS, MEMORY_LONG_DEPTH_IDX,
-    MEMORY_LONG_REP, MEMORY_LONG_SCENARIO, PHASES, REPS, RESERVE_GIB, Combo, KVSpec, Scenario,
-    ctx_ladder, lengths_for_ctx, trial_key,
+    MEMORY_LONG_REP, MEMORY_LONG_SCENARIO, PHASES, REPS, RESERVE_GIB, Combo, KVSpec, Phase,
+    Scenario, ctx_ladder, lengths_for_ctx, trial_key,
 )
 from memcliff.haystack import load_corpus
 from memcliff.memory import GpuSample, GpuSampler, measure_memory_curve
@@ -224,6 +236,7 @@ PLACEMENT_MIN_HEADROOM_MIB = 1024      # free memory every GPU must keep at its 
 PLACEMENT_FILE = "placement.json"
 RERUN_KVS = (F16, Q4)                  # rerun-subset without --kvs
 RERUN_FOLDER, RERUN_1GPU_FOLDER = "rerun", "rerun_1gpu"
+PHASE_COMPLETE = "already complete"    # run --phases: a phase with every trial recorded
 GEN_TASKS_CTX = 4096                   # gen-tasks only tokenizes; ctx does not limit /tokenize
 DEFAULT_LOG_LINES = 20_000             # S6 rep r: consecutive lines from line r * 20000 // 5
 PROGRESS_EVERY = 10
@@ -383,9 +396,27 @@ def _combo_kvs(combo_id: str) -> tuple[KVSpec, ...]:
 
 
 def _model_scenarios(model_id: str) -> tuple[Scenario, ...]:
-    """Scenarios of every phase whose combo uses this model, in Scenario order."""
+    """Scenarios gen-tasks builds for a model, in Scenario order: those of every phase whose
+    combo uses the model, and MEMORY_LONG_SCENARIO (S1), the memory curve's long request at
+    each point (design 12-B), also when no phase of the model runs it (design 12-D: C2)."""
     used = {sc for p in PHASES if COMBOS[p.combo_id].model.id == model_id for sc in p.scenarios}
+    used.add(MEMORY_LONG_SCENARIO)
     return tuple(sc for sc in Scenario if sc in used)
+
+
+def _check_scenarios(combo: Combo) -> tuple[Scenario, ...]:
+    """The scenarios of S1-S3 that the combo's model has tasks for (_model_scenarios), which
+    dry-run and placement-check run: S1, S2, S3 for C1 and C3, S1 and S3 for C2 (design 12-D:
+    no phase runs S2 on C2, so gen-tasks does not build it)."""
+    have = _model_scenarios(combo.model.id)
+    return tuple(sc for sc in BASIC if sc in have)
+
+
+def _rerun_kvs(combo_id: str) -> tuple[KVSpec, ...]:
+    """KV conditions rerun-subset may repeat: those of the combo's phases that run every
+    scenario of S1-S3, whose trials it repeats (design 12-D: C1 core phases 1 and 2)."""
+    return tuple(dict.fromkeys(kv for p in PHASES if p.combo_id == combo_id
+                               and set(BASIC) <= set(p.scenarios) for kv in p.kvs))
 
 
 def load_log_lines(path: Path, max_lines: int | None = None) -> list[str]:
@@ -792,12 +823,12 @@ def _sole_writer(job: Job) -> Iterator[None]:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise SetupError(f"another memcliff command is writing {job.out_dir} (same --phase "
+            raise SetupError(f"another memcliff command is writing {job.out_dir} (the same phase "
                              "on both pairs?); nothing was started here") from None
         except OSError as e:
             _warn(f"could not lock {job.out_dir / LOCK_FILE} ({e}): this file system does not "
                   "support flock; going on without the lock, so make sure no other command "
-                  "writes this folder (never the same --phase on both pairs)")
+                  "writes this folder (never the same phase on both pairs)")
         yield
     finally:
         os.close(fd)
@@ -1071,11 +1102,14 @@ def _print_table(header: list[str], rows: list[list[str]]) -> None:
 
 
 def _run_job(job: Job, kvs: Sequence[KVSpec], capture_kv: KVSpec | None = None,
-             strict: bool = False) -> int:
+             strict: bool = False, statuses: list[tuple[str, str]] | None = None) -> int:
     """Run the conditions in order; print a summary. Exit code 1 if a regular condition is
-    not "ok" (or, with `strict`, has invalid trials)."""
+    not "ok" (or, with `strict`, has invalid trials). `statuses` gets (kv label, status) of
+    each regular condition."""
     first_new = len(_read_jsonl(job.status_path))
-    statuses = [_run_one_condition(job.combo, kv, job) for kv in kvs]
+    ended = [_run_one_condition(job.combo, kv, job) for kv in kvs]
+    if statuses is not None:
+        statuses.extend((kv.label, s) for kv, s in zip(kvs, ended))
     if capture_kv is not None:
         _run_one_condition(job.combo, capture_kv, job, capture=True)
     recs = _read_jsonl(job.status_path)[first_new:]
@@ -1087,7 +1121,7 @@ def _run_job(job: Job, kvs: Sequence[KVSpec], capture_kv: KVSpec | None = None,
     for rec in recs:
         if capture_kv is not None and rec["kv"] == capture_kv.label:
             _report_capture(rec)
-    mismatched = [kv.label for kv, s in zip(kvs, statuses) if s == "kv_mismatch"]
+    mismatched = [kv.label for kv, s in zip(kvs, ended) if s == "kv_mismatch"]
     if mismatched:
         if job.phase == "dry_run":
             again = "dry-run" if job.combo.id == "C1" else f"dry-run --combo {job.combo.id}"
@@ -1098,7 +1132,7 @@ def _run_job(job: Job, kvs: Sequence[KVSpec], capture_kv: KVSpec | None = None,
             _err(f"STOP: kv_mismatch in {', '.join(mismatched)}. Do not run this command again; "
                  "send the results home (docs/runbook.md, kv_mismatch). A re-measurement after "
                  "fixing the build goes into a new --run-id")
-    failed = any(s != "ok" for s in statuses) or (strict and problems > 0)
+    failed = any(s != "ok" for s in ended) or (strict and problems > 0)
     return 1 if failed else 0
 
 
@@ -1152,10 +1186,12 @@ def _dry_run_folder(combo_id: str) -> str:
 def cmd_dry_run(args: argparse.Namespace) -> int:
     combo = COMBOS[args.combo]
     kvs = args.kvs or _combo_kvs(combo.id)
-    cells = _cells(BASIC, DRY_RUN_LENGTHS, (DRY_RUN_DEPTH_IDX,), (0,))
-    job = _make_job(args, _dry_run_folder(combo.id), "dry_run", combo, BASIC, cells)
-    _say(f"dry-run: {combo.id} x {', '.join(kv.label for kv in kvs)} x S1-S3 x {DRY_RUN_LENGTHS} "
-         f"tokens, depth {DEPTHS[DRY_RUN_DEPTH_IDX]}, rep 0 ({len(cells) * len(kvs)} trials)")
+    scenarios = _check_scenarios(combo)
+    cells = _cells(scenarios, DRY_RUN_LENGTHS, (DRY_RUN_DEPTH_IDX,), (0,))
+    job = _make_job(args, _dry_run_folder(combo.id), "dry_run", combo, scenarios, cells)
+    _say(f"dry-run: {combo.id} x {', '.join(kv.label for kv in kvs)} x "
+         f"{', '.join(sc.value for sc in scenarios)} x {DRY_RUN_LENGTHS} tokens, depth "
+         f"{DEPTHS[DRY_RUN_DEPTH_IDX]}, rep 0 ({len(cells) * len(kvs)} trials)")
     with _sole_writer(job):
         return _run_job(job, kvs, capture_kv=CAPTURE_KV if args.capture_fallback else None,
                         strict=True)
@@ -1192,14 +1228,109 @@ def _copy_check(combo: Combo, job: Job) -> int:
 def cmd_run(args: argparse.Namespace) -> int:
     if not _require_prereg():
         return 2
-    phase = next(p for p in PHASES if p.number == args.phase)
-    combo = COMBOS[phase.combo_id]
+    if args.phases is None:
+        return _run_phase(args, _phase(args.phase))
+    return _run_phases(args, args.phases)
+
+
+def _phase(number: int) -> Phase:
+    return next(p for p in PHASES if p.number == number)
+
+
+def _phase_job(args: argparse.Namespace, phase: Phase) -> Job:
+    """The job of a phase: folder phase<N>, the full grid of its scenarios."""
     cells = _cells(phase.scenarios, LENGTHS, range(len(DEPTHS)), range(REPS))
-    job = _make_job(args, f"phase{phase.number}", phase.number, combo, phase.scenarios, cells)
+    return _make_job(args, f"phase{phase.number}", phase.number, COMBOS[phase.combo_id],
+                     phase.scenarios, cells)
+
+
+def _run_phase(args: argparse.Namespace, phase: Phase,
+               statuses: list[tuple[str, str]] | None = None) -> int:
+    """`run --phase N`: the phase's conditions in order in its own job folder."""
+    job = _phase_job(args, phase)
+    combo = job.combo
     _say(f"phase {phase.number}: {combo.id} ({combo.model.id}) x "
          f"{', '.join(kv.label for kv in phase.kvs)} x {', '.join(s.value for s in phase.scenarios)}")
     with _sole_writer(job):
-        return _run_job(job, phase.kvs)
+        return _run_job(job, phase.kvs, statuses=statuses)
+
+
+def _phase_complete(job: Job, kvs: Sequence[KVSpec]) -> bool:
+    """Every trial of every condition of the job is recorded (runner.completed_keys: valid
+    or invalid, not a request failure), so a run of it would start nothing, and no
+    condition has a kv_mismatch status line (one found at the end of a condition leaves every
+    trial recorded; the phase run reports it instead of a silent skip)."""
+    mismatched = {r.get("kv") for r in _read_jsonl(job.status_path)
+                  if r.get("combo") == job.combo.id and r.get("status") == "kv_mismatch"}
+    for kv in kvs:
+        if kv.label in mismatched:
+            return False
+        done = completed_keys(job.answers_path(kv))
+        if any(trial_key(job.combo.id, kv.label, *cell) not in done for cell in job.cells):
+            return False
+    return True
+
+
+def _one_line(text: str, limit: int = 200) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _run_phases(args: argparse.Namespace, numbers: Sequence[int]) -> int:
+    """`run --phases 2,3` (design 12-D): each phase in the order given, exactly as `run
+    --phase N` (its own folder, lock and job_meta.json). A phase whose trials are all
+    recorded is skipped as already complete. A phase that ends with a condition not "ok", or
+    that cannot start (another command writes its folder, task files missing, ...), does not
+    stop the list: the next phase runs. Ctrl-C / SIGTERM stop the whole list (the same
+    command resumes it). Ends with one summary line per phase; the exit code is the worst of
+    the phases' (0 ok or already complete, 1 a condition not ok, 2 a phase could not run)."""
+    _say(f"run --phases {','.join(map(str, numbers))}: one phase after the other in "
+         f"{Path(args.results_dir) / args.run_id}")
+    results: list[tuple[int, str, int]] = []
+    current: int | None = None
+    try:
+        for n in numbers:
+            current = n
+            phase = _phase(n)
+            job = _phase_job(args, phase)
+            try:
+                complete = _phase_complete(job, phase.kvs)
+            except (ValueError, SetupError) as e:   # an unreadable file: the phase run names it
+                complete = False
+                _warn(f"phase {n}: {e}")
+            if complete:
+                _say(f"\nphase {n}: {PHASE_COMPLETE} ({len(job.cells) * len(phase.kvs)} "
+                     f"trials recorded in {job.out_dir}); skipped")
+                results.append((n, PHASE_COMPLETE, 0))
+                continue
+            _say("")
+            statuses: list[tuple[str, str]] = []
+            try:
+                code = _run_phase(args, phase, statuses)
+            except (SetupError, ServerStartError, LogParseError) as e:
+                _err(str(e))
+                results.append((n, f"did not run: {_one_line(e)}", 2))
+                continue
+            except (ValueError, OSError) as e:      # as main() reports them for one phase
+                _err(_failure_message("run", e))
+                results.append((n, f"stopped: {_one_line(e)}", 2))
+                continue
+            bad = [f"{job.combo.id} {kv} {status}" for kv, status in statuses if status != "ok"]
+            results.append((n, f"not ok: {', '.join(bad)}" if bad else
+                            "ok" if code == 0 else "not ok", code))
+        current = None
+    except KeyboardInterrupt:
+        if current is not None:
+            results.append((current, "interrupted", 130))
+        raise
+    finally:
+        done = {n for n, _, _ in results}
+        lines = [(n, text) for n, text, _ in results]
+        lines += [(n, "not started") for n in numbers if n not in done]
+        _say(f"\nsummary of run --phases {','.join(map(str, numbers))}:")
+        for n, text in lines:
+            _say(f"  phase {n}: {text}")
+    return max(code for _, _, code in results)
 
 
 def _rerun_folder(gpus: Sequence[int]) -> str:
@@ -1213,12 +1344,14 @@ def cmd_rerun_subset(args: argparse.Namespace) -> int:
         return 2
     combo = COMBOS["C1"]
     kvs = tuple(dict.fromkeys(args.kvs or RERUN_KVS))
-    phase_kvs = _combo_kvs(combo.id)
+    phase_kvs = _rerun_kvs(combo.id)
     other = [kv.label for kv in kvs if kv not in phase_kvs]
     if other:
-        raise SetupError(f"rerun-subset repeats trials of the {combo.id} phases; "
-                         f"{', '.join(other)} is not one of their KV conditions "
-                         f"({', '.join(kv.label for kv in phase_kvs)})")
+        numbers = [str(p.number) for p in PHASES if p.combo_id == combo.id
+                   and set(BASIC) <= set(p.scenarios)]
+        raise SetupError(f"rerun-subset repeats S1-S3 trials of the {combo.id} phases that run "
+                         f"all three (phase {', '.join(numbers)}); {', '.join(other)} is not one "
+                         f"of their KV conditions ({', '.join(kv.label for kv in phase_kvs)})")
     cells = _cells(BASIC, LENGTHS, range(len(DEPTHS)), (0,))
     folder = _rerun_folder(args.gpus or ())
     job = _make_job(args, folder, folder, combo, BASIC, cells)
@@ -1315,11 +1448,13 @@ def placement_report(job: Job, kv: KVSpec, status: str) -> dict:
 
 def cmd_placement_check(args: argparse.Namespace) -> int:
     combo = COMBOS[args.combo]
-    cells = _cells(BASIC, (args.length,), (DRY_RUN_DEPTH_IDX,), (0,))
-    job = _make_job(args, _placement_folder(combo.id, args.gpus), "placement", combo, BASIC,
+    scenarios = _check_scenarios(combo)
+    cells = _cells(scenarios, (args.length,), (DRY_RUN_DEPTH_IDX,), (0,))
+    job = _make_job(args, _placement_folder(combo.id, args.gpus), "placement", combo, scenarios,
                     cells)
     job.sample_ms = PLACEMENT_SAMPLE_MS
-    _say(f"placement-check: {combo.id} {args.kv.label} x S1-S3 x {args.length} tokens, depth "
+    _say(f"placement-check: {combo.id} {args.kv.label} x {', '.join(sc.value for sc in scenarios)} "
+         f"x {args.length} tokens, depth "
          f"{DEPTHS[DRY_RUN_DEPTH_IDX]}, rep 0 on {_gpu_text(job.gpus)}, GPU memory every "
          f"{job.sample_ms} ms -> {job.out_dir}")
     with _sole_writer(job):
@@ -1418,8 +1553,10 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
          f"{', '.join(map(str, MEMORY_CURVE_CTXS))} on {_gpu_text(gpus)}, one "
          f"{MEMORY_LONG_SCENARIO.value} task of ctx - {CTX_HEADROOM} tokens per point -> {out}")
     if this_run is not meta:
-        _say(f"resuming {out}: points recorded \"ok\" or \"oom\" are kept, the others (and "
-             "\"error\" points) are measured")
+        # memory._settled: started ("ok", "kv_mismatch") or out of memory, long request not
+        # "error"
+        _say(f"resuming {out}: points recorded \"ok\", \"oom\" or \"kv_mismatch\" whose long "
+             "request did not end in \"error\" are kept; the others are measured")
     try:
         points = measure_memory_curve(binary, combo.id, model, kvs, MEMORY_CURVE_CTXS, out,
                                       feats=feats, port=args.port,
@@ -1925,6 +2062,19 @@ def _seconds(text: str) -> float:
     return value
 
 
+def _phase_list(text: str) -> tuple[int, ...]:
+    numbers = [p.number for p in PHASES]
+    try:
+        values = tuple(int(x) for x in text.split(","))
+    except ValueError:
+        values = ()
+    if not values or any(n not in numbers for n in values) or len(set(values)) != len(values):
+        raise argparse.ArgumentTypeError(
+            f"bad phase list {text!r}: different phase numbers from "
+            f"{', '.join(map(str, numbers))}, comma-separated, in the order to run them, e.g. 2,3")
+    return values
+
+
 def _gpu_number(text: str) -> int:
     try:
         n = int(text)
@@ -2025,8 +2175,17 @@ def _parser() -> argparse.ArgumentParser:
                         help="design 6-5 copy ability check")
     cc.set_defaults(func=cmd_copy_check)
 
-    r = sub.add_parser("run", parents=[paths, server, resume, gpus], help="run one phase")
-    r.add_argument("--phase", type=int, required=True, choices=[ph.number for ph in PHASES])
+    r = sub.add_parser("run", parents=[paths, server, resume, gpus],
+                       help="run one phase, or a list of phases one after the other")
+    which = r.add_mutually_exclusive_group(required=True)
+    which.add_argument("--phase", type=int, choices=[ph.number for ph in PHASES],
+                       help="one phase of config.PHASES (design 12-D: 1-3 core, 4-9 "
+                            "optional tiers)")
+    which.add_argument("--phases", type=_phase_list, default=None, metavar="LIST",
+                       help="phases in the order to run them, comma-separated, e.g. 2,3: each "
+                            "runs as with --phase N; a phase already complete is skipped, one "
+                            "that ends not ok or cannot start does not stop the list (Ctrl-C "
+                            "does); a summary line per phase at the end")
     r.set_defaults(func=cmd_run)
 
     rr = sub.add_parser("rerun-subset", parents=[paths, server, resume, gpus],

@@ -27,7 +27,10 @@ RUNBOOK_NEEDS = ['conda activate "$PWD/.venv"', "CUDA_ARCHITECTURES=70", "placem
                  # code review 2026-11-17 (Task 20)
                  "export no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost",
                  "placement-check --combo C1 --kv q4_0-q4_0 --gpus 0,1 --port 8090",
-                 "$ free -g", "--allow-reduced-ctx", "--request-timeout"]
+                 "$ free -g", "--allow-reduced-ctx", "--request-timeout",
+                 # design 12-D (Task 21): the core phases, one `run --phases` command per pair
+                 "run --phases 1 --gpus 0,1 --port 8090", "run --phases 2,3 --gpus 2,3 --port 8091",
+                 "placement_C1_gpus0-1/placement.json"]
 PREREG_NEEDS = ["-sm layer", "V100", "49", "UUID", "부호 뒤집기", "외삽"]
 # the confirmatory tests are three (H2, H3, H4, design 12-B): no document may count four
 FORBIDDEN_IN_DOCS = ["확증 가설 4개", "검정 4개"]
@@ -36,7 +39,7 @@ QUOTED_MESSAGES = [
     "is in use (pair B uses --port 8091)",
     "CUDA_VISIBLE_DEVICES is set in this shell; unset it:",
     "another memcliff command is writing",
-    "(same --phase on both pairs?); nothing was started here",
+    "(the same phase on both pairs?); nothing was started here",
     "several GPUs are visible: pass",
     'git is not on PATH: activate the conda env first (conda activate "$PWD/.venv")',
     "were built by an older generator",
@@ -49,7 +52,11 @@ QUOTED_MESSAGES = [
     "STOP: kv_mismatch in",
     "another job folder of this --run-id has a kv_mismatch line",
     "move the curve, its job_meta and its logs aside",
-    'points recorded "ok" or "oom" are kept, the others (and "error" points) are measured',
+    'points recorded "ok", "oom" or "kv_mismatch" whose long request did not end in "error" are '
+    'kept; the others are measured',
+    "already complete",
+    "summary of run --phases",
+    "did not run:",
     'this point is recorded as "error" and the curve goes on',
     "no line matched FALLBACK_RE",
     "and is resumed at commit",
@@ -168,6 +175,58 @@ def test_runbook_follows_the_12c_plan():
     assert "--phase 6" not in RUNBOOK
     assert "rerun-subset --kvs f16-f16 --gpus 0,1" in RUNBOOK
     assert "rerun-subset --kvs q4_0-q4_0 --gpus 0" in RUNBOOK
+
+
+def _section(text: str, heading: str) -> str:
+    """The body of the `## <heading>...` section, up to the next `## ` heading."""
+    return text.split(f"\n## {heading}", 1)[1].split("\n## ", 1)[0]
+
+
+def test_runbook_runs_each_pairs_phase_list_with_one_command():
+    # design 12-D: the core phases first, split over the pairs (A: 1; B: 2, 3), each pair's
+    # list with one `run --phases` command so the GPUs do not idle between phases; then the
+    # memory curve and the reproducibility check; then the optional tiers 4-9 as a separate
+    # run, in their fixed order, as far as the remaining time allows (never by results). The
+    # whole experiment is capped at 80 hours, planned within about 72; an optional tier still
+    # running at 80 hours is stopped with kill -INT (the same command would resume it)
+    runs = [c for c in _runbook_commands() if "python -m memcliff run " in c]
+    assert len(runs) >= 4 and all("--phases" in _words(c) for c in runs)
+    assert all("--phase" not in _words(c) for c in runs)
+    step9 = _section(RUNBOOK, "9단계")
+    for phrase in ("80시간", "kill -INT", "already complete", "--phases 1", "--phases 2,3",
+                   "22~58시간"):
+        assert phrase in step9, phrase
+    optional = _section(RUNBOOK, "12단계")
+    for phrase in ("80시간", "72시간", "kill -INT", "4 → 5 → 6 → 7 → 8 → 9", "남은 시간",
+                   "결과", "--phases 4", "메모리 곡선", "재현성"):
+        assert phrase in optional, phrase
+    order = [RUNBOOK.index(f"\n## {n}단계") for n in (9, 10, 11, 12, 13)]
+    assert order == sorted(order)          # core, memory curve, reproducibility, optional, bundle
+    for gone in ("1 → 5", "2 → 4 → 3", "4,200", "--phases 2,3,4"):   # 12-C and earlier drafts
+        assert gone not in RUNBOOK, gone
+
+
+def test_preregistration_fixes_the_time_rules():
+    # design 12-D: the cap, the core phases and the optional tiers, the cutting rule fixed
+    # before the experiment, the conditions not run, the 8-bit pairs across the two GPU pairs,
+    # and a change-log line
+    for phrase in ("80시간", "72시간", "핵심", "추가 단계", "자르는 규칙", "하지 않는",
+                   "run --phases", "4 → 5 → 6 → 7 → 8 → 9", "두 쌍에 걸친 짝"):
+        assert phrase in PREREG_BODY, phrase
+    assert "1 → 5" not in PREREG_BODY and "2 → 4 → 3" not in PREREG_BODY
+    log = PREREG.split("\n## 변경 기록", 1)[1]
+    assert "Task 21" in log and "12-D" in log
+
+
+def test_design_follows_12d():
+    order = DESIGN.split("### 6-1-1.", 1)[1].split("\n### ", 1)[0]
+    scale = DESIGN.split("### 6-6.", 1)[1].split("\n### ", 1)[0]
+    assert "12-D" in order and "12-D" in scale and "--phases" in order
+    assert "2,800" in scale and "5,800" in scale        # the core and all nine phases
+    assert "80시간" in order and "80시간" in _section(DESIGN, "12-D")
+    # Task 20: the main run never steps the server ctx down (only --allow-reduced-ctx does)
+    risks = _section(DESIGN, "10.")
+    assert "--allow-reduced-ctx" in risks and "131,072" in risks
 
 
 def test_preregistration_is_an_analysis_plan_with_an_appendix():

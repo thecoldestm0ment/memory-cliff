@@ -63,22 +63,10 @@ RESERVE_RANGE_GIB = (0.5, 1.5)
 GPU_SIZES_GIB = (8, 12, 16)   # design 12-C: inside the range a 16 GB card measures
 
 # KV conditions (K type first, then V type)
-BASIC_KVS: tuple[KVSpec, ...] = (
-    KVSpec("f16", "f16"),
-    KVSpec("q8_0", "q8_0"),
-    KVSpec("q4_0", "q4_0"),
-)
-C1_EXTRA_KVS: tuple[KVSpec, ...] = (
-    KVSpec("q4_0", "f16"),
-    KVSpec("f16", "q4_0"),
-    KVSpec("q8_0", "q4_0"),
-)
-# phase 1 runs the confirmatory conditions first (f16-f16 and q4_0-q4_0: H2, H3), then q8_0-q8_0
-PHASE1_KVS: tuple[KVSpec, ...] = (
-    KVSpec("f16", "f16"),
-    KVSpec("q4_0", "q4_0"),
-    KVSpec("q8_0", "q8_0"),
-)
+F16_Q4_KVS: tuple[KVSpec, ...] = (KVSpec("f16", "f16"), KVSpec("q4_0", "q4_0"))  # H2, H3
+Q8_KVS: tuple[KVSpec, ...] = (KVSpec("q8_0", "q8_0"),)
+K_V_ONLY_KVS: tuple[KVSpec, ...] = (KVSpec("q4_0", "f16"), KVSpec("f16", "q4_0"))   # H4
+K8V4_KVS: tuple[KVSpec, ...] = (KVSpec("q8_0", "q4_0"),)
 
 # Model/combo table (GGUF file names may be adjusted once models are downloaded)
 COMBOS: dict[str, Combo] = {
@@ -87,17 +75,29 @@ COMBOS: dict[str, Combo] = {
     "C3": Combo("C3", ModelSpec("gemma3-12b-q4km", "gemma-3-12b-it-Q4_K_M.gguf", "gemma")),
 }
 
-_BASIC_SCENARIOS = (Scenario.S1, Scenario.S2, Scenario.S3)
+_S1_S2 = (Scenario.S1, Scenario.S2)
+_S1_S3C = _S1_S2 + (Scenario.S3, Scenario.S3C)
 
-# Run order: design 6-1-1 items 1-5 (12-C dropped item 6, C1 x S4; item 7, the memory curve,
-# is not a phase)
+# Phases of design 12-D (GPU time capped at 80 hours, planned within about 72), in priority
+# order. The core phases run first, split over the two pairs (A: 1; B: 2, then 3), and the
+# confirmatory tests use only their data: 1 = H1, H2, H3 (f16-f16 and q4_0-q4_0 on one pair),
+# 2 = the 8-bit rule (q8_0-q8_0, paired with phase 1's f16-f16 across the pairs), 3 = H4.
+# Optional tiers 4-9 run afterwards as a separate run, in this fixed order as far as the
+# remaining time allows (never chosen by results, preregistration 1-3); `run --phases` runs a
+# pair's list. Not run at all: S4 (12-C), 8-bit KV of C2 and C3, S1/S2 of C2. The memory
+# curve and the reproducibility check are not phases.
 PHASES: tuple[Phase, ...] = (
-    Phase(1, "C1", PHASE1_KVS, _BASIC_SCENARIOS + (Scenario.S3C,)),
-    Phase(2, "C1", C1_EXTRA_KVS, _BASIC_SCENARIOS),
-    Phase(3, "C1", BASIC_KVS, (Scenario.S6,)),
-    Phase(4, "C3", BASIC_KVS, _BASIC_SCENARIOS),
-    Phase(5, "C2", BASIC_KVS, _BASIC_SCENARIOS),
+    Phase(1, "C1", F16_Q4_KVS, _S1_S3C),               # core, pair A
+    Phase(2, "C1", Q8_KVS, _S1_S3C),                   # core, pair B first
+    Phase(3, "C1", K_V_ONLY_KVS, (Scenario.S3,)),      # core, pair B second
+    Phase(4, "C3", F16_Q4_KVS, (Scenario.S3,)),        # tier 1: H8 (another model)
+    Phase(5, "C1", F16_Q4_KVS, (Scenario.S6,)),        # tier 2: real logs
+    Phase(6, "C2", F16_Q4_KVS, (Scenario.S3,)),        # tier 3: 8-bit weights
+    Phase(7, "C1", K8V4_KVS, (Scenario.S3,)),          # tier 4: K 8-bit, V 4-bit
+    Phase(8, "C1", K_V_ONLY_KVS, _S1_S2),              # tier 5: H4 on other scenarios
+    Phase(9, "C3", F16_Q4_KVS, _S1_S2),                # tier 6
 )
+CORE_PHASES: tuple[int, ...] = (1, 2, 3)
 
 
 def trial_key(combo_id: str, kv_label: str, scenario: Scenario, length: int,

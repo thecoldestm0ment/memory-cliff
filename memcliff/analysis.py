@@ -44,6 +44,16 @@ Data rules (preregistration section 6):
   is in the oom_lengths of any status line of that condition; "error" and "oom" lines
   never drop a condition (they are listed with their detail);
 - trials answered by a server with ctx < CTX_SIZE are flagged reduced_ctx;
+- the code: each job's job_meta commit is compared with the registered one (phase1), and
+  the distinct repo_commit of its answer records and status lines (memory curves: start and
+  resumes in job_meta) are listed (versions.jobs[].repo_commits); a folder written by more
+  than one (resumed after a git pull) is flagged, not dropped;
+- which phases ran follows the time rule of design 12-D (cap 80 hours): the confirmatory
+  tests, H1 and the 8-bit rule use the core phases 1-3 only (the 8-bit rule pairs phase 2's
+  q8_0-q8_0, run on pair B, with phase 1's f16-f16, run on pair A: trials are paired by
+  their key, whichever job folder holds them); exploratory comparisons, H8 rows and curves
+  exist for the data there is (a pooled S1+S2+S3 comparison only with all three scenarios
+  on both sides);
 - same ctx only: a pair (H3: a quad) whose trials ran at different server ctx, or with
   no ctx on a side, is dropped from every paired comparison, the onset lengths included,
   and counted (dropped_ctx_mismatch, ctx_mismatch_lengths);
@@ -546,7 +556,13 @@ class _RunSet:
         Each job also shows its GPUs (job_meta "gpus", "gpu_names"); experiment jobs whose
         GPU count or GPU model differ are flagged (the GPU numbers may differ: two pairs run
         side by side; memory curves and rerun_1gpu run on one GPU by design and are not
-        compared). (Task files are checked strictly when loading.)"""
+        compared). (Task files are checked strictly when loading.)
+
+        job_meta.json keeps the commit a folder was started with; a folder resumed after a
+        `git pull` goes on with newer code (preregistration appendix A). So each job also lists
+        "repo_commits": the distinct "repo_commit" of its answer records and status lines
+        (memory curves: of their start and resumes in job_meta), and a folder with more than
+        one is flagged."""
         primary = self.runs[0]
         registered = ((primary.metas.get("phase1") or {}).get("repo") or {}).get("commit")
         flags, jobs = [], []
@@ -561,14 +577,23 @@ class _RunSet:
                 commit, dirty = repo.get("commit"), repo.get("dirty")
                 version = meta.get("llama_server_version")
                 gpus, gpu_names = meta.get("gpus"), meta.get("gpu_names")
+                if name in run.metas:
+                    written = _record_commits(run.jobs[name],
+                                              [s for s in run.status if s["job"] == name])
+                else:
+                    written = _meta_commits(meta)
                 jobs.append({"run_id": run.run_id, "job": name, "commit": commit, "dirty": dirty,
-                             "llama_server_version": version,
+                             "repo_commits": written, "llama_server_version": version,
                              "model_file": (meta.get("model") or {}).get("file"),
                              "gpus": gpus, "gpu_names": gpu_names,
                              "created": meta.get("created"), "source": MEASURED})
                 if registered is not None and commit != registered:
                     flags.append(f"{run.run_id}/{name}: commit {commit} differs from the registered "
                                  f"commit {registered}")
+                if len(written) > 1:
+                    flags.append(f"{run.run_id}/{name}: written by {len(written)} code versions "
+                                 f"(repo_commit {', '.join(written)}): resumed after a git pull; "
+                                 "each record carries its own")
                 if dirty:
                     flags.append(f"{run.run_id}/{name}: run with uncommitted changes (repo.dirty)")
                 servers.setdefault(version, []).append(f"{run.run_id}/{name}")
@@ -589,6 +614,28 @@ class _RunSet:
     def memory(self) -> tuple[list[MemPoint], dict]:
         return _select_memory([(run.run_id, _read_memory(run.path), {u[:2] for u in run.mismatch})
                                for run in self.runs])
+
+
+def _record_commits(job_dir: Path, status: Iterable[dict]) -> list[str]:
+    """The distinct "repo_commit" values (memcliff.cli: the short commit of the code that wrote
+    the line, "-dirty" with uncommitted changes) of a job folder's answer records and its
+    status lines, sorted; lines written before the field existed have none."""
+    found = {s.get("repo_commit") for s in status}
+    for path in sorted(job_dir.glob("answers_*.jsonl")):
+        found |= {r.get("repo_commit") for r in _read_jsonl(path)}
+    return sorted(c for c in found if isinstance(c, str) and c)
+
+
+def _meta_commits(meta: Mapping) -> list[str]:
+    """A memory curve's code versions: the commit of its start and of every resume recorded
+    in memory/job_meta_<combo>.json, labelled like repo_commit, distinct and sorted."""
+    found = set()
+    for repo in [meta.get("repo")] + [r.get("repo") for r in meta.get("resumes") or []
+                                      if isinstance(r, dict)]:
+        commit = (repo or {}).get("commit") if isinstance(repo, dict) else None
+        if isinstance(commit, str) and commit:
+            found.add(commit[:7] + ("-dirty" if repo.get("dirty") else ""))
+    return sorted(found)
 
 
 def _experiment_jobs(run_dir: Path) -> dict[str, Path]:
@@ -1482,12 +1529,17 @@ def exploratory_comparisons(df: pd.DataFrame) -> list[Comparison]:
     each KV condition vs f16-f16 per scenario and pooled over S1-S3 (H2 per scenario, the
     8-bit check, C2, C3, S3c, S4, S6), H4 on S1/S2, the H3 order (S3 vs S2, S2 vs S1) and
     the H3 level, S3c vs S3, under each basic KV condition (under q4_0-q4_0 the former
-    confirmatory H3 comparison)."""
+    confirmatory H3 comparison). Which comparisons exist follows the phases that ran
+    (design 12-D): a pooled S1+S2+S3 comparison needs data of each of S1, S2 and S3 on both
+    sides (else it would repeat a one-scenario comparison under a pooled name)."""
     have = set(zip(df["combo"], df["kv"], df["scenario"])) if len(df) else set()
 
     def has(cond: Mapping) -> bool:
         return any((c, k, s) in have for c in _values(cond["combo"]) for k in _values(cond["kv"])
                    for s in _values(cond["scenario"]))
+
+    def has_each(cond: Mapping) -> bool:
+        return all(has({**cond, "scenario": s}) for s in _values(cond["scenario"]))
 
     out: list[Comparison] = []
     combos = sorted({c for c, _, _ in have})
@@ -1499,10 +1551,9 @@ def exploratory_comparisons(df: pd.DataFrame) -> list[Comparison]:
                 out.append(Comparison(f"{combo} {kv} vs f16-f16 [{sc}]", _cond(combo, kv, sc),
                                       _cond(combo, BASELINE_KV, sc), -1,
                                       f"{combo} {sc}: {kv} vs f16-f16 over all lengths"))
-            if not (combo == "C1" and kv == "q4_0-q4_0"):     # that one is H2
-                out.append(Comparison(f"{combo} {kv} vs f16-f16 [S1+S2+S3]",
-                                      _cond(combo, kv, BASIC_SCENARIOS),
-                                      _cond(combo, BASELINE_KV, BASIC_SCENARIOS), -1,
+            pooled = (_cond(combo, kv, BASIC_SCENARIOS), _cond(combo, BASELINE_KV, BASIC_SCENARIOS))
+            if not (combo == "C1" and kv == "q4_0-q4_0") and all(map(has_each, pooled)):
+                out.append(Comparison(f"{combo} {kv} vs f16-f16 [S1+S2+S3]", *pooled, -1,
                                       f"{combo}: {kv} vs f16-f16, S1+S2+S3 pooled over all lengths"))
     for sc in ("S1", "S2"):
         out.append(Comparison(f"H4 [{sc}]", _cond("C1", "q4_0-f16", sc), _cond("C1", "f16-q4_0", sc),
@@ -1831,20 +1882,21 @@ def _h1_sections(cliffs: list[dict]) -> tuple[dict, dict]:
 
 
 def _h8_rows(details: dict, onset_of: dict) -> list[dict]:
-    """H8 (exploratory, design 12-C) per basic scenario with data: the q4_0-q4_0 / f16-f16
-    ratio of the reliable lengths (MAIN_THRESHOLD) of C1 (Llama) and C3 (Gemma) side by
-    side, and gemma_more_sensitive = C3's ratio < C1's. A ratio needs both lengths (None:
-    a length is "none" or missing); gemma_more_sensitive is None without both ratios or
-    when one of the four lengths is censored (it stopped at an out-of-memory or unmeasured
-    length, so it is only a lower bound)."""
+    """H8 (exploratory, design 12-C) per basic scenario with data of both models: the
+    q4_0-q4_0 / f16-f16 ratio of the reliable lengths (MAIN_THRESHOLD) of C1 (Llama) and C3
+    (Gemma) side by side, and gemma_more_sensitive = C3's ratio < C1's. A ratio needs both
+    lengths (None: a length is "none" or missing); gemma_more_sensitive is None without both
+    ratios or when one of the four lengths is censored (it stopped at an out-of-memory or
+    unmeasured length, so it is only a lower bound). Design 12-D: phase 4 gives C3 S3 (the S3
+    row alone), phase 9 S1 and S2."""
     rows = []
     for sc in BASIC_SCENARIOS:
         row = {"scenario": sc, "kv": Q4_KV, "statement": H8_STATEMENT}
-        ratios, censored, seen = {}, False, False
+        ratios, censored, seen = {}, False, True
         for combo in ("C1", "C3"):
             base = details.get((combo, BASELINE_KV, sc, MAIN_THRESHOLD))
             mine = details.get((combo, Q4_KV, sc, MAIN_THRESHOLD))
-            seen |= base is not None or mine is not None
+            seen &= base is not None or mine is not None
             censored |= any(d["censored"] for d in (base, mine) if d is not None)
             f16, q4 = (base or {}).get("length"), (mine or {}).get("length")
             ratios[combo] = q4 / f16 if f16 and q4 is not None else None

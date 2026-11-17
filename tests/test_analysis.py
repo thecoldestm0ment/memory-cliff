@@ -460,10 +460,10 @@ def test_old_h3_level_is_exploratory():
 
 def test_analyze_and_cli_report_not_evaluable(world, monkeypatch, capsys, tmp_path):
     results, tasks_dir, files = world
-    # only phase 2 (K only / V only): H2 and H3 have no pairs
-    write_job(results / "run1", "phase2",
+    # only phase 3 (K only / V only): H2 and H3 have no pairs
+    write_job(results / "run1", "phase3",
               grid(KONLY, BASIC, wrong=lambda sc, n, d, r: sc == "S3" and d < 2) + grid(VONLY, BASIC),
-              [status(KONLY, phase=2), status(VONLY, phase=2)], phase2_files(files))
+              [status(KONLY, phase=3), status(VONLY, phase=3)], basic_files(files))
     s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
     conf = s["confirmatory"]
     assert (conf["n_tests"], conf["n_evaluable"]) == (3, 1)
@@ -751,6 +751,64 @@ def test_h8_gemma_more_sensitive():
     assert all(r["kv"] == Q4 and r["exploratory"] and r["source"] == "measured" for r in h8.values())
 
 
+def test_h8_from_phase_4_alone():
+    # design 12-D: C3 runs S3 in phase 4 (optional tier 1) and S1/S2 only in phase 9; with
+    # phase 4 alone H8 is judged on S3, and a scenario without Gemma data gets no row (C1 has
+    # S1-S3 from phase 1)
+    from memcliff.analysis import _curve_sections
+
+    first = {("C1", Q4): 65536, ("C3", Q4): 8192}
+
+    def wrong(combo, kv, sc, n, d, r):
+        start = first.get((combo, kv))
+        return start is not None and n >= start
+    conds = [("C1", kv, sc) for kv in (F16, Q4) for sc in BASIC]
+    df = frame(conds + [("C3", kv, "S3") for kv in (F16, Q4)], wrong)
+    [row] = _curve_sections(df, success_table(df), set())["h8"]
+    assert row["scenario"] == "S3"
+    assert (row["c1_reliable_f16"], row["c1_reliable_q4"]) == (129024, 32768)
+    assert (row["c3_reliable_f16"], row["c3_reliable_q4"]) == (129024, 4096)
+    assert row["gemma_more_sensitive"] is True and row["censored"] is False
+    # no Gemma data at all (core phases only): no H8 row
+    df = frame(conds, wrong)
+    assert _curve_sections(df, success_table(df), set())["h8"] == []
+
+
+def test_eight_bit_pairs_phase_2_with_phase_1(world, tmp_path):
+    # design 12-D: q8_0-q8_0 is core phase 2 (pair B), f16-f16 core phase 1 (pair A); the
+    # 8-bit rule pairs their trials by key across the two job folders
+    results, tasks_dir, files = world
+    write_job(results / "run1", "phase1", grid(F16, BASIC) + grid(Q4, BASIC),
+              [status(F16), status(Q4)], files)
+    write_job(results / "run1", "phase2", grid(Q8, BASIC, wrong=lambda sc, n, d, r: n >= 65536),
+              [status(Q8, phase=2)], basic_files(files))
+    eight = analyze_run(results, "run1", tasks_dir, tmp_path / "out")["eight_bit"]
+    assert (eight["n_pairs"], eight["b"], eight["c"]) == (600, 225, 0)
+    assert eight["diff"] == pytest.approx(225 / 600) and eight["verdict"] == "undetermined"
+
+
+def test_pooled_comparisons_need_all_three_scenarios():
+    # design 12-D: C2 runs only S3 (phase 6), C3 S3 (phase 4; S1/S2 in phase 9), K only / V only
+    # S3 (phase 3; S1/S2 in phase 8), K8V4 only S3 (phase 7). A "[S1+S2+S3]" comparison of
+    # such a condition would repeat its S3 comparison under a pooled name, so it is made only
+    # when S1, S2 and S3 all have data on both sides
+    conds = [("C1", kv, sc) for kv in (F16, Q4, Q8) for sc in BASIC + ("S3c",)]
+    conds += [("C1", kv, "S3") for kv in (KONLY, VONLY, K8V4)]
+    conds += [(combo, kv, "S3") for combo in ("C2", "C3") for kv in (F16, Q4)]
+    names = {c.name for c in exploratory_comparisons(frame(conds))}
+    assert {"C2 q4_0-q4_0 vs f16-f16 [S3]", "C3 q4_0-q4_0 vs f16-f16 [S3]",
+            "C1 q8_0-q4_0 vs f16-f16 [S3]", "C1 q4_0-f16 vs f16-f16 [S3]"} <= names
+    assert [n for n in names if n.endswith("[S1+S2+S3]")] == ["C1 q8_0-q8_0 vs f16-f16 [S1+S2+S3]"]
+    assert not {"H4 [S1]", "H4 [S2]"} & names                  # phase 8 not run
+    # phases 8 and 9 run: the pooled comparisons and H4 on S1/S2 come back
+    more = [("C1", kv, sc) for kv in (KONLY, VONLY) for sc in ("S1", "S2")]
+    more += [("C3", kv, sc) for kv in (F16, Q4) for sc in ("S1", "S2")]
+    names = {c.name for c in exploratory_comparisons(frame(conds + more))}
+    assert {"C3 q4_0-q4_0 vs f16-f16 [S1+S2+S3]", "C1 q4_0-f16 vs f16-f16 [S1+S2+S3]",
+            "C1 f16-q4_0 vs f16-f16 [S1+S2+S3]", "H4 [S1]", "H4 [S2]"} <= names
+    assert "C1 q8_0-q4_0 vs f16-f16 [S1+S2+S3]" not in names
+
+
 def test_h1_judged_curves_present_or_not():
     from memcliff.analysis import _curve_sections
 
@@ -944,7 +1002,7 @@ def world(tmp_path):
     return tmp_path / "results", tasks_dir, files
 
 
-def phase2_files(files):
+def basic_files(files):
     return {k: v for k, v in files.items() if k in ("S1.jsonl", "S2.jsonl", "S3.jsonl")}
 
 
@@ -1015,26 +1073,26 @@ def test_error_and_oom_lines_do_not_drop_a_condition(world):
 def test_kv_mismatch_condition_excluded_from_its_run(world):
     results, tasks_dir, files = world
     recs = grid(KONLY, ["S3"]) + grid(VONLY, ["S3"])
-    lines = [status(KONLY, "kv_mismatch", phase=2, detail="K type f16 in log"),
-             status(VONLY, phase=2)]
-    write_job(results / "run1", "phase2", recs, lines, phase2_files(files))
+    lines = [status(KONLY, "kv_mismatch", phase=3, detail="K type f16 in log"),
+             status(VONLY, phase=3)]
+    write_job(results / "run1", "phase3", recs, lines, basic_files(files))
     loaded = load_all([results / "run1"], tasks_dir)
     assert set(loaded.df.kv) == {VONLY}
     (row,) = loaded.report["kv_mismatch"]
     assert (row["combo"], row["kv"], row["job"], row["run_id"], row["replaced_by"],
             row["n_records_excluded"], row["detail"]) == (
-        "C1", KONLY, "phase2", "run1", None, 200, "K type f16 in log")
+        "C1", KONLY, "phase3", "run1", None, 200, "K type f16 in log")
 
 
 def test_kv_mismatch_condition_replaced_by_remeasure_run(world):
     results, tasks_dir, files = world
-    write_job(results / "run1", "phase2",
+    write_job(results / "run1", "phase3",
               grid(KONLY, BASIC, wrong=lambda *k: True) + grid(VONLY, BASIC),
-              [status(KONLY, "kv_mismatch", phase=2), status(VONLY, phase=2)], phase2_files(files))
+              [status(KONLY, "kv_mismatch", phase=3), status(VONLY, phase=3)], basic_files(files))
     # the re-measure run re-ran the whole phase: only the mismatched condition is taken from it
-    write_job(results / "run2", "phase2",
+    write_job(results / "run2", "phase3",
               grid(KONLY, BASIC) + grid(VONLY, BASIC, wrong=lambda *k: True),
-              [status(KONLY, phase=2, oom=[129024]), status(VONLY, phase=2)], phase2_files(files))
+              [status(KONLY, phase=3, oom=[129024]), status(VONLY, phase=3)], basic_files(files))
     loaded = load_all([results / "run1", results / "run2"], tasks_dir)
     k = loaded.df[loaded.df.kv == KONLY]
     v = loaded.df[loaded.df.kv == VONLY]
@@ -1042,15 +1100,15 @@ def test_kv_mismatch_condition_replaced_by_remeasure_run(world):
     assert set(v.run_id) == {"run1"} and v.correct.all() and len(v) == 600
     assert loaded.report["kv_mismatch"][0]["replaced_by"] == "run2"
     assert {(r["kv"], r["job"], r["run_id"]) for r in loaded.report["ignored_remeasure"]} == {
-        (VONLY, "phase2", "run2")}
+        (VONLY, "phase3", "run2")}
     assert loaded.oom == set()          # 129024 has valid records in the re-measure run
 
 
 def test_kv_mismatch_also_in_remeasure_run_is_not_replaced(world):
     results, tasks_dir, files = world
     for run in ("run1", "run2"):
-        write_job(results / run, "phase2", grid(KONLY, ["S3"]),
-                  [status(KONLY, "kv_mismatch", phase=2)], phase2_files(files))
+        write_job(results / run, "phase3", grid(KONLY, ["S3"]),
+                  [status(KONLY, "kv_mismatch", phase=3)], basic_files(files))
     loaded = load_all([results / "run1", results / "run2"], tasks_dir)
     assert loaded.df.empty
     assert loaded.report["kv_mismatch"][0]["replaced_by"] is None
@@ -1063,7 +1121,7 @@ def test_kv_mismatch_in_rerun_does_not_touch_phase_data(world):
     # a mismatch in the final rerun job excludes only the rerun's records of that condition
     write_job(run, "rerun", grid(Q4, ["S1"], reps=(0,)) + grid(F16, ["S1"], reps=(0,)),
               [status(Q4, "kv_mismatch", phase="rerun"), status(F16, phase="rerun")],
-              phase2_files(files))
+              basic_files(files))
     # a dry-run folder moved aside after a rebuild (runbook step 6) does not count
     write_job(run, "dry_run.old", [], [status(F16, "kv_mismatch", phase="dry_run")], files)
     phase = load_all([run], tasks_dir)
@@ -1080,13 +1138,13 @@ def test_kv_mismatch_in_one_phase_keeps_the_condition_in_another(world):
     results, tasks_dir, files = world
     run = results / "run1"
     write_job(run, "phase1", grid(Q4, ["S1"]), [status(Q4)], files)
-    write_job(run, "phase3", grid(Q4, ["S6"]), [status(Q4, "kv_mismatch", phase=3)], files)
+    write_job(run, "phase5", grid(Q4, ["S6"]), [status(Q4, "kv_mismatch", phase=5)], files)
     loaded = load_all([run], tasks_dir)
     assert set(loaded.df.scenario) == {"S1"} and len(loaded.df) == 200
     cond = next(c for c in loaded.report["conditions"] if c["kv"] == Q4)
     assert cond["run_by_job"] == {"phase1": "run1"} and cond["n_trials"] == 200
     assert [(r["job"], r["n_records_excluded"]) for r in loaded.report["kv_mismatch"]] == [
-        ("phase3", 200)]
+        ("phase5", 200)]
 
 
 def test_remeasure_replaces_only_the_mismatched_job_folder(world):
@@ -1095,10 +1153,10 @@ def test_remeasure_replaces_only_the_mismatched_job_folder(world):
     p1 = BASIC + ("S3c",)
     write_job(run1, "phase1", grid(Q4, p1, wrong=lambda *k: True),
               [status(Q4, "kv_mismatch", detail="fallback warning")], files)
-    write_job(run1, "phase3", grid(Q4, ["S6"]), [status(Q4, phase=3)], files)
+    write_job(run1, "phase5", grid(Q4, ["S6"]), [status(Q4, phase=5)], files)
     # run2 re-measured phase 1 for q4 (all right) and, needlessly, phase 3 (all wrong)
     write_job(run2, "phase1", grid(Q4, p1), [status(Q4)], files)
-    write_job(run2, "phase3", grid(Q4, ["S6"], wrong=lambda *k: True), [status(Q4, phase=3)], files)
+    write_job(run2, "phase5", grid(Q4, ["S6"], wrong=lambda *k: True), [status(Q4, phase=5)], files)
     loaded = load_all([run1, run2], tasks_dir)
     df = loaded.df
     assert {sc: set(part.run_id) for sc, part in df.groupby("scenario")} == {
@@ -1108,9 +1166,9 @@ def test_remeasure_replaces_only_the_mismatched_job_folder(world):
     assert (row["job"], row["run_id"], row["replaced_by"], row["n_records_excluded"],
             row["detail"]) == ("phase1", "run1", "run2", 800, "fallback warning")
     assert [(r["kv"], r["job"], r["run_id"], r["n_records"]) for r in
-            loaded.report["ignored_remeasure"]] == [(Q4, "phase3", "run2", 200)]
+            loaded.report["ignored_remeasure"]] == [(Q4, "phase5", "run2", 200)]
     cond = next(c for c in loaded.report["conditions"] if c["kv"] == Q4)
-    assert cond["run_by_job"] == {"phase1": "run2", "phase3": "run1"}
+    assert cond["run_by_job"] == {"phase1": "run2", "phase5": "run1"}
 
 
 @pytest.mark.parametrize("primary_records", [True, False], ids=["with_records", "at_start"])
@@ -1163,10 +1221,10 @@ def test_job_meta_task_sha_mismatch_is_an_error(world):
 
 def test_remeasure_run_with_other_tasks_is_an_error(world):
     results, tasks_dir, files = world
-    write_job(results / "run1", "phase2", grid(KONLY, ["S3"]),
-              [status(KONLY, "kv_mismatch", phase=2)], phase2_files(files))
-    write_job(results / "run2", "phase2", grid(KONLY, ["S3"]), [status(KONLY, phase=2)],
-              {**phase2_files(files), "S3.jsonl": "f" * 64})
+    write_job(results / "run1", "phase3", grid(KONLY, ["S3"]),
+              [status(KONLY, "kv_mismatch", phase=3)], basic_files(files))
+    write_job(results / "run2", "phase3", grid(KONLY, ["S3"]), [status(KONLY, phase=3)],
+              {**basic_files(files), "S3.jsonl": "f" * 64})
     with pytest.raises(AnalysisError, match="run2"):
         load_results([results / "run1", results / "run2"], tasks_dir)
 
@@ -1214,13 +1272,13 @@ def build_full_run(results: Path, files: dict[str, str]) -> None:
               files)
     konly = lambda sc, n, d, r: PARTIAL_HASH if sc == "S3" and n >= 32768 else ANSWERS[sc]
     p2 = grid(KONLY, BASIC, output=konly) + grid(VONLY, BASIC) + grid(K8V4, BASIC)
-    write_job(run, "phase2", p2, [status(k, phase=2) for k in (KONLY, VONLY, K8V4)],
-              phase2_files(files))
+    write_job(run, "phase3", p2, [status(k, phase=3) for k in (KONLY, VONLY, K8V4)],
+              basic_files(files))
     changed = lambda sc, n, d, r: ("I do not know" if (sc, n, d) == ("S1", 65536, 0)
                                    else WRONG[sc] if q4_wrong(sc, n, d, r) else ANSWERS[sc])
     rr = grid(F16, BASIC, reps=(0,), skip=no_129k) + grid(Q4, BASIC, reps=(0,), output=changed)
     write_job(run, "rerun", rr, [status(F16, oom=[129024], phase="rerun"), status(Q4, phase="rerun")],
-              phase2_files(files))
+              basic_files(files))
     (run / "memory").mkdir(parents=True)
     (run / "memory" / "C1.jsonl").write_text("\n".join(mem_lines()) + "\n")
 
@@ -1517,12 +1575,12 @@ def test_memory_kv_mismatch_condition_replaced_by_remeasure_run(full_run, tmp_pa
 def test_memory_condition_known_only_from_a_status_line_is_replaced(full_run, tmp_path):
     results, tasks_dir = full_run
     files = json.loads((tasks_dir / MODEL / "manifest.json").read_text())
-    # run1: K only got a kv_mismatch in phase 2; its memory curve has no K-only point at all
-    with open(results / "run1" / "phase2" / "status.jsonl", "a") as f:
-        f.write(json.dumps(status(KONLY, "kv_mismatch", phase=2)) + "\n")
-    # run2 re-measured K only: phase 2 and its memory curve
-    write_job(results / "run2", "phase2", grid(KONLY, BASIC), [status(KONLY, phase=2)],
-              phase2_files(files))
+    # run1: K only got a kv_mismatch in phase 3; its memory curve has no K-only point at all
+    with open(results / "run1" / "phase3" / "status.jsonl", "a") as f:
+        f.write(json.dumps(status(KONLY, "kv_mismatch", phase=3)) + "\n")
+    # run2 re-measured K only: phase 3 and its memory curve
+    write_job(results / "run2", "phase3", grid(KONLY, BASIC), [status(KONLY, phase=3)],
+              basic_files(files))
     mem2 = results / "run2" / "memory"
     mem2.mkdir(parents=True)
     mem2.joinpath("C1.jsonl").write_text("\n".join(mem_lines([
@@ -1542,8 +1600,8 @@ def test_status_line_kv_mismatch_also_excludes_memory_points(full_run, tmp_path)
     with open(run / "memory" / "C1.jsonl", "a") as f:
         f.write("\n".join(mem_lines([mp(KONLY, 32768, 8000, 2624.0),
                                      mp(KONLY, 65536, 11000, 5248.0)])) + "\n")
-    with open(run / "phase2" / "status.jsonl", "a") as f:
-        f.write(json.dumps(status(KONLY, "kv_mismatch", phase=2)) + "\n")
+    with open(run / "phase3" / "status.jsonl", "a") as f:
+        f.write(json.dumps(status(KONLY, "kv_mismatch", phase=3)) + "\n")
     assert KONLY not in {p.kv for p in load_memory_points([run])}
     s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
     assert KONLY not in {f["kv"] for f in s["fit_lengths"]}
@@ -1589,7 +1647,7 @@ def test_split_invariance_rate(full_run, tmp_path):
     out = lambda sc, n, d, r: ("The value is unclear." if (sc, n, d) in differ
                                else WRONG[sc] if n >= 65536 else ANSWERS[sc])
     jd = write_job(results / "run1", "rerun_1gpu", grid(Q4, BASIC, reps=(0,), output=out),
-                   [status(Q4, phase="rerun_1gpu")], phase2_files(files))
+                   [status(Q4, phase="rerun_1gpu")], basic_files(files))
     _set_gpus(jd, [0], [V100])
     s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
     split = s["split_invariance"]
@@ -1700,24 +1758,62 @@ def test_versions_show_gpus_and_flag_another_gpu_setup(world):
     run = results / "run1"
     # the two pairs of design 12-A, and a memory curve on one GPU (by design, not flagged)
     _set_gpus(write_job(run, "phase1", [], [], files), [0, 1], [V100, V100])
-    _set_gpus(write_job(run, "phase2", [], [], phase2_files(files)), [2, 3], [V100, V100])
+    _set_gpus(write_job(run, "phase3", [], [], basic_files(files)), [2, 3], [V100, V100])
     (run / "memory").mkdir()
     (run / "memory" / "job_meta_C1.json").write_text(json.dumps(
         {"repo": {"commit": "c0ffee", "dirty": False}, "llama_server_version": "version: b12342",
          "gpus": [0], "gpu_names": [V100]}))
     versions = _RunSet([run], tasks_dir).versions()
     jobs = {j["job"]: j for j in versions["jobs"]}
-    assert (jobs["phase1"]["gpus"], jobs["phase2"]["gpus"], jobs["memory/C1"]["gpus"]) == (
+    assert (jobs["phase1"]["gpus"], jobs["phase3"]["gpus"], jobs["memory/C1"]["gpus"]) == (
         [0, 1], [2, 3], [0])
-    assert jobs["phase2"]["gpu_names"] == [V100, V100]
+    assert jobs["phase3"]["gpu_names"] == [V100, V100]
     assert versions["flags"] == []
     assert numbers_without_source(versions) == []
     # a phase run on one GPU, or on another GPU model, is flagged (not an error)
-    _set_gpus(write_job(run, "phase3", [], [], files), [0], [V100])
-    _set_gpus(write_job(run, "phase5", [], [], phase2_files(files)), [2, 3], ["Tesla P100", "Tesla P100"])
+    _set_gpus(write_job(run, "phase4", [], [], files), [0], [V100])
+    _set_gpus(write_job(run, "phase5", [], [], basic_files(files)), [2, 3], ["Tesla P100", "Tesla P100"])
     [flag] = _RunSet([run], tasks_dir).versions()["flags"]
-    assert "GPU" in flag and "run1/phase3" in flag and "run1/phase5" in flag and "P100" in flag
+    assert "GPU" in flag and "run1/phase4" in flag and "run1/phase5" in flag and "P100" in flag
     assert "memory/C1" not in flag
+
+
+def test_versions_show_the_commits_a_folder_was_written_with(world, tmp_path, capsys):
+    # preregistration appendix A: a job folder resumed after a `git pull` keeps its first
+    # commit in job_meta.json, and every answer record and status line carries the commit of
+    # the code that wrote it (repo_commit); analysis lists them per folder and flags a folder
+    # written by more than one (memory curves: their start and resumes in job_meta)
+    results, tasks_dir, files = world
+    run = results / "run1"
+    p1 = [{**r, "repo_commit": "c0ffee0" if r["length"] < 65536 else "9c0ffee"}
+          for r in grid(F16, ["S1"])]
+    write_job(run, "phase1", p1, [{**status(F16), "repo_commit": "c0ffee0"},
+                                  {**status(F16), "repo_commit": "9c0ffee-dirty"}], files)
+    write_job(run, "phase3", [{**r, "repo_commit": "c0ffee0"} for r in grid(KONLY, ["S3"])],
+              [{**status(KONLY, phase=3), "repo_commit": "c0ffee0"}], basic_files(files))
+    write_job(run, "rerun", grid(F16, ["S2"], reps=(0,)), [status(F16, phase="rerun")],
+              basic_files(files))                 # written before repo_commit existed
+    (run / "memory").mkdir()
+    (run / "memory" / "job_meta_C1.json").write_text(json.dumps(
+        {"repo": {"commit": "c0ffee0" + "0" * 33, "dirty": False},
+         "llama_server_version": "version: b12342", "gpus": [0], "gpu_names": [V100],
+         "resumes": [{"repo": {"commit": "9c0ffee" + "0" * 33, "dirty": True}}]}))
+    s = analyze_run(results, "run1", tasks_dir, tmp_path / "out")
+    jobs = {j["job"]: j for j in s["versions"]["jobs"]}
+    assert jobs["phase1"]["repo_commits"] == ["9c0ffee", "9c0ffee-dirty", "c0ffee0"]
+    assert jobs["phase3"]["repo_commits"] == ["c0ffee0"]
+    assert jobs["rerun"]["repo_commits"] == []
+    assert jobs["memory/C1"]["repo_commits"] == ["9c0ffee-dirty", "c0ffee0"]
+    flags = [f for f in s["versions"]["flags"] if "repo_commit" in f]
+    assert len(flags) == 2
+    assert "run1/phase1" in flags[0] and "9c0ffee, 9c0ffee-dirty, c0ffee0" in flags[0]
+    assert "run1/memory/C1" in flags[1]
+    assert numbers_without_source(s["versions"]) == []
+    # analyze prints each flag as one warning line
+    assert main(["analyze", "--run-id", "run1", "--results-dir", str(results),
+                 "--tasks-dir", str(tasks_dir), "--out", str(tmp_path / "a")]) == 0
+    err = capsys.readouterr().err.splitlines()
+    assert len([x for x in err if x.startswith("warning: ") and "repo_commit" in x]) == 2
 
 
 def _write_placement(run_dir: Path, gpus: str, kv: str, st: str, records) -> Path:
@@ -1803,10 +1899,10 @@ def test_analyze_run_with_remeasure_run(full_run, tmp_path):
     results, tasks_dir = full_run
     files = json.loads((tasks_dir / MODEL / "manifest.json").read_text())
     # mark K only as a kv_mismatch in run1 and re-measure it (all correct) in run2
-    with open(results / "run1" / "phase2" / "status.jsonl", "a") as f:
-        f.write(json.dumps(status(KONLY, "kv_mismatch", phase=2)) + "\n")
-    write_job(results / "run2", "phase2", grid(KONLY, BASIC), [status(KONLY, phase=2)],
-              phase2_files(files))
+    with open(results / "run1" / "phase3" / "status.jsonl", "a") as f:
+        f.write(json.dumps(status(KONLY, "kv_mismatch", phase=3)) + "\n")
+    write_job(results / "run2", "phase3", grid(KONLY, BASIC), [status(KONLY, phase=3)],
+              basic_files(files))
     s = analyze_run(results, "run1", tasks_dir, tmp_path / "out", remeasure_run_ids=("run2",))
     h4 = next(t for t in s["confirmatory"]["tests"] if t["hypothesis"] == "H4")
     assert (h4["b"], h4["c"]) == (0, 0) and not h4["supported"]
