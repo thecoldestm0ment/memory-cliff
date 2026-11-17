@@ -57,6 +57,9 @@ QUOTED_MESSAGES = [
     "already complete",
     "summary of run --phases",
     "did not run:",
+    "stopped:",
+    "could not check:",
+    "could not check whether it is complete",
     'this point is recorded as "error" and the curve goes on',
     "no line matched FALLBACK_RE",
     "and is resumed at commit",
@@ -221,6 +224,64 @@ def test_preregistration_fixes_the_time_rules():
     assert "1 → 5" not in PREREG_BODY and "2 → 4 → 3" not in PREREG_BODY
     log = PREREG.split("\n## 변경 기록", 1)[1]
     assert "Task 21" in log and "12-D" in log
+
+
+# Task 23 (user decision 2026-11-17): the core phases, the C1 memory curve and the
+# reproducibility check run to the end even past 80 hours; the cap cuts the optional tiers only
+EIGHTY_HOUR_RULE = "80시간을 넘더라도 끝까지 돌린다"
+EIGHTY_HOUR_CAP = "80시간 상한은 추가 단계(4~9)만 자른다"
+
+
+def test_eighty_hour_rule_everywhere():
+    places = {"preregistration 1-3": PREREG_BODY.split("### 1-3.", 1)[1].split("\n## ", 1)[0],
+              "design 6-1-1": DESIGN.split("### 6-1-1.", 1)[1].split("\n### ", 1)[0],
+              "design 12-D": _section(DESIGN, "12-D"),
+              "runbook 9": _section(RUNBOOK, "9단계"), "runbook 12": _section(RUNBOOK, "12단계")}
+    for name, text in places.items():
+        assert EIGHTY_HOUR_RULE in text, name
+        assert EIGHTY_HOUR_CAP in text, name
+    for name, text in places.items():
+        if name != "runbook 12":
+            assert "71시간" in text, name
+    for doc in (PREREG, DESIGN, RUNBOOK):        # the old claim, with no rule if it fails
+        assert "핵심 단계는 먼저 돌므로 그 전에 끝나 있다" not in doc
+    log = PREREG.split("\n## 변경 기록", 1)[1]
+    assert "Task 23" in log and EIGHTY_HOUR_CAP.split("(")[0] in log
+
+
+def test_preregistration_h1_count_and_rerun_command():
+    # h1_all counts the C1 curves of the core phases only; the one-GPU rerun is the runbook's
+    tests = PREREG_BODY.split("### 4-1.", 1)[1].split("\n### ", 1)[0]
+    assert "핵심 단계(1·2·3) 자료의 C1 곡선" in tests and "14개" in tests
+    assert "rerun-subset --kvs q4_0-q4_0 --gpus 3 --port 8093" in PREREG_BODY
+    assert "rerun-subset --kvs q4_0-q4_0 --gpus 3 --port 8093" in RUNBOOK
+    assert "rerun-subset --kvs q4_0-q4_0 --gpus 0`" not in PREREG_BODY
+    assert "C1은 항상" in PREREG_BODY.split("### 1-1.", 1)[0]
+
+
+# Task 23: sha256 prefixes of the task files built at home with the same code, llama.cpp
+# b12342 and GGUFs; the server's gen-tasks output must show the same (S6 and llama31-8b-q8 are
+# not compared). A change to the task-generation path makes these values void.
+HOME_TASK_HASHES = {
+    "llama31-8b-q4km": {"S1": "e065adc4ee423526", "S2": "f3aeec038850eb88",
+                        "S3": "a0895d8725423f92", "S3c": "a3ea3c35cd5e9e7b"},
+    "gemma3-12b-q4km": {"S1": "8cda60784b8578dd", "S2": "ec99b1a7d7fe9d61",
+                        "S3": "76496a0746fa755e"},
+}
+
+
+def test_runbook_lists_the_home_task_hashes():
+    step5 = _section(RUNBOOK, "5단계")
+    for model, hashes in HOME_TASK_HASHES.items():
+        for sc, sha in hashes.items():
+            row = f"| `{model}` | {sc} | `{sha}` |"
+            assert row in step5, row
+    assert len(re.findall(r"`[0-9a-f]{16}`", step5)) == 7
+    for phrase in ("b12342", "sha256", "다르면 멈추고", "S6", "llama31-8b-q8"):
+        assert phrase in step5, phrase
+    # the line the comparison reads is gen-tasks' own
+    assert any("tasks, sha256 {}, " in t for t in _code_texts())
+    assert "200 tasks, sha256 " in step5
 
 
 def test_design_follows_12d():

@@ -2784,6 +2784,47 @@ def test_run_phases_skips_complete_phase(world, tmp_path, monkeypatch, capsys):
     assert "STOP: kv_mismatch in q4_0-f16" in err
 
 
+def test_run_phases_stopped_mid_phase_is_not_did_not_run(monkeypatch, tmp_path, capsys):
+    # a phase that stops after some of its conditions ran is "stopped:", not "did not run:";
+    # one that stops before its first condition is "did not run:"; the list goes on
+    monkeypatch.chdir(tmp_path)
+
+    def result(phase, kv):
+        if (phase, kv) in ((1, "q4_0-q4_0"), (4, "f16-f16")):
+            raise ServerStartError("port 8090 is in use")
+        return "ok"
+
+    seen = _fake_phases(monkeypatch, result)
+    assert main(["run", "--phases", "1,4,6"]) == 2
+    assert seen == [(1, "f16-f16"), (1, "q4_0-q4_0"), (4, "f16-f16"),
+                    (6, "f16-f16"), (6, "q4_0-q4_0")]
+    assert _summary(capsys.readouterr().out) == [
+        "phase 1: stopped: port 8090 is in use", "phase 4: did not run: port 8090 is in use",
+        "phase 6: ok"]
+
+
+def test_run_phases_unreadable_completeness_check(monkeypatch, tmp_path, capsys):
+    # an OSError while checking whether a phase is complete: that phase is "could not
+    # check:" and not run; the next phase runs
+    monkeypatch.chdir(tmp_path)
+    seen = _fake_phases(monkeypatch)
+    real = cli._phase_complete
+
+    def check(job, kvs):
+        if job.phase == 4:
+            raise PermissionError(13, "Permission denied", str(job.status_path))
+        return real(job, kvs)
+
+    monkeypatch.setattr(cli, "_phase_complete", check)
+    assert main(["run", "--phases", "4,6"]) == 2
+    assert seen == [(6, "f16-f16"), (6, "q4_0-q4_0")]
+    out, err = capsys.readouterr()
+    lines = _summary(out)
+    assert lines[0].startswith("phase 4: could not check: ") and "Permission denied" in lines[0]
+    assert lines[1:] == ["phase 6: ok"]
+    assert "phase 4: could not check whether it is complete" in err
+
+
 def test_run_phases_interrupt_stops_the_list(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
 

@@ -1105,11 +1105,13 @@ def _run_job(job: Job, kvs: Sequence[KVSpec], capture_kv: KVSpec | None = None,
              strict: bool = False, statuses: list[tuple[str, str]] | None = None) -> int:
     """Run the conditions in order; print a summary. Exit code 1 if a regular condition is
     not "ok" (or, with `strict`, has invalid trials). `statuses` gets (kv label, status) of
-    each regular condition."""
+    each regular condition as it ends (so a caller sees which ran before an exception)."""
     first_new = len(_read_jsonl(job.status_path))
-    ended = [_run_one_condition(job.combo, kv, job) for kv in kvs]
-    if statuses is not None:
-        statuses.extend((kv.label, s) for kv, s in zip(kvs, ended))
+    ended = []
+    for kv in kvs:
+        ended.append(_run_one_condition(job.combo, kv, job))
+        if statuses is not None:
+            statuses.append((kv.label, ended[-1]))
     if capture_kv is not None:
         _run_one_condition(job.combo, capture_kv, job, capture=True)
     recs = _read_jsonl(job.status_path)[first_new:]
@@ -1279,9 +1281,11 @@ def _one_line(text: str, limit: int = 200) -> str:
 def _run_phases(args: argparse.Namespace, numbers: Sequence[int]) -> int:
     """`run --phases 2,3` (design 12-D): each phase in the order given, exactly as `run
     --phase N` (its own folder, lock and job_meta.json). A phase whose trials are all
-    recorded is skipped as already complete. A phase that ends with a condition not "ok", or
-    that cannot start (another command writes its folder, task files missing, ...), does not
-    stop the list: the next phase runs. Ctrl-C / SIGTERM stop the whole list (the same
+    recorded is skipped as already complete. A phase that ends with a condition not "ok",
+    that cannot start (another command writes its folder, task files missing, ...: "did not
+    run"), that stops after some of its conditions ended ("stopped") or whose completeness
+    cannot be checked (an OSError: "could not check", not run) does not stop the list: the
+    next phase runs. Ctrl-C / SIGTERM stop the whole list (the same
     command resumes it). Ends with one summary line per phase; the exit code is the worst of
     the phases' (0 ok or already complete, 1 a condition not ok, 2 a phase could not run)."""
     _say(f"run --phases {','.join(map(str, numbers))}: one phase after the other in "
@@ -1298,6 +1302,11 @@ def _run_phases(args: argparse.Namespace, numbers: Sequence[int]) -> int:
             except (ValueError, SetupError) as e:   # an unreadable file: the phase run names it
                 complete = False
                 _warn(f"phase {n}: {e}")
+            except OSError as e:                    # e.g. a folder it may not read: not run
+                _err(f"phase {n}: could not check whether it is complete: {e}; the next "
+                     "phase runs")
+                results.append((n, f"could not check: {_one_line(e)}", 2))
+                continue
             if complete:
                 _say(f"\nphase {n}: {PHASE_COMPLETE} ({len(job.cells) * len(phase.kvs)} "
                      f"trials recorded in {job.out_dir}); skipped")
@@ -1308,8 +1317,9 @@ def _run_phases(args: argparse.Namespace, numbers: Sequence[int]) -> int:
             try:
                 code = _run_phase(args, phase, statuses)
             except (SetupError, ServerStartError, LogParseError) as e:
-                _err(str(e))
-                results.append((n, f"did not run: {_one_line(e)}", 2))
+                _err(str(e))                        # "stopped:" once a condition has ended
+                results.append((n, f"stopped: {_one_line(e)}" if statuses else
+                                f"did not run: {_one_line(e)}", 2))
                 continue
             except (ValueError, OSError) as e:      # as main() reports them for one phase
                 _err(_failure_message("run", e))
@@ -1680,7 +1690,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
          f"{' and '.join(c['kv'] for c in judged['curves'])}): cliff in "
          f"{judged['n_with_cliff']} of {judged['n_measured']} measured"
          + (f" ({where})" if where else ""))
-    _say(f"H1 (descriptive): cliff in {every['n_with_cliff']} of {every['n_curves']} C1 curves")
+    _say(f"H1 (descriptive): cliff in {every['n_with_cliff']} of {every['n_curves']} C1 curves "
+         "of the core phases")
     sens = summary["h3_sensitivity"]
     if sens["n_quads"]:
         agree = {True: "yes", False: "no", None: "- (registered H3 not evaluable)"}

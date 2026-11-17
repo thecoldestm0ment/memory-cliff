@@ -825,6 +825,23 @@ def test_h1_judged_curves_present_or_not():
     assert none["n_measured"] == 0 and none["cliff_observed"] is None
 
 
+def test_h1_all_counts_core_phase_curves_only():
+    # the count "M of N C1 curves" covers the C1 curves of the core phases 1-3 (S1, S2, S3,
+    # S3c); optional phase 7 (K8V4 S3) and phase 8 (K only / V only S1, S2) do not change N
+    from memcliff.analysis import _curve_sections
+
+    core = [("C1", kv, sc) for kv in (F16, Q4, Q8) for sc in BASIC + ("S3c",)]
+    core += [("C1", kv, "S3") for kv in (KONLY, VONLY)]
+    extra = [("C1", K8V4, "S3")] + [("C1", kv, sc) for kv in (KONLY, VONLY) for sc in ("S1", "S2")]
+    wrong = lambda combo, kv, sc, n, d, r: kv in (Q4, K8V4) and n >= 65536
+    for conds in (core, core + extra):
+        df = frame(conds, wrong=wrong)
+        every = _curve_sections(df, success_table(df), set())["h1_all"]
+        assert (every["n_curves"], every["n_with_cliff"]) == (14, 4)
+        assert "C1 q8_0-q4_0 S3" not in every["with_cliff"]
+        assert "core phases 1-3" in every["family"]
+
+
 # ---------------------------------------------------------------- memory
 def mp(kv, ctx, used, kv_mib=0.0, status="ok", combo="C1", idle=500, shared=None,
        long_status="ok"):
@@ -1679,9 +1696,11 @@ def test_h1_judged_on_s3_curves(full_run, tmp_path, capsys):
     assert (judged["n_curves"], judged["n_measured"], judged["n_with_cliff"]) == (2, 2, 1)
     assert judged["cliff_observed"] is True and judged["exploratory"] is False
     assert "grid" in judged["definition"]
-    # the other C1 curves are counted: q4 S1, S2, S3, S3c and K only S3 of 21
+    # the C1 curves of the core phases are counted: q4 S1, S2, S3, S3c and K only S3 of 14
+    # (f16, q8, q4 x S1-S3c and K only / V only S3; the fixture's K only / V only S1, S2 and
+    # K8V4 curves are not core)
     every = s["h1_all"]
-    assert (every["n_curves"], every["n_with_cliff"]) == (21, 5)
+    assert (every["n_curves"], every["n_with_cliff"]) == (14, 5)
     assert sorted(every["with_cliff"]) == ["C1 q4_0-f16 S3", "C1 q4_0-q4_0 S1", "C1 q4_0-q4_0 S2",
                                            "C1 q4_0-q4_0 S3", "C1 q4_0-q4_0 S3c"]
     assert every["exploratory"] is False and every["source"] == "measured"
@@ -1690,7 +1709,7 @@ def test_h1_judged_on_s3_curves(full_run, tmp_path, capsys):
     printed = capsys.readouterr().out
     assert "H1 (judged on C1 S3 f16-f16 and q4_0-q4_0): cliff in 1 of 2 measured" in printed
     assert "q4_0-q4_0 32768 -> 65536" in printed
-    assert "cliff in 5 of 21 C1 curves" in printed
+    assert "cliff in 5 of 14 C1 curves of the core phases" in printed
 
 
 def test_h7_no_threshold_verdict(full_run, tmp_path):

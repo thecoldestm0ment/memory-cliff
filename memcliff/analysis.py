@@ -4,8 +4,9 @@
 memcliff.scoring against the task files, and writes summary.json plus CSV tables:
 success rates with Wilson intervals, reliable lengths (80/90/95 %, each with a slot
 bootstrap interval, reliable_lo / reliable_hi), cliffs (H1: judged on the curves H1_JUDGED,
-C1 S3 f16-f16 and q4_0-q4_0, and counted over every C1 curve), onset lengths (per-length
-exact McNemar, with the Agresti-Min interval of each one-length difference), the three
+C1 S3 f16-f16 and q4_0-q4_0, and counted over the C1 curves of the core phases 1-3,
+H1_ALL_CURVES, so the count does not depend on which optional phases ran), onset lengths
+(per-length exact McNemar, with the Agresti-Min interval of each one-length difference), the three
 confirmatory tests (C1 H2/H3/H4, Holm, alpha 0.05), the H3 sensitivity analysis, the 8-bit
 equivalence rule, exploratory comparisons, failure shapes (H4: refusal + wrong_value against
 partial and the char_match histogram; H7 as a distribution only), fit lengths for small GPUs
@@ -100,8 +101,8 @@ import pandas as pd
 from scipy.stats import binomtest
 
 from memcliff.config import (
-    COMBOS, CTX_HEADROOM, CTX_SIZE, DEPTHS, GPU_SIZES_GIB, LENGTHS, PHASES, REPS, RESERVE_GIB,
-    RESERVE_RANGE_GIB, SEED, Scenario,
+    COMBOS, CORE_PHASES, CTX_HEADROOM, CTX_SIZE, DEPTHS, GPU_SIZES_GIB, LENGTHS, PHASES, REPS,
+    RESERVE_GIB, RESERVE_RANGE_GIB, SEED, Scenario,
 )
 from memcliff.memory import MemPoint
 from memcliff.scoring import normalize_s3c, score
@@ -132,8 +133,12 @@ Q4_KV = "q4_0-q4_0"
 KV_TYPE_RATIO = {"f16": 1.0, "q8_0": 8.5 / 16, "q4_0": 4.5 / 16}
 BASIC_SCENARIOS = ("S1", "S2", "S3")
 H1_SCENARIOS = ("S1", "S2", "S3", "S3c")
-# design 12-C: H1 is judged on these two curves; every C1 curve of H1_SCENARIOS is counted
+# design 12-C: H1 is judged on these two curves; the C1 curves of H1_SCENARIOS in the core
+# phases 1-3 (H1_ALL_CURVES, 14) are counted, whatever optional phases ran
 H1_JUDGED = (("C1", BASELINE_KV, "S3"), ("C1", Q4_KV, "S3"))
+H1_ALL_CURVES = frozenset((p.combo_id, kv.label, sc.value) for p in PHASES
+                          if p.number in CORE_PHASES and p.combo_id == "C1"
+                          for kv in p.kvs for sc in p.scenarios if sc.value in H1_SCENARIOS)
 H1_DEFINITION = ("a fall of the success rate by >= 0.5 between neighbouring lengths of this grid "
                  "(each length 2x the one before, 98304 -> 129024 1.31x): a cliff at the "
                  "resolution of this grid")
@@ -1858,8 +1863,10 @@ def _oom_lengths(oom: set, combo: str, kv: str) -> set:
 def _h1_sections(cliffs: list[dict]) -> tuple[dict, dict]:
     """(h1_judged, h1_all), design 12-C. h1_judged: the cliff rows of the H1_JUDGED curves
     ("measured": false, cliff None for a curve without data), how many have a cliff and
-    cliff_observed (None when neither was measured). h1_all: how many of the C1 curves of
-    H1_SCENARIOS (every KV condition) have a cliff, and which."""
+    cliff_observed (None when neither was measured). h1_all: how many of the measured C1
+    curves of the core phases 1-3 (H1_ALL_CURVES) have a cliff, and which; curves of the
+    optional phases (7: K8V4 S3, 8: K only / V only S1, S2) are not counted, so N does not
+    depend on how many of them ran."""
     by_curve = {(c["combo"], c["kv"], c["scenario"]): c for c in cliffs}
     rows = []
     for combo, kv, sc in H1_JUDGED:
@@ -1872,11 +1879,12 @@ def _h1_sections(cliffs: list[dict]) -> tuple[dict, dict]:
               "n_with_cliff": sum(bool(r["cliff"]) for r in measured),
               "cliff_observed": any(r["cliff"] for r in measured) if measured else None,
               "definition": H1_DEFINITION, "source": MEASURED, "exploratory": False}
-    family = [c for c in cliffs if c["combo"] == "C1" and c["scenario"] in H1_SCENARIOS]
+    family = [c for c in cliffs if (c["combo"], c["kv"], c["scenario"]) in H1_ALL_CURVES]
     every = {"n_curves": len(family), "n_with_cliff": sum(c["cliff"] for c in family),
              "with_cliff": [f"{c['combo']} {c['kv']} {c['scenario']}"
                             for c in family if c["cliff"]],
-             "family": "C1, every KV condition x " + ", ".join(H1_SCENARIOS),
+             "family": ("C1 curves of the core phases 1-3 ("
+                        + ", ".join(H1_SCENARIOS) + "; optional phases not counted)"),
              "source": MEASURED, "exploratory": False}
     return judged, every
 
