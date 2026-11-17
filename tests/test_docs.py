@@ -23,7 +23,7 @@ PREREG_BODY = PREREG.split("\n## 변경 기록", 1)[0]      # everything before 
 
 RUNBOOK_NEEDS = ['conda activate "$PWD/.venv"', "CUDA_ARCHITECTURES=70", "placement-check",
                  "--gpus 0,1", "--gpus 2,3", "--port 8091", "setup_server_env.sh",
-                 "memory-curve --combo C1 --gpu 0", "unset CUDA_VISIBLE_DEVICES",
+                 "memory-curve --combo C1 --gpu 2 --port 8092", "unset CUDA_VISIBLE_DEVICES",
                  # code review 2026-11-17 (Task 20)
                  "export no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost",
                  "placement-check --combo C1 --kv q4_0-q4_0 --gpus 0,1 --port 8090",
@@ -174,7 +174,12 @@ def test_runbook_follows_the_12c_plan():
     # design 12-C: phase 6 (S4) is gone; q4_0-q4_0 of the reproducibility check runs on one GPU
     assert "--phase 6" not in RUNBOOK
     assert "rerun-subset --kvs f16-f16 --gpus 0,1" in RUNBOOK
-    assert "rerun-subset --kvs q4_0-q4_0 --gpus 0" in RUNBOOK
+    assert "rerun-subset --kvs q4_0-q4_0 --gpus 3 --port 8093" in RUNBOOK
+    # Task 22: pair B ends first; its GPUs take the C1 curve and the one-GPU rerun at once,
+    # the same-pair rerun waits for pair A (each on its own port: pair A keeps 8090)
+    assert "rerun-subset --kvs f16-f16 --gpus 0,1 --port 8090" in RUNBOOK
+    assert "--gpu 0" not in RUNBOOK.replace("e.g. --gpu 0", "")
+    assert "--gpus 0 " not in RUNBOOK
 
 
 def _section(text: str, heading: str) -> str:

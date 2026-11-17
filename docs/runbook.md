@@ -9,8 +9,8 @@ tags:
 
 - **서버**: `v1005` (집의 ssh 설정 이름 `cpsgpu`). IBM POWER(`ppc64le`), AlmaLinux 8.10, Tesla V100-SXM2 16 GB × 4장, 드라이버 550.54.15, CUDA 12.4(`/usr/local/cuda-12.4`). **관리자 권한 없음**. git·python3 없음, 시스템 gcc는 8.5(너무 오래됨), conda 있음. 필요한 것은 모두 conda로 홈 폴더 안에 받는다.
 - **접속**: 집 Windows PowerShell에서 `ssh cpsgpu`. VS Code Remote-SSH는 이 서버(POWER)에서 동작하지 않으므로 터미널 ssh만 쓴다.
-- **GPU 쌍**: 모든 실험 조건은 GPU 2장 한 쌍으로 돈다. **쌍 A = GPU `0,1`, 포트 `8090`**, **쌍 B = GPU `2,3`, 포트 `8091`**. 9단계(핵심 단계)와 12단계(추가 단계)에서 두 쌍이 서로 다른 단계를 동시에 돌린다 (쌍마다 단계 목록을 `run --phases` 한 명령으로). 메모리 곡선(10단계)만 GPU 한 장(`--gpu 0`)으로 잰다.
-- **시간**: 전체(8-1단계 배치 점검부터 12단계까지)의 상한은 **80시간**이고, 계획은 72시간 안쪽이다. 순서: 핵심 단계(9단계) → 메모리 곡선(10단계) → 재현성 확인(11단계) → 남은 시간만큼 추가 단계(12단계).
+- **GPU 쌍**: 모든 실험 조건은 GPU 2장 한 쌍으로 돈다. **쌍 A = GPU `0,1`, 포트 `8090`**, **쌍 B = GPU `2,3`, 포트 `8091`**. 9단계(핵심 단계)와 12단계(추가 단계)에서 두 쌍이 서로 다른 단계를 동시에 돌린다 (쌍마다 단계 목록을 `run --phases` 한 명령으로). 메모리 곡선(10단계)과 재현성 확인의 q4_0-q4_0(11단계)만 GPU 한 장으로 잰다 (쌍 B가 끝나면 GPU 2와 GPU 3에서, 포트 `8092`·`8093`).
+- **시간**: 전체(8-1단계 배치 점검부터 12단계까지)의 상한은 **80시간**이고, 계획은 72시간 안쪽이다. 순서: 핵심 단계(9단계) → 메모리 곡선(10단계)·재현성 확인(11단계) → 남은 시간만큼 추가 단계(12단계). 쌍 B가 쌍 A보다 먼저 끝나므로, 메모리 곡선과 한 장 재현성은 쌍 A가 단계 1을 도는 동안 쌍 B의 남는 시간에 GPU 2·3에서 돈다.
 - 명령은 모두 **저장소 폴더**(`~/memory-cliff`)에서, **conda 환경을 켠 셸**에서 실행한다 (1단계 끝의 "셸 설정 줄"). 아래 `$`는 셸 프롬프트다.
 - 서버에서는 **코드를 고치지 않는다.** 고칠 것이 생기면 결과를 집으로 보내고, 집에서 고친 코드를 `git pull`로 받는다.
 - 오래 걸리는 명령(1·3·5·8·9·10·11·12단계)은 접속이 끊겨도 계속 돌도록 `tmux` 안에서 실행한다 (9단계에 쓰는 법). tmux가 없으면 `nohup ... &`를 쓴다 (9단계 예시).
@@ -286,7 +286,7 @@ PS> Get-FileHash memcliff_run1.tar.gz -Algorithm SHA256
 ```
   `Get-FileHash`의 값(대문자)이 서버에서 나온 sha256과 같은지 본다 (대소문자는 무시).
 - 함께 보낼 메모: 0단계 결과(uuid 줄, `-lms 200`의 간격, `df -T`의 종류), 6단계의 CUDA 장치 줄, 단계마다의 요약표.
-- 집에서 할 일: dry-run·copy-check·배치 점검 결과 확인, C3에서 대체 경고 줄이 나왔으면 그 줄로 `FALLBACK_RE`를 좁혀 커밋(사전 분석 계획의 변경 기록에 적음), 필요하면 해시 길이 재결정, **배치 점검·dry-run의 속도로 일정을 다시 계산**(필요하면 `--request-timeout` 값도). 일정은 핵심 단계(9단계), 메모리 곡선(10단계), 재현성 확인(11단계)의 시간이다 (상한 80시간, 계획은 72시간 안쪽). 추가 단계(12단계)의 목록은 11단계 뒤에 남은 시간으로 정한다.
+- 집에서 할 일: dry-run·copy-check·배치 점검 결과 확인, C3에서 대체 경고 줄이 나왔으면 그 줄로 `FALLBACK_RE`를 좁혀 커밋(사전 분석 계획의 변경 기록에 적음), 필요하면 해시 길이 재결정, **배치 점검·dry-run의 속도로 일정을 다시 계산**(필요하면 `--request-timeout` 값도). 일정은 핵심 단계(9단계), 메모리 곡선(10단계), 재현성 확인(11단계)의 시간이다 (상한 80시간, 계획은 72시간 안쪽; C1 메모리 곡선과 한 장 재현성은 쌍 B의 남는 시간에 들어간다). 추가 단계(12단계)의 목록은 11단계 뒤에 남은 시간으로 정한다.
 
 ### 8-3. 집에서 "진행"과 일정이 오면
 ```bash
@@ -322,7 +322,8 @@ warning: results/run1/phase1 was started at commit 6175ebd and is resumed at com
 
 - 시간: 핵심 단계의 어림은 속도에 따라 약 22~58시간이다. 8-3단계에서 집이 보내 준 일정을 따른다.
 - 전체 실험(8-1단계부터 12단계까지)의 **상한은 80시간**이고, 계획은 72시간 안쪽이다. 핵심 단계, 메모리 곡선(10단계), 재현성 확인(11단계)을 먼저 하고, 남은 시간에 추가 단계(12단계)를 한다. 80시간에 닿아 멈추는 것은 추가 단계뿐이다 (12단계).
-- 한 쌍이 먼저 끝나도 다른 쌍의 단계를 가져오지 않는다. 다른 쌍이 끝날 때까지 기다린다 (10단계는 두 쌍이 모두 끝난 뒤).
+- 쌍 B(단계 2·3, 1,200회)는 쌍 A(단계 1, 1,600회)보다 먼저 끝난다. C1 메모리 곡선(10단계)과 한 장 재현성 q4_0-q4_0(11단계)은 쌍 A가 단계 1을 도는 동안 **쌍 B의 남는 시간**에 GPU 2·3에서 돌므로 72시간 계획에 시간을 더하지 않는다. 쌍 A가 끝난 뒤에 더해지는 것은 같은 쌍 재현성 f16-f16 120회(11단계)뿐이다.
+- 한 쌍이 먼저 끝나도 다른 쌍의 단계를 가져오지 않는다. 쌍 B가 끝나면(창 B의 단계별 요약 줄이 나오고 확인 1~3번이 맞으면) 쌍 A를 기다리지 않고 10단계와 11단계의 GPU 2·3 명령을 바로 시작한다.
 
 시작 전에 `nvidia-smi`로 네 GPU 모두 다른 사람의 프로세스가 없는지 본다. 그다음 tmux:
 ```bash
@@ -373,7 +374,7 @@ $ tail -3 results/run1/console_core_A.log       # "error: interrupted; run the s
 - llama-server가 남았으면 **그 쌍의 포트로만** 끈다. 두 쌍이 동시에 돌므로 포트 없이 끄면 다른 쌍의 서버까지 꺼진다:
 ```bash
 $ pgrep -u "$USER" -fa llama-server             # 줄마다 --port 8090(쌍 A) 또는 --port 8091(쌍 B)이 보인다
-$ pkill -u "$USER" -f "llama-server.*--port 8090"   # 쌍 A의 서버만. 쌍 B면 8091
+$ pkill -u "$USER" -f "llama-server.*--port 8090"   # 쌍 A의 서버만. 쌍 B면 8091 (10·11단계의 GPU 2·3은 8092·8093)
 ```
 - 다시 시작할 때는 같은 명령을 다시 실행한다 (기록된 시도와 다 잰 단계는 건너뜀).
 - tmux·nohup 없이 그냥 띄운 실행은 터미널이 닫히면 같은 방식으로 멈춘다.
@@ -406,16 +407,17 @@ $ python -m memcliff bundle          # 과제 파일은 8단계에서 이미 보
 
 ---
 
-## 10단계: 메모리 곡선 `memory-curve` (두 쌍의 핵심 단계가 모두 끝난 뒤)
-GPU 한 장(GPU 0)으로 잰다. "8·12·16 GB 개인 GPU에 들어가는 길이"는 한 장 기준이어야 맞기 때문이다 (설계 12-A). 다른 GPU 프로세스가 GPU 0에 있으면 실행을 거부한다. C1, C2, C3 차례로:
+## 10단계: 메모리 곡선 `memory-curve` C1 (쌍 B가 끝나면 GPU 2에서)
+쌍 B의 핵심 단계(9단계 창 B)가 끝나면 쌍 A를 기다리지 않고 바로 시작한다. 11단계의 한 장 재현성(GPU 3)과 **동시에** 돈다. GPU 한 장(GPU 2)으로 잰다. "8·12·16 GB 개인 GPU에 들어가는 길이"는 한 장 기준이어야 맞기 때문이다 (설계 12-A). 다른 GPU 프로세스가 GPU 2에 있으면 실행을 거부한다. 9단계의 창 B(셸 설정 줄을 이미 친 창)에서:
 ```bash
-$ python -m memcliff memory-curve --combo C1 --gpu 0
-$ python -m memcliff memory-curve --combo C2 --gpu 0
-$ python -m memcliff memory-curve --combo C3 --gpu 0
+$ python -m memcliff memory-curve --combo C1 --gpu 2 --port 8092
 ```
-- 점: KV 조건(C1 6개, C2·C3는 f16-f16·q4_0-q4_0 2개) × 서버 최대 길이 8단계(4,096 · 6,144 · 10,240 · 18,432 · 34,816 · 67,584 · 100,352 · 131,072). 서버가 뜬 점마다 **그 길이의 실제 과제 하나**(S1, 문서 길이 = ctx − 2,048, 위치 0.5, 반복 0)를 처리하며 0.2초 간격으로 GPU 0의 메모리를 기록하고 그 최대치를 남긴다. 그래서 5단계의 과제 파일이 있어야 한다 (없으면 `... run gen-tasks first`로 멈춘다).
-- 시간: 세 모델 합쳐 2~4시간 (어림; 집에서 다시 계산한 일정이 더 정확하다). tmux 안에서 한다.
-- 처음 줄: `memory-curve: C1 x f16-f16, ... x ctx 4096, ..., 131072 on GPU 0, one S1 task of ctx - 2048 tokens per point -> results/run1/memory/C1.jsonl`.
+- `--port 8092`: 쌍 A가 아직 8090을 쓰고 있고(기본 포트도 8090), 11단계의 GPU 3이 8093을 쓰기 때문이다.
+- 곡선은 **고른 GPU(GPU 2)만** 읽고, 다른 GPU 프로세스도 GPU 2에서만 찾는다. 그래서 GPU 0·1(쌍 A)과 GPU 3(11단계)에서 다른 실험이 돌아도 값이 섞이지 않고 거부되지도 않는다.
+- 여기서는 **C1만** 잰다. C2·C3 곡선은 그 모델의 추가 단계(C3은 단계 4, C2는 단계 6)를 돌릴 때만, 12단계에서 집이 알려 준 대로 잰다.
+- 점: KV 조건(C1 6개, C2·C3는 f16-f16·q4_0-q4_0 2개) × 서버 최대 길이 8단계(4,096 · 6,144 · 10,240 · 18,432 · 34,816 · 67,584 · 100,352 · 131,072). 서버가 뜬 점마다 **그 길이의 실제 과제 하나**(S1, 문서 길이 = ctx − 2,048, 위치 0.5, 반복 0)를 처리하며 0.2초 간격으로 GPU 2의 메모리를 기록하고 그 최대치를 남긴다. 그래서 5단계의 과제 파일이 있어야 한다 (없으면 `... run gen-tasks first`로 멈춘다).
+- 시간: C1 곡선은 몇 시간 안쪽이다 (어림; 집에서 다시 계산한 일정이 더 정확하다). 쌍 A가 단계 1을 도는 동안의 남는 시간에 들어간다 (9단계). tmux 안에서 한다.
+- 처음 줄: `memory-curve: C1 x f16-f16, ... x ctx 4096, ..., 131072 on GPU 2, one S1 task of ctx - 2048 tokens per point -> results/run1/memory/C1.jsonl`.
 - 끝에 표: `kv`, `ctx`, `status`, `idle MiB`, `loaded MiB`, `peak MiB`, `long`, `long s`, `KV MiB`, `GPU compute MiB`, `host compute MiB`. 큰 ctx에서 `status`나 `long`이 `oom`인 것은 정상이다 (16 GB 한 장에 들어가지 않음).
 - **`status`나 `long` 열에 `error`가 있으면** 명령이 종료 코드 1로 끝난다 (`echo $?` → `1`). **같은 명령을 한 번 다시 실행한다**: 곡선은 이어서 잰다 (아래). 다시 해도 `error`가 남거나, `kv_mismatch`가 있으면 **멈추고** 다음 조합으로 가지 않는다. 결과를 묶어 집으로 보낸다.
 - GPU 메모리 읽기(`nvidia-smi`)가 실패하거나 멈추면 1초 간격으로 세 번 더 읽는다. 그래도 안 되면 그 점만 `error`로 남기고 다음 점으로 간다 (곡선 전체가 멈추지 않는다). 그때 나오는 줄 (예):
@@ -423,34 +425,44 @@ $ python -m memcliff memory-curve --combo C3 --gpu 0
 warning: C1 f16-f16 ctx 4096: nvidia-smi could not read the GPU memory, also after 3 retries 1 s apart: TimeoutExpired: Command 'nvidia-smi' timed out after 30 seconds; this point is recorded as "error" and the curve goes on (run the same command again to measure the point again)
 ```
 - 결과: `results/run1/memory/<조합>.jsonl`, `memory/job_meta_<조합>.json`(버전, 곡선 전후의 다른 GPU 프로세스, 이어서 잰 경우 `resumes`), `memory/logs/<조합>/`(서버 로그와 점마다의 GPU 기록 `*.gpu.csv`; 다시 잰 점은 `.1.log`처럼 번호가 붙고 앞의 것도 남는다).
-- `--gpu 0`을 빠뜨리면 `several GPUs are visible: pass --gpu, e.g. --gpu 0 ...`로 멈춘다.
+- `--gpu 2`를 빠뜨리면 `several GPUs are visible: pass --gpu, e.g. --gpu 0 ...`로 멈춘다 (메시지의 `0`은 예일 뿐, 이 순서서는 GPU 2).
+- `--port 8092`를 빠뜨리면 쌍 A가 쓰는 8090에 서버를 띄우려다 포트가 사용 중이라며 멈춘다. 같은 명령에 `--port 8092`를 붙여 다시 실행한다.
 - **곡선은 이어서 잰다.** 중간에 끊긴 곡선(Ctrl-C, 접속 끊김)이나 `error` 점이 있는 곡선은 같은 명령을 다시 실행한다. 이미 `ok`·`oom`·`kv_mismatch`로 기록되고 긴 요청이 `error`로 끝나지 않은 점은 건너뛰고, 나머지 점(`error` 점, 긴 요청이 `error`인 점)과 아직 없는 점만 잰다. 처음에 `resuming results/run1/memory/C1.jsonl: points recorded "ok", "oom" or "kv_mismatch" whose long request did not end in "error" are kept; the others are measured`가 나온다. 이어서 잴 때 llama-server·빌드·모델·과제·환경 변수·GPU가 처음과 다르면 `... was started with a different ... move the curve, its job_meta and its logs aside to measure C1 again ...`로 거부한다 (커밋만 다르면 경고 한 줄 뒤 이어서 잰다).
 - **처음부터 다시 재야 하는 곡선**(위처럼 거부되었거나 집에서 지시한 경우)만 그 조합의 곡선 파일, **짝인 `job_meta_<조합>.json`**, 로그 폴더를 함께 옮긴 뒤 같은 명령을 실행한다. 분석은 `memory/<조합>.jsonl`만 읽으므로 옮긴 파일은 쓰이지 않는다. C1의 예:
 ```bash
 $ D=results/run1/memory/aborted-$(date -u +%Y%m%dT%H%M%SZ)
 $ mkdir -p $D && mv results/run1/memory/C1.jsonl results/run1/memory/job_meta_C1.json results/run1/memory/logs/C1 $D/
-$ python -m memcliff memory-curve --combo C1 --gpu 0
+$ python -m memcliff memory-curve --combo C1 --gpu 2 --port 8092
 ```
-  (C2·C3면 세 이름의 `C1`을 바꾼다. `logs/C1`이 없다는 메시지는 무시해도 된다.)
+  (C2·C3면 세 이름의 `C1`을 바꾸고, GPU와 포트는 12단계에서 집이 알려 준 것을 쓴다. `logs/C1`이 없다는 메시지는 무시해도 된다.)
 - 다른 GPU 프로세스 때문에 거부되면 그 프로세스가 끝나기를 기다린다. 집과 상의해 어쩔 수 없이 `--allow-shared`로 재면 점마다 `shared_gpu`가 기록되고, 그 점에서 나온 값은 분석에서 따로 표시된다.
 
 ---
 
-## 11단계: 재현성 확인 `rerun-subset` (메모리 곡선 다음)
-C1 × S1~S3 × 반복 0 × 모든 위치·길이, 조건마다 120회. 두 명령을 **차례로** 친다 (둘 다 GPU 0을 쓴다):
+## 11단계: 재현성 확인 `rerun-subset` (한 장은 10단계와 동시에 GPU 3, 같은 쌍은 쌍 A가 끝나면)
+C1 × S1~S3 × 반복 0 × 모든 위치·길이, 조건마다 120회. 두 명령은 서로 다른 GPU에서, 다른 때에 시작한다.
+
+**쌍 B가 끝나면, 10단계와 동시에 GPU 3에서** (한 장 대 쌍 비교). `Ctrl-b c`로 새 창(번호 2)을 열고 셸 설정 줄(1단계 끝)을 친 뒤:
 ```bash
-$ python -m memcliff rerun-subset --kvs f16-f16 --gpus 0,1 2>&1 | tee -ai results/run1/console_rerun.log
-$ python -m memcliff rerun-subset --kvs q4_0-q4_0 --gpus 0 2>&1 | tee -ai results/run1/console_rerun_1gpu.log
+$ python -m memcliff rerun-subset --kvs q4_0-q4_0 --gpus 3 --port 8093 2>&1 | tee -ai results/run1/console_rerun_1gpu.log
 ```
-- 첫 줄: f16-f16 120회를 같은 GPU 쌍으로 다시 돌린다 → `results/run1/rerun/` (재현성).
-- 둘째 줄: q4_0-q4_0 120회를 **GPU 한 장**(GPU 0)으로 돌린다 → `results/run1/rerun_1gpu/` (두 장으로 나눈 결과가 한 장에도 맞는지, 설계 12-C). `--gpus 0`처럼 한 장을 주면 결과 폴더가 `rerun_1gpu`가 된다.
+- q4_0-q4_0 120회를 **GPU 한 장**(GPU 3)으로 돌린다 → `results/run1/rerun_1gpu/` (두 장으로 나눈 결과가 한 장에도 맞는지, 설계 12-C). `--gpus 3`처럼 한 장을 주면 결과 폴더가 `rerun_1gpu`가 된다.
+- `--port 8093`: 쌍 A가 8090을, 10단계의 메모리 곡선이 8092를 쓰기 때문이다.
+
+**쌍 A가 끝나면 GPU 0·1에서** (같은 쌍 재현성). 9단계의 창 A에서:
+```bash
+$ python -m memcliff rerun-subset --kvs f16-f16 --gpus 0,1 --port 8090 2>&1 | tee -ai results/run1/console_rerun.log
+```
+- f16-f16 120회를 단계 1과 같은 GPU 쌍으로 다시 돌린다 → `results/run1/rerun/` (재현성).
+- 쌍 A가 9단계에서 `oom`이나 `kv_mismatch`로 멈췄으면 이 명령도 치지 않는다 (9단계의 확인).
+
 - 두 명령 모두 9단계처럼 요약표의 `status`(`oom` 없음), `ctx`, `STOP: kv_mismatch`를 확인한다.
-- 끝나면 **멈춘다.** 결과를 묶어(`python -m memcliff bundle`) 집으로 보내고, 8-1단계 배치 점검을 시작한 시각부터 지금까지 걸린 시간을 함께 적어 보낸다. 집에서 추가 단계의 목록을 받은 뒤 12단계로 간다.
+- 10단계의 곡선과 이 두 명령이 **모두 끝나면 멈춘다.** 결과를 묶어(`python -m memcliff bundle`) 집으로 보내고, 8-1단계 배치 점검을 시작한 시각부터 지금까지 걸린 시간을 함께 적어 보낸다. 집에서 추가 단계의 목록을 받은 뒤 12단계로 간다.
 
 ---
 
 ## 12단계: 추가 단계 — 남은 시간만큼 (집에서 받은 목록)
-10단계 메모리 곡선과 11단계 재현성 확인이 끝난 뒤, 집에서 남은 시간으로 정해 준 추가 단계를 따로 돌린다.
+10단계 메모리 곡선과 11단계 재현성 확인이 끝난 뒤, 집에서 남은 시간으로 정해 준 추가 단계를 따로 돌린다. 목록에 단계 4(C3)나 단계 6(C2)이 있으면 그 모델의 메모리 곡선도 이때 잰다: 집이 GPU 한 장과 포트를 함께 알려 준다 (예: `memory-curve --combo C3 --gpu 2 --port 8092`, 그 GPU에서 추가 단계가 돌지 않을 때). 그 밖의 C2·C3 곡선은 재지 않는다.
 
 | 단계 | 내용 | 시도 수 |
 | --- | --- | --- |
@@ -536,7 +548,7 @@ error: CUDA_VISIBLE_DEVICES is set in this shell; unset it: --gpus selects the G
 ```text
 error: several GPUs are visible: pass --gpus, e.g. --gpus 0,1 (nvidia-smi lists GPUs 0, 1, 2, 3); without it llama-server would spread over all of them
 ```
-  명령에 `--gpus 0,1`(쌍 B는 `--gpus 2,3`)을 붙인다. 메모리 곡선은 `--gpu 0`.
+  명령에 `--gpus 0,1`(쌍 B는 `--gpus 2,3`)을 붙인다. 메모리 곡선은 `--gpu 2`, 한 장 재현성은 `--gpus 3` (10·11단계).
 - 같은 결과 폴더를 다른 명령이 쓰는 중 (두 창의 목록에 같은 단계):
 ```text
 error: another memcliff command is writing results/run1/phase1 (the same phase on both pairs?); nothing was started here
@@ -547,7 +559,7 @@ error: another memcliff command is writing results/run1/phase1 (the same phase o
 error: port 8090 is in use (pair B uses --port 8091). If no other memcliff command uses it, a llama-server was left running: `pgrep -u $USER -fa llama-server` shows each one's --port; stop only the one on 8090 (`kill <pid>`)
 ```
   명령에 그 쌍의 포트를 붙였는지 먼저 본다 (쌍 A `--port 8090`, 쌍 B `--port 8091`). 맞는데도 나오면 `pgrep -u "$USER" -fa llama-server`로 그 포트의 서버만 찾아 `kill <pid>`.
-  `pgrep`에 그 포트를 쓰는 내 llama-server가 없는데도 나오면 **다른 사용자**가 그 포트를 쓰는 것이다. 그 쌍의 포트를 아무도 쓰지 않는 다른 번호로 바꾼다 (예: 8092; `ss -ltn | grep ':8092 '`로 아무것도 나오지 않는 번호, 다른 쌍의 번호는 안 됨). 그 뒤 **그 쌍의 모든 명령**(placement-check, run, rerun-subset)에 바꾼 번호를 똑같이 붙이고, 바꾼 번호를 메모해 집으로 보낸다. 결과에는 영향이 없고, 이어서 실행할 때도 포트는 비교하지 않는다.
+  `pgrep`에 그 포트를 쓰는 내 llama-server가 없는데도 나오면 **다른 사용자**가 그 포트를 쓰는 것이다. 그 쌍의 포트를 아무도 쓰지 않는 다른 번호로 바꾼다 (예: 8094; `ss -ltn | grep ':8094 '`로 아무것도 나오지 않는 번호, 다른 쌍의 번호나 10·11단계의 8092·8093은 안 됨). 그 뒤 **그 쌍의 모든 명령**(placement-check, run, rerun-subset, memory-curve)에 바꾼 번호를 똑같이 붙이고, 바꾼 번호를 메모해 집으로 보낸다. 결과에는 영향이 없고, 이어서 실행할 때도 포트는 비교하지 않는다.
 - 잠금이 안 되는 파일 시스템 (1단계의 `df -T`가 `nfs` 등):
 ```text
 warning: could not lock results/run1/phase1/.lock ([Errno 37] No locks available): this file system does not support flock; going on without the lock, so make sure no other command writes this folder (never the same phase on both pairs)
