@@ -1075,3 +1075,20 @@ def test_h4_grouping_and_char_match_histogram(): ...
 - `tests/test_docs.py`: 바뀐 명령 문자열로 확인 문구를 고친다 (예: `memory-curve --combo C1 --gpu 2`, `rerun-subset --kvs q4_0-q4_0 --gpus 3`)
 
 **커밋:** `docs: run the memory curve and one-GPU rerun on pair B's GPUs once its core phases end` (Claude 줄 없음)
+
+### Task 23: 80시간 규칙 확정과 마무리 수정 (Task 21·22 검토 반영)
+
+**Files:** `docs/preregistration.md`, `docs/design.md`, `docs/runbook.md`, `memcliff/analysis.py`, `memcliff/cli.py`, 테스트
+
+**내용:**
+1. **80시간 규칙 (사용자 결정 2026-11-17)**: 핵심 단계(1·2·3), C1 메모리 곡선, 재현성 확인(한 장 q4, 같은 쌍 f16)은 80시간을 넘더라도 끝까지 돌린다(느린 경우 어림: 초당 300토큰에서 약 71시간). 80시간 상한은 추가 단계(4~9)만 자른다: 80시간이 되면 진행 중인 추가 단계를 `kill -INT`로 멈추고, 받은 만큼만 실제 n과 함께 기술한다. "핵심은 먼저 돌므로 그 전에 끝나 있다"는 단정 문장을 모두 이 규칙으로 바꾼다 (사전 분석 계획 1절 근처의 72·80시간 문장, 설계 6-1-1·12-D, 실행 순서서 9·12단계)
+2. **H1 "곡선 N개 중 M개"의 범위**: `analysis.py`의 `h1_all` family를 핵심 단계(1·2·3) 데이터의 C1 곡선(S1·S2·S3·S3c)으로 한정해, 추가 단계를 몇 개 돌렸는지에 따라 N이 바뀌지 않게 한다. 모듈 설명과 사전 분석 계획 4-1의 해당 문장도 맞춘다. 테스트: 추가 단계(예: 단계 7·8) 데이터가 있어도 `h1_all`의 N이 같음
+3. **`run --phases`의 표시**: `_phase_complete`가 `OSError`도 잡아 그 단계를 "확인 불가"로 표시하고 다음 단계로 간다. 단계 도중에 `SetupError`·`ServerStartError`·`LogParseError`로 멈추면(이미 일부 조건을 돌렸으면) 요약에 "did not run"이 아니라 "stopped:"로 적는다. 테스트 2개
+4. **사전 분석 계획의 남은 불일치**: 4-2의 한 장 재현성 예시 명령을 실행 순서서와 같게(`rerun-subset --kvs q4_0-q4_0 --gpus 3 --port 8093`), 1절의 메모리 곡선 범위를 "C1은 항상, C2·C3는 추가 단계 4·6을 돌릴 때만"으로. 변경 기록에 2026-11-17 행 하나(12-C 뒤의 변경: 코드 평가 반영, 72→80시간 규칙, 핵심 먼저·두 쌍 분할, 추가 단계 순서, 쌍 B GPU에서 곡선·한 장 확인, 이 작업)
+5. **서버 과제가 집 과제와 같은지 확인 (실행 순서서 5단계)**: 집에서 같은 코드·같은 llama.cpp b12342·같은 GGUF로 만든 sha256 앞 16자리를 적고, 서버의 `gen-tasks` 출력과 같아야 한다고 쓴다. 다르면 멈추고 집으로. 값:
+   - llama31-8b-q4km: S1 `e065adc4ee423526`, S2 `f3aeec038850eb88`, S3 `a0895d8725423f92`, S3c `a3ea3c35cd5e9e7b`
+   - gemma3-12b-q4km: S1 `8cda60784b8578dd`, S2 `ec99b1a7d7fe9d61`, S3 `76496a0746fa755e`
+   - S6과 llama31-8b-q8은 집에서 만들지 않았으므로 비교하지 않는다 (S6은 Loghub 사용 조건 확인 뒤, 추가 단계 5를 돌릴 때만)
+   - 이 작업이 과제 생성 경로(needles, haystack, tasks, special_docs, tokenizer)를 바꾸지 않는지 확인하고 보고한다 (바뀌면 위 값이 무효)
+
+**커밋:** `fix: 80-hour rule, core-only H1 count, run --phases status labels; runbook task hashes` (Claude 줄 없음)
