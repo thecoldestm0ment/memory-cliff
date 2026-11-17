@@ -1057,3 +1057,21 @@ def test_h4_grouping_and_char_match_histogram(): ...
 
 **커밋:** `feat: core and priority phases for the 72-hour budget; run --phases` (Claude 줄 없음)
 - (추가) 설계 문서에 남은 서버 최대 길이 사다리 설명(본 실행에서 줄여 계속 잼)을 Task 20의 새 동작(131,072 하나, 메모리 부족이면 기록 없이 멈춤, `--allow-reduced-ctx`로만 사다리)에 맞게 고친다
+
+- (사용자 결정 2026-11-17, Task 21에 반영됨) 위 단계 구성은 다음으로 바뀌었다: 핵심 = 1 (C1 × f16-f16·q4_0-q4_0 × S1·S2·S3·S3c, 쌍 A), 2 (C1 × q8_0-q8_0 × 같은 네 시나리오, 쌍 B 먼저), 3 (C1 × q4_0-f16·f16-q4_0 × S3, 쌍 B 다음); 추가 = 4 C3 S3, 5 C1 S6, 6 C2 S3, 7 K8V4 S3, 8 H4 S1·S2, 9 C3 S1·S2 (모두 f16-f16·q4_0-q4_0, 7은 q8_0-q4_0, 8은 q4_0-f16·f16-q4_0). 상한 80시간, 계획은 72시간 안쪽. 추가 단계는 핵심 뒤 따로, 남은 시간만으로 고름
+
+### Task 22: 쌍 B가 먼저 끝나면 GPU 2·3에서 메모리 곡선과 한 장 재현성 (실행 순서서)
+
+**Files:** `docs/runbook.md`, `tests/test_docs.py` (필요하면 `docs/preregistration.md`의 실행 순서 문장 한 줄)
+
+**내용:**
+- 쌍 B(단계 2·3, 6묶음)가 쌍 A(단계 1, 8묶음)보다 먼저 끝나므로, B가 끝나면 쌍 A를 기다리지 않고 GPU 2·3에서 동시에:
+  - GPU 2: `memory-curve --combo C1 --gpu 2 --port 8092` (C1만. C2·C3 곡선은 그 모델의 추가 단계 4·6을 돌릴 때만, 추가 단계 실행 때)
+  - GPU 3: `rerun-subset --kvs q4_0-q4_0 --gpus 3 --port 8093` (한 장 대 쌍 비교)
+- 쌍 A가 끝나면 GPU 0·1에서 `rerun-subset --kvs f16-f16 --gpus 0,1 --port 8090` (같은 쌍 재현성)
+- 포트 8092·8093을 쓰는 이유 한 줄 (쌍 A가 8090을 쓰는 중). 메모리 곡선은 고른 GPU만 읽으므로 옆 GPU에서 다른 실험이 돌아도 값이 섞이지 않는다는 한 줄
+- 10·11·12단계 순서와 제목을 이에 맞게 고치고, 72시간 계획 계산에 "메모리 곡선·재현성은 쌍 B의 남는 시간에 들어감"을 반영
+- 모든 명령은 `python -m memcliff <cmd> --help`와 맞춘다 (`memory-curve --gpu`, `--port` 확인)
+- `tests/test_docs.py`: 바뀐 명령 문자열로 확인 문구를 고친다 (예: `memory-curve --combo C1 --gpu 2`, `rerun-subset --kvs q4_0-q4_0 --gpus 3`)
+
+**커밋:** `docs: run the memory curve and one-GPU rerun on pair B's GPUs once its core phases end` (Claude 줄 없음)
