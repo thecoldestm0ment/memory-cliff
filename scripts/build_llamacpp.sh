@@ -171,6 +171,15 @@ else
          "-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCHITECTURES")
   [ -z "$CXX_ENV" ] || flags+=("-DCMAKE_CUDA_HOST_COMPILER=$CXX_ENV")
 fi
+# The env's gcc 12 links against the env's libstdc++ and libgomp (OpenMP of the CPU backend);
+# the system ones are gcc 8's. The conda linker does not look in <env>/lib for the libraries
+# that libggml-cpu.so needs (llama-server failed with "libgomp.so.1 ... not found"), and the
+# loader would not either: -rpath-link for linking, -rpath for running.
+if [ -n "$CXX_ENV" ]; then
+  env_lib="$REPO_ROOT/.venv/lib"
+  link="-Wl,-rpath,$env_lib -Wl,-rpath-link,$env_lib"
+  flags+=("-DCMAKE_EXE_LINKER_FLAGS=$link" "-DCMAKE_SHARED_LINKER_FLAGS=$link")
+fi
 "$CMAKE" -S "$dir" -B "$dir/build" -DLLAMA_CURL=OFF -DCMAKE_BUILD_TYPE=Release \
   ${compilers[@]+"${compilers[@]}"} "${flags[@]}" ${extra[@]+"${extra[@]}"}
 "$CMAKE" --build "$dir/build" --target llama-server -j "$jobs"

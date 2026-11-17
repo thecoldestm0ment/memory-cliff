@@ -206,6 +206,62 @@ def test_build_without_git_says_activate(tmp_path):
     assert not (tmp_path / "llama.cpp").exists()
 
 
+FAKE_GIT = r'''
+if [ "$1" = "-C" ]; then shift 2; fi
+case "$1" in
+  clone) for last; do :; done; mkdir -p "$last/.git" ;;
+  describe) echo "$FAKE_TAG" ;;
+  *) : ;;
+esac
+'''
+
+# Logs each argument on its own line; --build makes a llama-server that prints a version.
+FAKE_CMAKE = r'''
+for a in "$@"; do printf '%s\n' "$a"; done >> "$CMAKE_LOG"
+if [ "$1" = "--build" ]; then
+  mkdir -p "$2/bin"
+  printf '#!/bin/sh\necho "version: 1 (fake)"\n' > "$2/bin/llama-server"
+  chmod +x "$2/bin/llama-server"
+  touch "$2/CMakeCache.txt"
+fi
+'''
+
+
+def _build(tmp_path: Path, repo: Path) -> tuple[subprocess.CompletedProcess, list[str]]:
+    _exe(repo / ".venv" / "bin" / "cmake", FAKE_CMAKE)
+    nvcc = _exe(tmp_path / "cuda" / "nvcc", "echo 'Cuda compilation tools, release 12.4, V12.4.131'")
+    tools = _tools(tmp_path, TOOLS + ("grep", "sed", "rm"))
+    tag = (REPO / "memcliff" / "LLAMA_CPP_VERSION").read_text().strip()
+    log = tmp_path / "cmake.log"
+    proc = _run([str(repo / "scripts" / "build_llamacpp.sh"), str(tmp_path / "llama.cpp")],
+                [_fake_bin(tmp_path, "git", FAKE_GIT), tools],
+                {"CUDA_ARCHITECTURES": "70", "CUDACXX": str(nvcc), "FAKE_TAG": tag,
+                 "CMAKE_LOG": str(log)})
+    return proc, (log.read_text().splitlines() if log.exists() else [])
+
+
+def test_build_with_env_compiler_links_against_env_libs(tmp_path):
+    # The env's gcc 12 needs the env's libstdc++ and libgomp at link and run time; the
+    # conda linker does not search <env>/lib for libggml-cpu.so's libgomp.so.1 by itself.
+    repo = _fake_repo(tmp_path)
+    proc, args = _build(tmp_path, repo)
+    assert proc.returncode == 0, _out(proc)
+    env_lib = repo / ".venv" / "lib"
+    link = f"-Wl,-rpath,{env_lib} -Wl,-rpath-link,{env_lib}"
+    assert f"-DCMAKE_EXE_LINKER_FLAGS={link}" in args
+    assert f"-DCMAKE_SHARED_LINKER_FLAGS={link}" in args
+    assert f"-DCMAKE_CXX_COMPILER={repo}/.venv/bin/powerpc64le-conda-linux-gnu-g++" in args
+    assert "GGML_CUDA_FA_QUANTS" in " ".join(args)
+
+
+def test_build_with_system_compiler_adds_no_linker_flags(tmp_path):
+    repo = _fake_repo(tmp_path, conda_gcc=False)
+    proc, args = _build(tmp_path, repo)
+    assert proc.returncode == 0, _out(proc)
+    assert not any("LINKER_FLAGS" in a for a in args), args
+    assert not any(a.startswith("-DCMAKE_CXX_COMPILER=") for a in args), args
+
+
 # --- setup_server_env.sh ------------------------------------------------------------------
 
 FAKE_CONDA = r'''
