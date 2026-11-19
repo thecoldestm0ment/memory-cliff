@@ -17,21 +17,29 @@ the method of the registered confirmatory tests:
   correct), the rates of A and B over the pairs, p of the exact sign-flip test over the 25
   slot sums (sign_flip_p) and the slot bootstrap 95 % interval of the difference
   (slot_bootstrap_ci: BOOTSTRAP_REPS resamples, seed config.SEED);
-- Holm (alpha 0.05) over the primary comparisons with status "ok"; the secondary ones are
-  described without correction (no holm_p).
+- Holm (alpha 0.05) over every primary comparison (the 9 of the plan), one whose status is
+  not "ok" counted as p = 1, so the family never shrinks; the secondary ones are described
+  without correction (no holm_p). The summary is "interim" while a primary comparison is
+  not "ok" or has fewer pairs than the design (n_pairs < n_expected).
 
 Status of a comparison: "not run" while a side has no result folder or no trial of its
 condition (the trial counts are reported); "error" when a side cannot be read, ran with
 attention rotation other than the comparison needs (job_meta.json env_vars: rotation off
 when LLAMA_ATTN_ROT_DISABLE is set and atoi(value) != 0, as llama.cpp b12342 reads it; unset
-or 0: on), when sides from different runs or task folders used different task files (the
-sha256 of each scenario's file, from each side's job_meta.json, else its manifest), or when
-no trial pairs; else "ok". Comparisons name job folders only: their phase numbers are not
-looked up in config.PHASES (phases 15 and 16 come later).
+or 0: on), has its condition excluded by a kv_mismatch status line, reads a task folder
+holding the other task set (tasks_rep2: manifest "seed" REPLICATION_SEED and "doc_shift"
+REPLICATION_DOC_SHIFT; any other folder: neither key), when sides from different job
+folders ran with a different llama-server, build or model (job_meta.json
+llama_server_version, build_options, model), when sides from different runs or task folders
+used different task files (the sha256 of each scenario's file, from each side's
+job_meta.json, else its manifest), or when no trial pairs; else "ok". Comparisons name job
+folders only: their phase numbers are not looked up in config.PHASES (phases 15 and 16
+come later).
 
 f16_rotation_check: llama.cpp b12342 rotates quantized KV only, so f16-f16 should answer the
 same with rotation off. It matches the C1 f16-f16 answers of run_rot/dry_run (rotation off)
-and run1/dry_run by trial key and counts identical outputs.
+and run1/dry_run by trial key and counts identical outputs; the two dry runs must have used
+the same llama-server (llama_server_version) and GPU model (gpu_names).
 """
 from __future__ import annotations
 
@@ -48,7 +56,10 @@ from memcliff.analysis import (
     ALPHA, BOOTSTRAP_REPS, JOB_META, MANIFEST, MEASURED, TRIAL_COLS, AnalysisError, Comparison,
     Loaded, _jsonable, _read_jsonl, holm, load_all, run_comparison, success_table,
 )
-from memcliff.config import REGISTERED_RUN_ID, ROTATION_OFF_VAR, SEED
+from memcliff.config import (
+    COMBOS, DEFAULT_TASKS_DIR, REGISTERED_RUN_ID, REPLICATION_DOC_SHIFT, REPLICATION_SEED,
+    REPLICATION_TASKS_DIR, ROTATION_OFF_VAR, SEED,
+)
 
 PLAN = "docs/posthoc_plan.md"
 PRIMARY, SECONDARY = "primary", "secondary"
@@ -57,6 +68,10 @@ OK, NOT_RUN, ERROR = "ok", "not run", "error"
 ROTATION_RUN_ID = "run_rot"
 DRY_RUN_FOLDER = "dry_run"          # memcliff.cli: C1's dry-run folder
 F16_CHECK_COMBO, F16_CHECK_KV = "C1", "f16-f16"
+# job_meta.json entries two sides from different job folders must share (recorded per side)
+IDENTITY_KEYS = ("llama_server_version", "build_options", "model")
+# job_meta.json entries the two dry runs of f16_rotation_check must share
+F16_CHECK_KEYS = ("llama_server_version", "gpu_names")
 
 # fields of analysis.run_comparison kept for a comparison (None unless its status is "ok")
 TEST_FIELDS = ("paired_by", "n_expected", "n_pairs", "n_slots", "n_dropped", "dropped_oom",
@@ -79,7 +94,8 @@ class Side:
     combo: str
     kv: str                       # e.g. "q4_0-q4_0"
     scenarios: tuple[str, ...]
-    tasks_dir: str                # "tasks" or "tasks_rep2", relative to the working folder
+    tasks_dir: str                # "tasks" or "tasks_rep2" (the replication task set),
+                                  # relative to the working folder
     rotation: str                 # "on" or "off": attention rotation the side must have run with
 
     def __post_init__(self):
@@ -119,7 +135,7 @@ S7 = ("S7",)
 
 
 def _side(run_id: str, phase: int, combo: str, kv: str, scenarios: tuple[str, ...],
-          tasks_dir: str = "tasks", rotation: str = ROTATION_ON) -> Side:
+          tasks_dir: str = DEFAULT_TASKS_DIR, rotation: str = ROTATION_ON) -> Side:
     return Side(run_id, f"phase{phase}", combo, kv, scenarios, tasks_dir, rotation)
 
 
@@ -148,10 +164,11 @@ POSTHOC_COMPARISONS: tuple[PosthocComparison, ...] = (
                       "Gemma (C3) S1: q4_0-q4_0 with rotation off vs f16-f16 (run1; f16 KV "
                       "is not rotated)"),
     PosthocComparison("gemma_q4_vs_f16_S1_rep2", PRIMARY,
-                      _side("run_rep2", 12, "C3", "q4_0-q4_0", S1, "tasks_rep2"),
-                      _side("run_rep2", 12, "C3", "f16-f16", S1, "tasks_rep2"),
-                      "Gemma (C3) S1 replication on new tasks (tasks_rep2: seed 20261209, "
-                      "doc_shift 1): q4_0-q4_0 vs f16-f16"),
+                      _side("run_rep2", 12, "C3", "q4_0-q4_0", S1, REPLICATION_TASKS_DIR),
+                      _side("run_rep2", 12, "C3", "f16-f16", S1, REPLICATION_TASKS_DIR),
+                      f"Gemma (C3) S1 replication on new tasks ({REPLICATION_TASKS_DIR}: seed "
+                      f"{REPLICATION_SEED}, doc_shift {REPLICATION_DOC_SHIFT}): q4_0-q4_0 vs "
+                      "f16-f16"),
     PosthocComparison("llama_q4_vs_f16_S7", PRIMARY,
                       _side("run_post", 15, "C1", "q4_0-q4_0", S7),
                       _side("run_post", 15, "C1", "f16-f16", S7),
@@ -221,6 +238,7 @@ class _Reader:
         self.results_dir, self.base_dir = results_dir, base_dir
         self._runs: dict[tuple[str, str], Loaded | str] = {}
         self._sides: dict[Side, _SideData] = {}
+        self._manifests: dict[Path, dict | None] = {}
 
     def _run(self, run_id: str, tasks_dir: str) -> Loaded:
         key = (run_id, tasks_dir)
@@ -229,10 +247,28 @@ class _Reader:
                 self._runs[key] = load_all([self.results_dir / run_id], self.base_dir / tasks_dir)
             except AnalysisError as e:
                 self._runs[key] = str(e)
+            except json.JSONDecodeError as e:     # load_all reads task manifests unguarded
+                self._runs[key] = (f"a task manifest under {self.base_dir / tasks_dir} is not "
+                                   f"valid JSON: {e}")
         got = self._runs[key]
         if isinstance(got, str):
             raise AnalysisError(got)
         return got
+
+    def manifest(self, path: Path) -> dict | None:
+        """The task manifest at `path`, None if there is none; AnalysisError if unreadable."""
+        if path not in self._manifests:
+            if not path.is_file():
+                self._manifests[path] = None
+            else:
+                try:
+                    manifest = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as e:
+                    raise AnalysisError(f"{path} cannot be read as JSON: {e}") from None
+                if not isinstance(manifest, dict):
+                    raise AnalysisError(f"{path} is not a task manifest (a JSON object)")
+                self._manifests[path] = manifest
+        return self._manifests[path]
 
     def side(self, side: Side) -> _SideData:
         if side not in self._sides:
@@ -246,6 +282,7 @@ class _Reader:
         try:
             loaded = self._run(side.run_id, side.tasks_dir)
             meta = _job_meta(job_dir)
+            other_set = self.task_set_problem(side)
         except AnalysisError as e:
             return _SideData(ERROR, f"{side.run_id} (tasks folder {side.tasks_dir}): {e}")
         if not meta:      # only the lock file: its command stopped before starting
@@ -259,27 +296,60 @@ class _Reader:
         df, n_trials = mine(loaded.df), len(mine(loaded.df_all))
         oom = frozenset(c for c in loaded.oom if c[:2] == (side.combo, side.kv))
         data = _SideData(OK, None, rotation_of(meta), meta, df, oom, n_trials, len(df))
+        # analysis.load_all leaves out a condition with a kv_mismatch line in its job folder
+        mismatch = [r for r in loaded.report["kv_mismatch"]
+                    if (r["combo"], r["kv"], r["job"]) == (side.combo, side.kv, side.job)]
         if data.rotation != side.rotation:
             value = rotation_value(meta)
             found = f"{ROTATION_OFF_VAR} unset" if value is None else f"{ROTATION_OFF_VAR}={value}"
             data.status, data.detail = ERROR, (
                 f"rotation mismatch: {side.where} ran with attention rotation {data.rotation} "
                 f"({found}), this comparison needs it {side.rotation}")
+        elif mismatch:
+            m = mismatch[0]
+            data.status, data.detail = ERROR, (
+                f"kv_mismatch: {side.combo} {side.kv} of {side.where} is excluded (a kv_mismatch "
+                f"status line; {m['n_records_excluded']} records left out"
+                + (f"; {m['detail']}" if m.get("detail") else "") + ")")
+        elif other_set:
+            data.status, data.detail = ERROR, other_set
         elif not n_trials:
             data.status, data.detail = NOT_RUN, (f"no trial of {side.combo} {side.kv} "
                                                  f"{'+'.join(side.scenarios)} in {side.where}")
         return data
 
+    def task_set_problem(self, side: Side) -> str | None:
+        """Why the side's task folder holds another task set than it names, or None:
+        REPLICATION_TASKS_DIR needs a manifest with "seed" REPLICATION_SEED and "doc_shift"
+        REPLICATION_DOC_SHIFT (gen-tasks --seed --doc-shift), any other folder one without
+        these keys (the default task set). No manifest: not judged (scoring the side's trials
+        needs it, load_all names it). AnalysisError if it cannot be read."""
+        from memcliff.cli import MANIFEST_DOC_SHIFT, MANIFEST_SEED   # its manifest keys
+        path = self.base_dir / side.tasks_dir / COMBOS[side.combo].model.id / MANIFEST
+        manifest = self.manifest(path)
+        if manifest is None:
+            return None
+        built = {k: manifest[k] for k in (MANIFEST_SEED, MANIFEST_DOC_SHIFT) if k in manifest}
+        needed = ({MANIFEST_SEED: REPLICATION_SEED, MANIFEST_DOC_SHIFT: REPLICATION_DOC_SHIFT}
+                  if side.tasks_dir == REPLICATION_TASKS_DIR else {})
+        if built == needed:
+            return None
+
+        def task_set(keys: dict) -> str:
+            return (f"seed {keys.get(MANIFEST_SEED, SEED)}, doc_shift "
+                    f"{keys.get(MANIFEST_DOC_SHIFT, 0)}" if keys else "the default task set")
+        return (f"task set mismatch: {path} was built with {task_set(built)}, {side.where} "
+                f"{side.combo} {side.kv} needs {task_set(needed)} in {side.tasks_dir}")
+
     def task_sha(self, side: Side, data: _SideData, scenario: str) -> str | None:
         """sha256 of the side's task file of `scenario`: from its job_meta.json, else from the
-        manifest of its task folder."""
+        manifest of its task folder (AnalysisError if that cannot be read)."""
         tasks = (data.meta or {}).get("tasks") or {}
         name = f"{scenario}.jsonl"
         sha = (tasks.get("files") or {}).get(name)
         if sha is None and tasks.get("model_id"):
-            path = self.base_dir / side.tasks_dir / tasks["model_id"] / MANIFEST
-            if path.is_file():
-                sha = json.loads(path.read_text(encoding="utf-8")).get(name)
+            manifest = self.manifest(self.base_dir / side.tasks_dir / tasks["model_id"] / MANIFEST)
+            sha = (manifest or {}).get(name)
         return sha
 
 
@@ -293,7 +363,28 @@ def _side_info(side: Side, data: _SideData) -> dict:
             "scenarios": list(side.scenarios), "tasks_dir": side.tasks_dir,
             "rotation_needed": side.rotation, "rotation": data.rotation, "status": data.status,
             "detail": data.detail, "n_trials": data.n_trials, "n_valid": data.n_valid,
-            "source": MEASURED}
+            **{k: (data.meta or {}).get(k) for k in IDENTITY_KEYS}, "source": MEASURED}
+
+
+def _short(value, limit: int = 80) -> str:
+    text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _identity_differs(cmp: PosthocComparison, da: _SideData, db: _SideData) -> str | None:
+    """Which of IDENTITY_KEYS (llama-server, build, model) differ between the sides'
+    job_meta.json, or None. Checked only when they come from different job folders."""
+    a, b = cmp.a, cmp.b
+    if (a.run_id, a.job) == (b.run_id, b.job):
+        return None
+    meta_a, meta_b = da.meta or {}, db.meta or {}
+    differ = [k for k in IDENTITY_KEYS if meta_a.get(k) != meta_b.get(k)]
+    if not differ:
+        return None
+    return (f"{a.where} and {b.where} ran with a different {', '.join(differ)} ("
+            + "; ".join(f"{k}: {_short(meta_a.get(k))} vs {_short(meta_b.get(k))}"
+                        for k in differ)
+            + "; job_meta.json)")
 
 
 def _task_files_differ(reader: _Reader, cmp: PosthocComparison, da: _SideData,
@@ -332,7 +423,10 @@ def _compare(reader: _Reader, cmp: PosthocComparison) -> dict:
         if found:
             return {**row, "status": status,
                     "detail": "; ".join(f"{t} [{', '.join(n)}]" for t, n in found.items())}
-    problem = _task_files_differ(reader, cmp, da, db)
+    try:
+        problem = _identity_differs(cmp, da, db) or _task_files_differ(reader, cmp, da, db)
+    except AnalysisError as e:       # a task manifest that cannot be read
+        problem = str(e)
     if problem:
         return {**row, "status": ERROR, "detail": problem}
     # one frame of both sides' trials (built from records: the two runs' frames may type a
@@ -364,31 +458,46 @@ def _outputs(path: Path) -> dict[str, str | None]:
 
 def f16_rotation_check(results_dir: Path) -> dict:
     """The C1 f16-f16 outputs of run_rot/dry_run (rotation off) against run1/dry_run (on),
-    matched by trial key: n_same of n_compared identical. "not run" without both folders or
-    without a trial in both; "error" when a folder ran with the other rotation or cannot be
-    read."""
+    matched by trial key: n_same of n_compared identical. "not run" without both folders, while
+    a folder has no job_meta.json (only its lock file: not started) or without a trial in
+    both; "error" when a folder ran with the other rotation or cannot be read, or when the two
+    ran with a different llama-server or GPU model (F16_CHECK_KEYS of job_meta.json)."""
     folders = {ROTATION_RUN_ID: Path(results_dir) / ROTATION_RUN_ID / DRY_RUN_FOLDER,
                REGISTERED_RUN_ID: Path(results_dir) / REGISTERED_RUN_ID / DRY_RUN_FOLDER}
     needed = {ROTATION_RUN_ID: ROTATION_OFF, REGISTERED_RUN_ID: ROTATION_ON}
     out = {"combo": F16_CHECK_COMBO, "kv": F16_CHECK_KV,
            "folders": {k: str(v) for k, v in folders.items()}, "status": OK, "detail": None,
-           "rotation": None, "n_compared": 0, "n_same": 0, "differing_trials": [],
-           "n_only_rotation_off": 0, "n_only_rotation_on": 0, "source": MEASURED,
-           "exploratory": True}
+           "rotation": None, **dict.fromkeys(F16_CHECK_KEYS), "n_compared": 0, "n_same": 0,
+           "differing_trials": [], "n_only_rotation_off": 0, "n_only_rotation_on": 0,
+           "source": MEASURED, "exploratory": True}
     missing = [str(d) for d in folders.values() if not d.is_dir()]
     if missing:
         return {**out, "status": NOT_RUN, "detail": f"{', '.join(missing)} not found"}
+    unstarted = [str(d) for d in folders.values() if not (d / JOB_META).is_file()]
+    if unstarted:
+        return {**out, "status": NOT_RUN,
+                "detail": f"{', '.join(unstarted)} has not started (no {JOB_META})"}
     answers = f"answers_{F16_CHECK_COMBO}_{F16_CHECK_KV}.jsonl"
     try:
-        rotation = {k: rotation_of(_job_meta(d)) for k, d in folders.items()}
+        metas = {k: _job_meta(d) for k, d in folders.items()}
         outputs = {k: _outputs(d / answers) for k, d in folders.items()}
     except AnalysisError as e:
         return {**out, "status": ERROR, "detail": str(e)}
-    out["rotation"] = rotation
+    rotation = {k: rotation_of(m) for k, m in metas.items()}
+    out.update(rotation=rotation, **{key: {k: m.get(key) for k, m in metas.items()}
+                                      for key in F16_CHECK_KEYS})
     wrong = [f"{k}/{DRY_RUN_FOLDER} ran with rotation {rotation[k]}, needs {needed[k]}"
              for k in folders if rotation[k] != needed[k]]
     if wrong:
         return {**out, "status": ERROR, "detail": "rotation mismatch: " + "; ".join(wrong)}
+    off_meta, on_meta = metas[ROTATION_RUN_ID], metas[REGISTERED_RUN_ID]
+    differ = [k for k in F16_CHECK_KEYS if off_meta.get(k) != on_meta.get(k)]
+    if differ:
+        return {**out, "status": ERROR, "detail": (
+            f"the two dry runs ran with a different {', '.join(differ)} ("
+            + "; ".join(f"{k}: {ROTATION_RUN_ID} {_short(off_meta.get(k))} vs "
+                        f"{REGISTERED_RUN_ID} {_short(on_meta.get(k))}" for k in differ)
+            + "): their outputs are not comparable")}
     off, on = outputs[ROTATION_RUN_ID], outputs[REGISTERED_RUN_ID]
     common = sorted(set(off) & set(on))
     differing = [t for t in common if off[t] != on[t]]
@@ -440,6 +549,18 @@ def _csv_rows(rows: Sequence[dict]) -> pd.DataFrame:
     return pd.DataFrame(flat, columns=list(COMPARISON_COLS), dtype=object)
 
 
+def _interim_reasons(primary: Sequence[dict]) -> list[str]:
+    """Why the results are interim: each primary comparison not "ok" (its status), or "ok"
+    with fewer pairs than the design (n_pairs/n_expected). Empty when final."""
+    reasons = []
+    for r in primary:
+        if r["status"] != OK:
+            reasons.append(f"{r['id']} {r['status']}")
+        elif r["n_expected"] is not None and r["n_pairs"] < r["n_expected"]:
+            reasons.append(f"{r['id']} pairs {r['n_pairs']}/{r['n_expected']}")
+    return reasons
+
+
 def analyze_posthoc(results_dir: Path, out_dir: Path,
                     comparisons: Sequence[PosthocComparison] = POSTHOC_COMPARISONS,
                     base_dir: Path = Path(".")) -> dict:
@@ -449,9 +570,13 @@ def analyze_posthoc(results_dir: Path, out_dir: Path,
     results_dir, out_dir, base_dir = Path(results_dir), Path(out_dir), Path(base_dir)
     reader = _Reader(results_dir, base_dir)
     rows = [_compare(reader, cmp) for cmp in comparisons]
-    tested = [r for r in rows if r["family"] == PRIMARY and r["status"] == OK]
-    for r, p in zip(tested, holm([r["p"] for r in tested])):
-        r["holm_p"], r["holm_below_alpha"] = p, bool(p < ALPHA)
+    # Holm over every primary comparison: one not "ok" counts as p = 1 (the family never
+    # shrinks) and gets no holm_p
+    primary = [r for r in rows if r["family"] == PRIMARY]
+    for r, p in zip(primary, holm([r["p"] if r["status"] == OK else 1.0 for r in primary])):
+        if r["status"] == OK:
+            r["holm_p"], r["holm_below_alpha"] = p, bool(p < ALPHA)
+    interim = _interim_reasons(primary)
     lengths = _length_table(reader, comparisons)
     summary = _jsonable({
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -468,16 +593,30 @@ def analyze_posthoc(results_dir: Path, out_dir: Path,
             "diff_ci": "slot bootstrap 95 % percentile interval (bootstrap_reps resamples, "
                        "seed bootstrap_seed)",
             "p_pairs_mcnemar": "reference only (pairs treated as independent)",
-            "holm": "over the primary comparisons with status ok (holm.ids); secondary "
-                    "comparisons are not corrected and have no holm_p",
+            "holm": "over every primary comparison (holm.ids, n_tests of them); one whose "
+                    "status is not ok counts as p = 1 (holm.ids_p_one) and has no holm_p, so "
+                    "the family never shrinks; secondary comparisons are not corrected and "
+                    "have no holm_p",
+            "interim": "true while a primary comparison is not ok or has fewer pairs than the "
+                       "design (n_pairs < n_expected): interim_reasons",
             "rotation": f"job_meta.json env_vars: {ROTATION_OFF_VAR} set and atoi(value) != 0 "
                         "-> off, else on (llama.cpp b12342)",
+            "kv_mismatch": "a side whose condition has a kv_mismatch status line in its job "
+                           "folder is an error (analysis.load_all leaves it out)",
+            "task_set": f"a side reading {REPLICATION_TASKS_DIR} needs its manifest to have "
+                        f"seed {REPLICATION_SEED} and doc_shift {REPLICATION_DOC_SHIFT}, any "
+                        "other side a manifest without those keys",
+            "identity": "sides from different job folders must have run with the same "
+                        f"{', '.join(IDENTITY_KEYS)} (job_meta.json; side_a, side_b)",
             "task_files": "sides from different runs or task folders must have used the same "
                           "task file of each scenario (sha256 in job_meta.json, else the "
                           "manifest)"},
         "parameters": {"alpha": ALPHA, "bootstrap_reps": BOOTSTRAP_REPS, "bootstrap_seed": SEED},
-        "holm": {"family": PRIMARY, "alpha": ALPHA, "n_tests": len(tested),
-                 "ids": [r["id"] for r in tested]},
+        "holm": {"family": PRIMARY, "alpha": ALPHA, "n_tests": len(primary),
+                 "ids": [r["id"] for r in primary],
+                 "ids_p_one": [r["id"] for r in primary if r["status"] != OK]},
+        "interim": bool(interim),
+        "interim_reasons": interim,
         "status_counts": {s: sum(r["status"] == s for r in rows) for s in (OK, NOT_RUN, ERROR)},
         "comparisons": rows,
         "f16_rotation_check": f16_rotation_check(results_dir),
@@ -503,12 +642,12 @@ def _num(value, spec: str) -> str:
 
 def report_lines(summary: Mapping, out_dir: Path) -> list[str]:
     """What analyze-posthoc prints: one line per comparison (ID, status, difference with its
-    interval, p, Holm p), then the f16 rotation check and the files written."""
-    n_primary = sum(r["family"] == PRIMARY for r in summary["comparisons"])
+    interval, p, Holm p), an "interim:" line while the results are interim, then the f16
+    rotation check and the files written."""
+    n_primary = summary["holm"]["n_tests"]
     lines = [f"post-hoc comparisons ({PLAN}; exploratory): diff = A - B with the slot bootstrap "
-             f"95 % interval, p = exact sign-flip test over the 25 slots, Holm over the primary "
-             f"comparisons with status ok ({summary['holm']['n_tests']} of {n_primary}, alpha "
-             f"{ALPHA})"]
+             f"95 % interval, p = exact sign-flip test over the 25 slots, Holm over the "
+             f"{n_primary} primary comparisons (one not ok counts as p = 1; alpha {ALPHA})"]
     for r in summary["comparisons"]:
         holm_p = (_num(r["holm_p"], ".3g") if r["family"] == PRIMARY
                   else "- (secondary, not corrected)")
@@ -522,6 +661,11 @@ def report_lines(summary: Mapping, out_dir: Path) -> list[str]:
             line += (f"; {r['detail']} (trials A {r['side_a']['n_trials']}, B "
                      f"{r['side_b']['n_trials']})")
         lines.append(line)
+    if summary["interim"]:
+        reasons = summary["interim_reasons"]
+        lines.append(f"interim: {len(reasons)} of {n_primary} primary comparisons not ok or "
+                     f"short of pairs ({'; '.join(reasons)}); every Holm p may change once they "
+                     "are complete")
     f16 = summary["f16_rotation_check"]
     head = (f"f16 rotation check ({f16['combo']} {f16['kv']}, {ROTATION_RUN_ID}/{DRY_RUN_FOLDER} "
             f"rotation off vs {REGISTERED_RUN_ID}/{DRY_RUN_FOLDER})")

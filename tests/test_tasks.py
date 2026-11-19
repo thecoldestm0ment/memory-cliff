@@ -5,7 +5,7 @@ import re
 import pytest
 
 from conftest import WhitespaceTokenizer
-from memcliff.config import SEED, Scenario
+from memcliff.config import REPLICATION_DOC_SHIFT, REPLICATION_SEED, SEED, Scenario
 from memcliff.haystack import slot_start
 from memcliff.needles import make_needle
 from memcliff.tasks import Task, _to_json, build_tasks, make_prompt, read_tasks, write_tasks
@@ -131,7 +131,8 @@ def test_task_is_frozen():
 
 
 # ---------------------------------------------------------------- replication task set
-REP2_SEED, REP2_SHIFT = 20261209, 1   # the replication task set (docs/posthoc_plan.md)
+# the replication task set (docs/posthoc_plan.md): seed 20261209, doc_shift 1
+REP2_SEED, REP2_SHIFT = REPLICATION_SEED, REPLICATION_DOC_SHIFT
 
 
 def _all_scenario_bytes(essays, log_lines, **kw) -> bytes:
@@ -168,7 +169,31 @@ def test_seed_changes_every_needle(essays, tok):
         # under both seeds (its dish and owner differ, so the sentence does)
         same_value = [c for c in cells if a[c].value == b[c].value]
         assert same_value == ([(2, 4)] if sc is Scenario.S1 else [])
+        if sc is Scenario.S1:
+            # ... and so do its key and its question: the task asks about another dish
+            assert a[2, 4].key != b[2, 4].key and a[2, 4].question != b[2, 4].question
+            other_task = next(t for t in other if t.scenario is sc and (t.depth_idx, t.rep)
+                              == (2, 4))
+            assert b[2, 4].question in other_task.prompt
+            assert a[2, 4].question not in other_task.prompt
         assert {n.key for n in a.values()} != {n.key for n in b.values()}
+
+
+def test_seed_changes_the_s3c_and_s6_needles(essays, log_lines):
+    # the replication seed also reaches the phrase (S3c) and log (S6) needle makers: the
+    # answer differs from the default seed's in every one of the 25 cells
+    tok = ChunkTokenizer()       # S3c needs a hash of several tokens (as in the S3c test)
+    kw = dict(lengths=(512,), reps=5, log_lines=log_lines)
+    scs = (Scenario.S3C, Scenario.S6)
+    base = build_tasks("m", scs, essays, tok, **kw)
+    other = build_tasks("m", scs, essays, tok, seed=REP2_SEED, **kw)
+    assert [t.key for t in base] == [t.key for t in other]
+    for sc in scs:
+        a = {(t.depth_idx, t.rep): t for t in base if t.scenario is sc}
+        b = {(t.depth_idx, t.rep): t for t in other if t.scenario is sc}
+        assert len(a) == len(b) == 25
+        assert [c for c in a if a[c].answer == b[c].answer] == [], sc
+        assert all(a[c].answer not in b[c].prompt for c in a), sc
 
 
 def test_doc_shift_moves_every_essay_start(tok, log_lines):

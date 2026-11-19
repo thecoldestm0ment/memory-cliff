@@ -9,11 +9,14 @@ from pathlib import Path
 import pytest
 
 from memcliff import posthoc
-from memcliff.analysis import holm, sign_flip_p, slot_bootstrap_ci
+from memcliff.analysis import AnalysisError, holm, sign_flip_p, slot_bootstrap_ci
 from memcliff.cli import main
-from memcliff.config import COMBOS, DEPTHS, LENGTHS, REPS, Scenario, trial_key
+from memcliff.config import (
+    COMBOS, DEPTHS, LENGTHS, REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_TASKS_DIR, REPS,
+    Scenario, trial_key,
+)
 from memcliff.posthoc import (
-    NOT_RUN, OK, POSTHOC_COMPARISONS, PosthocComparison, Side, analyze_posthoc,
+    ERROR, NOT_RUN, OK, POSTHOC_COMPARISONS, PosthocComparison, Side, analyze_posthoc,
     f16_rotation_check, rotation_of,
 )
 from memcliff.tasks import Task, task_key, write_tasks
@@ -29,8 +32,13 @@ BY_ID = lambda summary: {r["id"]: r for r in summary["comparisons"]}
 
 
 # ---------------------------------------------------------------- fake tasks and results
-def write_task_set(tasks_dir: Path, prompt: str = "prompt") -> dict[str, dict[str, str]]:
-    """C1 S1-S3 and C3 S1 task files with a manifest each; model -> {file: sha256}."""
+REP2_SET = {"seed": REPLICATION_SEED, "doc_shift": REPLICATION_DOC_SHIFT}   # manifest keys
+
+
+def write_task_set(tasks_dir: Path, prompt: str = "prompt",
+                   manifest_keys: dict | None = None) -> dict[str, dict[str, str]]:
+    """C1 S1-S3 and C3 S1 task files with a manifest each (plus manifest_keys, e.g. REP2_SET
+    for a replication task set); model -> {file: sha256}."""
     files = {}
     for combo, scenarios in (("C1", ("S1", "S2", "S3")), ("C3", ("S1",))):
         model = MODEL[combo]
@@ -39,7 +47,8 @@ def write_task_set(tasks_dir: Path, prompt: str = "prompt") -> dict[str, dict[st
             tasks = [Task(task_key(model, Scenario(sc), n, d, r), model, Scenario(sc), n, d, r,
                           prompt, n, ANSWERS[sc]) for n, d, r in CELLS]
             manifest[f"{sc}.jsonl"] = write_tasks(tasks, tasks_dir / model / f"{sc}.jsonl")
-        (tasks_dir / model / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
+        (tasks_dir / model / "manifest.json").write_text(
+            json.dumps({**manifest, **(manifest_keys or {})}, sort_keys=True))
         files[model] = manifest
     return files
 
@@ -54,15 +63,17 @@ def grid(combo: str, kv: str, scenarios, wrong=lambda sc, n, d, r: False) -> lis
             for sc in scenarios for n, d, r in CELLS]
 
 
-def write_job(job_dir: Path, records: list[dict], files: dict[str, dict], env=None) -> None:
-    """A job folder: job_meta.json (task sha256s of the records' model, env_vars) and the
-    answers files."""
+def write_job(job_dir: Path, records: list[dict], files: dict[str, dict], env=None,
+              **more_meta) -> None:
+    """A job folder: job_meta.json (task sha256s of the records' model, env_vars, more_meta)
+    and the answers files."""
     job_dir.mkdir(parents=True, exist_ok=True)
     model = records[0]["model_id"]
     used = {f"{r['scenario']}.jsonl" for r in records}
     meta = {"repo": {"commit": "c0ffee", "dirty": False}, "env_vars": dict(env or {}),
             "tasks": {"model_id": model,
-                      "files": {k: v for k, v in files[model].items() if k in used}}}
+                      "files": {k: v for k, v in files[model].items() if k in used}},
+            **more_meta}
     (job_dir / "job_meta.json").write_text(json.dumps(meta))
     for r in records:
         with open(job_dir / f"answers_{r['combo']}_{r['kv']}.jsonl", "a") as f:
@@ -136,7 +147,14 @@ def test_pairs_and_discordant_counts(world, tmp_path):
     d = [-2] * REPS + [-3] * REPS + [0] * (REPS * 3)       # +1 at 2048 and -3 long at depth 0
     assert r["p"] == pytest.approx(sign_flip_p(d))
     assert (r["diff_ci_low"], r["diff_ci_high"]) == pytest.approx(slot_bootstrap_ci(d, [8] * 25))
-    assert r["holm_p"] == pytest.approx(r["p"]) and s["holm"]["ids"] == ["gemma_q8_vs_f16_S1"]
+    # Holm over all 9 primary comparisons, the 8 not run counted as p = 1
+    primary = [c.id for c in POSTHOC_COMPARISONS if c.family == "primary"]
+    assert s["holm"]["ids"] == primary and s["holm"]["n_tests"] == 9
+    assert s["holm"]["ids_p_one"] == primary[1:]
+    assert r["holm_p"] == pytest.approx(min(1.0, 9 * r["p"]))
+    assert r["holm_p"] == pytest.approx(holm([r["p"]] + [1.0] * 8)[0])
+    assert s["interim"] is True and len(s["interim_reasons"]) == 8
+    assert s["interim_reasons"][0] == "gemma_konly_vs_f16_S1 not run"
     assert (r["side_a"]["n_trials"], r["side_b"]["n_trials"]) == (200, 200)
     assert r["exploratory"] is True and s["exploratory"] is True
     assert s["parameters"] == {"alpha": 0.05, "bootstrap_reps": 10_000, "bootstrap_seed": 20261208}
@@ -215,7 +233,8 @@ def test_rotation_off_on_a_rotation_on_side_is_an_error(world, tmp_path):
 # ---------------------------------------------------------------- task files
 def test_task_files_must_be_the_same_across_runs(world, tmp_path):
     results, files = world
-    rep2 = write_task_set(tmp_path / "tasks_rep2", prompt="another document")
+    rep2 = write_task_set(tmp_path / "tasks_rep2", prompt="another document",
+                          manifest_keys=REP2_SET)
     assert rep2[MODEL["C3"]]["S1.jsonl"] != files[MODEL["C3"]]["S1.jsonl"]
     write_job(results / "run1" / "phase9", grid("C3", F16, ["S1"]), files)
     write_job(results / "run_rep2" / "phase12", grid("C3", F16, ["S1"]) + grid("C3", Q4, ["S1"]),
@@ -235,6 +254,95 @@ def test_task_files_must_be_the_same_across_runs(world, tmp_path):
     assert BY_ID(run(tmp_path))["gemma_q4_vs_f16_S1_rep2"]["status"] == OK
 
 
+def test_task_set_of_each_side_is_checked(world, tmp_path):
+    results, files = world
+    # tasks_rep2 without the replication keys (e.g. built with the default seed): error
+    rep2 = write_task_set(tmp_path / REPLICATION_TASKS_DIR, prompt="another document")
+    write_job(results / "run_rep2" / "phase12", grid("C3", F16, ["S1"]) + grid("C3", Q4, ["S1"]),
+              rep2)
+    manifest = tmp_path / REPLICATION_TASKS_DIR / MODEL["C3"] / "manifest.json"
+    r = BY_ID(run(tmp_path))["gemma_q4_vs_f16_S1_rep2"]
+    assert r["status"] == ERROR and r["p"] is None
+    assert (f"task set mismatch: {manifest} was built with the default task set, "
+            "run_rep2/phase12 C3 q4_0-q4_0 needs seed 20261209, doc_shift 1 in tasks_rep2 [A]"
+            in r["detail"])
+    assert r["side_b"]["detail"].endswith("C3 f16-f16 needs seed 20261209, doc_shift 1 in "
+                                          "tasks_rep2")
+    # another seed or doc_shift: error too
+    for keys in ({**REP2_SET, "doc_shift": 2}, {"seed": REPLICATION_SEED}):
+        manifest.write_text(json.dumps({**rep2[MODEL["C3"]], **keys}))
+        r = BY_ID(run(tmp_path))["gemma_q4_vs_f16_S1_rep2"]
+        assert r["status"] == ERROR and "task set mismatch" in r["detail"]
+    manifest.write_text(json.dumps({**rep2[MODEL["C3"]], **REP2_SET}))
+    assert BY_ID(run(tmp_path))["gemma_q4_vs_f16_S1_rep2"]["status"] == OK
+    # the default folder must not hold a replication task set
+    write_job(results / "run1" / "phase9", grid("C3", F16, ["S1"]), files)
+    write_job(results / "run_post" / "phase10", grid("C3", Q8, ["S1"]), files)
+    assert BY_ID(run(tmp_path))["gemma_q8_vs_f16_S1"]["status"] == OK
+    default = tmp_path / "tasks" / MODEL["C3"] / "manifest.json"
+    default.write_text(json.dumps({**files[MODEL["C3"]], **REP2_SET}))
+    r = BY_ID(run(tmp_path))["gemma_q8_vs_f16_S1"]
+    assert r["status"] == ERROR
+    assert (f"task set mismatch: {default} was built with seed 20261209, doc_shift 1, "
+            "run_post/phase10 C3 q8_0-q8_0 needs the default task set in tasks [A]"
+            in r["detail"])
+
+
+def test_kv_mismatch_side_is_an_error_not_not_run(world, tmp_path):
+    results, files = world
+    write_job(results / "run1" / "phase9", grid("C3", F16, ["S1"]), files)
+    write_job(results / "run_post" / "phase10", grid("C3", Q8, ["S1"]), files)
+    assert BY_ID(run(tmp_path))["gemma_q8_vs_f16_S1"]["status"] == OK
+    line = {"phase": 10, "combo": "C3", "kv": Q8, "status": "kv_mismatch",
+            "detail": "requested K/V q8_0-q8_0, log shows K=f16"}
+    (results / "run_post" / "phase10" / "status.jsonl").write_text(json.dumps(line) + "\n")
+    s = run(tmp_path)
+    r = BY_ID(s)["gemma_q8_vs_f16_S1"]
+    # load_all leaves the condition out (no trial left), but it ran: an error, not "not run"
+    assert (r["status"], r["side_a"]["n_trials"]) == (ERROR, 0)
+    assert r["detail"] == ("kv_mismatch: C3 q8_0-q8_0 of run_post/phase10 is excluded (a "
+                           "kv_mismatch status line; 200 records left out; requested K/V "
+                           "q8_0-q8_0, log shows K=f16) [A]")
+    assert posthoc.has_errors(s)
+
+
+def test_sides_from_different_job_folders_need_the_same_server_build_and_model(world, tmp_path):
+    results, files = world
+    same = {"llama_server_version": "version: 12342 (abc)\nbuilt with GNU 13.3.0",
+            "build_options": {"GGML_CUDA": "ON"}, "model": {"file": "gemma.gguf", "bytes": 7}}
+    write_job(results / "run1" / "phase9", grid("C3", F16, ["S1"]), files, **same)
+    write_job(results / "run_post" / "phase10", grid("C3", Q8, ["S1"]), files, **same)
+    write_job(results / "run_post" / "phase11",
+              grid("C3", KONLY, ["S1"]) + grid("C3", VONLY, ["S1"]), files,
+              **{**same, "build_options": {"GGML_CUDA": "OFF"},
+                 "model": {"file": "other.gguf", "bytes": 8}})
+    rows = BY_ID(run(tmp_path))
+    assert rows["gemma_q8_vs_f16_S1"]["status"] == OK
+    r = rows["gemma_konly_vs_f16_S1"]
+    assert r["status"] == ERROR
+    assert r["detail"] == (
+        'run_post/phase11 and run1/phase9 ran with a different build_options, model '
+        '(build_options: {"GGML_CUDA": "OFF"} vs {"GGML_CUDA": "ON"}; model: {"bytes": 8, '
+        '"file": "other.gguf"} vs {"bytes": 7, "file": "gemma.gguf"}; job_meta.json)')
+    # one job folder: nothing to compare
+    assert rows["gemma_konly_vs_vonly_S1"]["status"] == OK
+    # recorded per side in summary.json
+    assert r["side_a"]["model"] == {"file": "other.gguf", "bytes": 8}
+    assert (r["side_b"]["llama_server_version"], r["side_b"]["build_options"]) == (
+        same["llama_server_version"], same["build_options"])
+    summary = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert summary["comparisons"][0]["side_a"]["llama_server_version"] == (
+        same["llama_server_version"])
+    # another llama-server version
+    (results / "run_post" / "phase10" / "job_meta.json").write_text(json.dumps(
+        {**json.loads((results / "run_post" / "phase10" / "job_meta.json").read_text()),
+         "llama_server_version": "version: 99999 (def)"}))
+    r = BY_ID(run(tmp_path))["gemma_q8_vs_f16_S1"]
+    assert r["status"] == ERROR and r["detail"].startswith(
+        'run_post/phase10 and run1/phase9 ran with a different llama_server_version '
+        '(llama_server_version: "version: 99999 (def)" vs "version: 12342 (abc)\\nbuilt with')
+
+
 def test_task_sha_from_job_meta_else_manifest(world, tmp_path):
     results, files = world
     reader = posthoc._Reader(results, tmp_path)
@@ -245,6 +353,28 @@ def test_task_sha_from_job_meta_else_manifest(world, tmp_path):
     assert reader.task_sha(side, in_meta, "S1") == "f" * 64
     no_entry = posthoc._SideData(OK, meta={"tasks": {"model_id": MODEL["C3"], "files": {}}})
     assert reader.task_sha(side, no_entry, "S1") == sha
+    # an unreadable manifest: AnalysisError (not a traceback)
+    (tmp_path / "tasks" / MODEL["C3"] / "manifest.json").write_text("{not json")
+    with pytest.raises(AnalysisError, match="manifest.json cannot be read as JSON"):
+        posthoc._Reader(results, tmp_path).task_sha(side, no_entry, "S1")
+
+
+def test_unreadable_manifest_is_an_error_status(world, tmp_path, monkeypatch):
+    results, files = world
+    write_job(results / "run1" / "phase9", grid("C3", F16, ["S1"]), files)
+    write_job(results / "run_post" / "phase10", grid("C3", Q8, ["S1"]), files)
+    # the task-file check of two runs reads the manifest when job_meta.json has no sha256
+    def unreadable(self, side, data, scenario):
+        raise AnalysisError("tasks/x/manifest.json cannot be read as JSON: ...")
+    with monkeypatch.context() as m:
+        m.setattr(posthoc._Reader, "task_sha", unreadable)
+        r = BY_ID(run(tmp_path))["gemma_q8_vs_f16_S1"]
+    assert (r["status"], r["detail"]) == (ERROR, "tasks/x/manifest.json cannot be read as "
+                                                 "JSON: ...")
+    # loading a run reads the manifests first: an error status there too
+    (tmp_path / "tasks" / MODEL["C3"] / "manifest.json").write_text("{not json")
+    r = BY_ID(run(tmp_path))["gemma_q8_vs_f16_S1"]
+    assert r["status"] == ERROR and "is not valid JSON" in r["detail"]
 
 
 # ---------------------------------------------------------------- not run, Holm
@@ -253,7 +383,8 @@ def test_not_run_with_trial_counts(world, tmp_path):
     s = run(tmp_path)          # no results at all
     assert {r["status"] for r in s["comparisons"]} == {NOT_RUN}
     assert s["status_counts"] == {"ok": 0, "not run": 11, "error": 0}
-    assert s["holm"]["n_tests"] == 0 and not posthoc.has_errors(s)
+    assert s["holm"]["n_tests"] == 9 and s["holm"]["ids_p_one"] == s["holm"]["ids"]
+    assert s["interim"] is True and not posthoc.has_errors(s)
     assert BY_ID(s)["gemma_konly_vs_vonly_S1"]["detail"] == "run_post/phase11 not found [A, B]"
     write_job(results / "run1" / "phase9", grid("C3", F16, ["S1"]), files)
     rows = BY_ID(run(tmp_path))
@@ -288,21 +419,64 @@ def test_holm_over_the_primary_comparisons_that_ran(world, tmp_path):
     rows = BY_ID(s)
     primary_ok = ["gemma_q8_vs_f16_S1", "gemma_konly_vs_f16_S1", "gemma_vonly_vs_f16_S1",
                   "gemma_konly_vs_vonly_S1", "gemma_q4_rotoff_vs_f16_S1"]
-    assert s["holm"]["ids"] == primary_ok and s["holm"]["n_tests"] == 5
-    expected = holm([rows[i]["p"] for i in primary_ok])
-    assert [rows[i]["holm_p"] for i in primary_ok] == pytest.approx(expected)
+    primary = [c.id for c in POSTHOC_COMPARISONS if c.family == "primary"]
+    not_ok = [i for i in primary if i not in primary_ok]
+    assert len(primary) == 9 and len(not_ok) == 4
+    assert [rows[i]["status"] for i in primary_ok] == [OK] * 5
+    # the family is all 9: the 4 not run count as p = 1, so it never shrinks
+    assert s["holm"]["ids"] == primary and s["holm"]["n_tests"] == 9
+    assert s["holm"]["ids_p_one"] == not_ok
+    expected = holm([rows[i]["p"] if i in primary_ok else 1.0 for i in primary])
+    assert [rows[i]["holm_p"] for i in primary_ok] == pytest.approx(
+        [p for i, p in zip(primary, expected) if i in primary_ok])
+    assert ([rows[i]["holm_p"] for i in primary_ok]
+            != pytest.approx(holm([rows[i]["p"] for i in primary_ok])))   # not over 5 only
     assert all(rows[i]["holm_below_alpha"] == (rows[i]["holm_p"] < 0.05) for i in primary_ok)
+    assert all(rows[i]["holm_p"] is None and rows[i]["holm_below_alpha"] is None
+               for i in not_ok)                                  # primary, not run: no holm_p
     secondary = rows["gemma_q4_rotoff_vs_roton_S1"]
     assert secondary["status"] == OK and "holm_p" not in secondary
-    assert rows["llama_q4_vs_f16_S7"]["holm_p"] is None          # primary, not run
+    assert s["interim"] is True
+    assert s["interim_reasons"] == [f"{i} not run" for i in not_ok]
     with open(tmp_path / "out" / "comparisons.csv") as f:
         assert {row["id"]: row["holm_p"] for row in csv.DictReader(f)}[secondary["id"]] == ""
 
 
+def test_interim_until_every_primary_is_complete(world, tmp_path):
+    results, files = world
+    write_job(results / "run1" / "phase9", grid("C3", F16, ["S1"]), files)
+    write_job(results / "run_post" / "phase10",
+              grid("C3", Q8, ["S1"], wrong=lambda sc, n, d, r: n >= 65536 and d < 2), files)
+    family = tuple(c for c in POSTHOC_COMPARISONS
+                   if c.id in ("gemma_q8_vs_f16_S1", "gemma_q4_rotoff_vs_roton_S1"))
+    s = run(tmp_path, family)
+    assert s["holm"]["ids"] == ["gemma_q8_vs_f16_S1"] and s["holm"]["ids_p_one"] == []
+    r = BY_ID(s)["gemma_q8_vs_f16_S1"]
+    assert r["status"] == OK and r["holm_p"] == pytest.approx(r["p"])
+    # the secondary one is not run: not interim (only the primary ones count)
+    assert BY_ID(s)["gemma_q4_rotoff_vs_roton_S1"]["status"] == NOT_RUN
+    assert (s["interim"], s["interim_reasons"]) == (False, [])
+    assert not any(line.startswith("interim") for line in posthoc.report_lines(s, tmp_path))
+    # ok but short of pairs (5 trials of A missing): interim
+    answers = results / "run_post" / "phase10" / f"answers_C3_{Q8}.jsonl"
+    lines = answers.read_text().splitlines()
+    answers.write_text("\n".join(lines[5:]) + "\n")
+    s = run(tmp_path, family)
+    r = BY_ID(s)["gemma_q8_vs_f16_S1"]
+    assert r["status"] == OK and (r["n_pairs"], r["n_expected"]) == (195, 200)
+    assert (s["interim"], s["interim_reasons"]) == (True, ["gemma_q8_vs_f16_S1 pairs 195/200"])
+    assert json.loads((tmp_path / "out" / "summary.json").read_text())["interim"] is True
+    assert ("interim: 1 of 1 primary comparisons not ok or short of pairs (gemma_q8_vs_f16_S1 "
+            "pairs 195/200); every Holm p may change once they are complete"
+            in posthoc.report_lines(s, tmp_path))
+
+
 # ---------------------------------------------------------------- f16 and rotation
-def write_dry_run(folder: Path, outputs: dict[tuple, str | None], env=None) -> None:
+def write_dry_run(folder: Path, outputs: dict[tuple, str | None], env=None,
+                  **more_meta) -> None:
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "job_meta.json").write_text(json.dumps({"env_vars": dict(env or {})}))
+    (folder / "job_meta.json").write_text(json.dumps({"env_vars": dict(env or {}),
+                                                      **more_meta}))
     with open(folder / "answers_C1_f16-f16.jsonl", "w") as f:
         for (sc, n), out in outputs.items():
             f.write(json.dumps({"trial": trial_key("C1", F16, Scenario(sc), n, 2, 0),
@@ -327,6 +501,35 @@ def test_f16_rotation_check_counts_identical_outputs(tmp_path):
     write_dry_run(results / "run_rot" / "dry_run", off)
     c = f16_rotation_check(results)
     assert c["status"] == "error" and c["detail"].startswith("rotation mismatch: run_rot/dry_run")
+
+
+def test_f16_rotation_check_needs_started_dry_runs_of_one_server_and_gpu(tmp_path):
+    results = tmp_path / "results"
+    v100 = {"llama_server_version": "version: 12342 (abc)", "gpu_names": ["V100", "V100"]}
+    outputs = {("S1", 2048): "a", ("S2", 2048): "b"}
+    write_dry_run(results / "run1" / "dry_run", outputs, **v100)
+    # run_rot/dry_run holding only its lock file (the dry run stopped before starting): not
+    # run, not a rotation mismatch
+    rot = results / "run_rot" / "dry_run"
+    rot.mkdir(parents=True)
+    (rot / ".lock").touch()
+    c = f16_rotation_check(results)
+    assert (c["status"], c["detail"]) == (NOT_RUN, f"{rot} has not started (no job_meta.json)")
+    # another llama-server, or another GPU model: the outputs are not comparable
+    write_dry_run(rot, outputs, env=ROT_OFF, **{**v100, "llama_server_version": "version: 2"})
+    c = f16_rotation_check(results)
+    assert c["status"] == ERROR and c["detail"] == (
+        'the two dry runs ran with a different llama_server_version (llama_server_version: '
+        'run_rot "version: 2" vs run1 "version: 12342 (abc)"): their outputs are not comparable')
+    assert c["llama_server_version"] == {"run_rot": "version: 2", "run1": "version: 12342 (abc)"}
+    write_dry_run(rot, outputs, env=ROT_OFF, **{**v100, "gpu_names": ["A100", "A100"]})
+    c = f16_rotation_check(results)
+    assert c["status"] == ERROR and c["detail"].startswith(
+        "the two dry runs ran with a different gpu_names (gpu_names: run_rot")
+    write_dry_run(rot, outputs, env=ROT_OFF, **v100)
+    c = f16_rotation_check(results)
+    assert (c["status"], c["n_compared"], c["n_same"]) == (OK, 2, 2)
+    assert c["gpu_names"] == {"run_rot": ["V100", "V100"], "run1": ["V100", "V100"]}
 
 
 # ---------------------------------------------------------------- runbook step 14
@@ -363,7 +566,8 @@ def test_runbook_step_14():
     assert check in step.splitlines()
     assert "attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)" in step
     marks = ("export LLAMA_ATTN_ROT_DISABLE=1", "dry-run --gpus 2,3", check,
-             "--run-id run_rot 2>&1", "unset LLAMA_ATTN_ROT_DISABLE", "--run-id run_rep2 --tasks-dir")
+             "--run-id run_rot 2>&1", "unset LLAMA_ATTN_ROT_DISABLE",
+             "--run-id run_rep2 --tasks-dir")
     assert [step.index(m) for m in marks] == sorted(step.index(m) for m in marks)
     assert "bundle --run-id run_rep2 --tasks-dir" not in step
     cli_source = (ROOT / "memcliff" / "cli.py").read_text(encoding="utf-8")
@@ -388,7 +592,12 @@ def test_cli_lines_and_exit_codes(world, tmp_path, monkeypatch, capsys):
     lines = {line.split(":")[0].strip(): line for line in out.splitlines() if ": " in line}
     assert lines["gemma_q8_vs_f16_S1"].startswith("  gemma_q8_vs_f16_S1: ok, diff -0.125 [")
     p = sign_flip_p([-2] * REPS + [-3] * REPS + [0] * (REPS * 3))
-    assert f"p {p:.3g}, Holm p {p:.3g}; pairs 200/200, b 5 c 30" in lines["gemma_q8_vs_f16_S1"]
+    holm_p = min(1.0, 9 * p)                    # the 8 other primary comparisons count as p = 1
+    assert (f"p {p:.3g}, Holm p {holm_p:.3g}; pairs 200/200, b 5 c 30"
+            in lines["gemma_q8_vs_f16_S1"])
+    assert "Holm over the 9 primary comparisons (one not ok counts as p = 1; alpha 0.05)" in out
+    assert lines["interim"].startswith("interim: 8 of 9 primary comparisons not ok or short of "
+                                       "pairs (gemma_konly_vs_f16_S1 not run; ")
     assert lines["gemma_q4_vs_f16_S7"].startswith(
         "  gemma_q4_vs_f16_S7: not run, diff - [-, -], p -, Holm p -;")
     assert "Holm p - (secondary, not corrected)" in lines["gemma_q4_rotoff_vs_roton_S1"]
