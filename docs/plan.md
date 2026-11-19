@@ -1205,3 +1205,40 @@ def test_h4_grouping_and_char_match_histogram(): ...
    - 2차 (S7, 단계 15·16)는 Task 27 뒤에 이어 쓴다는 한 줄
 
 **커밋:** `feat: analyze-posthoc for the post-hoc comparisons; runbook step 14`
+
+
+### Task 27: S7 다중 키 시나리오 — 과제 생성, 채점, 단계 15·16
+
+**Files:** `memcliff/config.py`, `memcliff/needles.py` 또는 `memcliff/special_docs.py`, `memcliff/tasks.py`, `memcliff/scoring.py`, (필요하면 `memcliff/cli.py`), 테스트 (`tests/test_needles.py`, `tests/test_special_docs.py`, `tests/test_tasks.py`, `tests/test_scoring.py`, `tests/test_config.py`)
+
+**배경:** 사후 탐색 5 (`docs/posthoc_plan.md`의 S7 정의, 비교 `llama_q4_vs_f16_S7`, `gemma_q4_vs_f16_S7`). "사후 탐색 공통 제약"이 그대로 적용된다. S4(닮은꼴) 코드에 이미 방해 문장 삽입(`build_lookalike_document`), `Task.distractors`, 채점의 `matched_distractor`가 있으니 그 틀을 따른다.
+
+**S7 정의 (값 고정):**
+1. 목표 바늘: S2와 같은 문장 틀(`<area> <room>` 장소 키, 7자리 숫자 값)의 바늘 1개. 키와 값은 S2와 같은 방식으로 `seed`, `Scenario.S7`, 칸(depth_idx, rep)에서 정한다 (S2 바늘과는 다른 값이 나오도록 시나리오 값이 난수 문자열에 들어감). 질문도 S2 틀
+2. 방해 바늘 7개: 같은 문장 틀, 키는 목표 키와 서로 모두 다른 `<area> <room>` 조합, 값은 목표 값과 서로 모두 다른 7자리 숫자이며 목표 값과 앞 3자리도 겹치지 않음 (닮은꼴 S4와 구분: 값이 비슷하지 않음). 결정적(같은 seed·칸이면 같음)
+3. 위치: 문서 본문을 8개 격자 위치 `k/7` (k = 0..7)로 본다. 목표는 그 칸의 깊이(`DEPTHS[depth_idx]`)에, 방해 7개는 목표 깊이에서 가장 가까운 격자점(같은 거리면 작은 k)을 뺀 나머지 7개 격자점에 넣는다. 문장 경계에 넣는 방식은 기존 바늘과 같게
+4. 문서 길이: 프롬프트 토큰 수가 다른 시나리오와 같은 허용 범위(±16)에 들어야 한다. 바탕 글은 S1~S4처럼 에세이, 시작 소스는 `slot_start(...) + doc_shift` (Task 25 규칙 그대로)
+5. `Task.distractors`에 방해 값 7개를 담는다
+6. 채점: 값 추출은 S2와 똑같이 (첫 7자리 숫자 덩어리). `matched_distractor`는 S4와 S7에서: 정답이 아니고 추출 값이 방해 값 중 하나와 같으면 True. S1~S6 채점 결과는 바뀌지 않는다
+7. 길이 8 × 위치 5 × 반복 5 = 200과제/모델
+
+**내용:**
+1. `config.py`: `Scenario.S7 = "S7"`(주석: 다중 키). `PHASES`에 `Phase(15, "C1", F16_Q4_KVS, (Scenario.S7,))` (사후 5, `run_post`), `Phase(16, "C3", F16_Q4_KVS, (Scenario.S7,))` (사후 5, `run_post`), `POSTHOC_PHASES`에 15·16 추가
+2. 생성: 위 정의대로 S7 바늘·방해 바늘·문서 생성과 `build_tasks`의 S7 분기. `gen-tasks --scenarios S7`이 기존 과제 폴더에 S7 파일만 **추가**하고, 기존 시나리오 파일은 바이트 그대로 둔다 (manifest에 S7 항목이 더해짐)
+3. 채점: 위 6
+4. 테스트: 목표·방해 키 8개 모두 다름, 방해 값 7개가 목표 값·서로와 다르고 앞 3자리가 목표와 다름, 위치 규칙(깊이 5개 각각의 방해 격자점 집합), 결정성, 문서 안에 8개 문장이 모두 한 번씩 정해진 순서로 있음, 프롬프트 길이 ±16(가짜 토크나이저), 채점(정답, 방해 값을 답함 → `matched_distractor`, 엉뚱한 값, 거절), Task 25의 고정 sha256과 S1~S6 기본 출력 불변, 단계 표(16행, 사후 단계 시도 수 15: 400, 16: 400, 사후 합 2,800, 등록 합 5,800 그대로)
+5. 확인해서 보고할 것 (명명된 위험): (a) 결과 폴더의 `job_meta.json` 과제 기록이 그 단계의 시나리오 파일만 담는지 — S7 파일을 `tasks/`에 더해도 이미 시작한 단계 1~14 폴더의 이어서 실행이 거부되지 않아야 한다. (b) 등록 `analyze`가 run1에 대해 바뀌지 않는지 — 집에 있는 run1 사본(`/root/memcliff-server/work3/results`, 과제 `/root/memcliff-server/work3/tasks`)으로 고치기 전과 후에 `analyze`를 돌려 `summary.json`과 CSV가 같은지(만든 시각·커밋 필드 제외) 비교해 보고에 적는다
+
+**커밋:** `feat: S7 multi-key scenario (target + 7 distractors), scoring, phases 15-16`
+
+### Task 28: 사후 비교의 방해 값 집계, 실행 순서서 14단계 2차
+
+**Files:** `memcliff/posthoc.py`, `docs/runbook.md`, `docs/posthoc_plan.md`, `tests/test_posthoc.py`
+
+**내용:**
+1. `analyze-posthoc`의 조건별 `success_by_length.csv`에 `n_matched_distractor` 열(그 길이에서 방해 값을 답한 시도 수, S7·S4가 아니면 0)과, `summary.json`의 각 비교 양쪽에 `n_matched_distractor` 합계를 더한다. 검정과 Holm은 바꾸지 않는다
+2. `docs/posthoc_plan.md`: S7 위치 규칙(격자 `k/7`, 목표에 가장 가까운 점 제외)과 방해 값 규칙(앞 3자리 다름)을 한 문단으로 고정하고, "자세한 위치 규칙은 Task 27" 문구를 바꾼다
+3. `docs/runbook.md` 14단계 끝에 "2차 (S7, 단계 15·16)" 절: 1차가 다 끝나고 집에서 "진행"을 받은 뒤 `git pull`(한 줄씩, 토큰 입력), `python -m pytest -q`, 과제 만들기 `python -m memcliff gen-tasks --model-id llama31-8b-q4km --scenarios S7 --gpus 0,1`, `python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S7 --gpus 0,1` (출력 sha256 앞 16자리를 표의 집 값과 비교, 값은 `<집 값 Llama S7>`, `<집 값 Gemma S7>` 자리표시 — 집 확인 뒤 채움), 회전 변수가 없는지 `echo` 확인, 창 A `run --phases 16 --gpus 0,1 --port 8090 --run-id run_post` (Gemma, 약 6.6시간), 창 B `run --phases 15 --gpus 2,3 --port 8091 --run-id run_post` (Llama, 약 2.8시간), 끝나면 `bundle --run-id run_post` → 집. 명령마다 한 줄씩 붙여 넣으라는 한 문장
+4. 테스트: 열·합계, 실행 순서서 2차 절의 명령이 실제 옵션으로 파싱되는지(기존 `test_runbook_step_14` 방식)
+
+**커밋:** `feat: analyze-posthoc distractor counts; runbook step 14 batch 2 (S7)`
