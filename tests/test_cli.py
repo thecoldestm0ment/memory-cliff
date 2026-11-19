@@ -25,7 +25,8 @@ from memcliff import cli, memory, runner
 from memcliff import tasks as tasks_mod
 from memcliff.cli import main
 from memcliff.config import (
-    COMBOS, LENGTHS, MEMORY_CURVE_CTXS, KVSpec, Scenario, ctx_ladder, trial_key,
+    COMBOS, LENGTHS, MEMORY_CURVE_CTXS, REGISTERED_PHASES, ROTATION_OFF_VAR, KVSpec, Scenario,
+    ctx_ladder, trial_key,
 )
 from memcliff.runner import RunAborted, RunSummary
 from memcliff.server import (
@@ -48,6 +49,9 @@ def _no_nvidia_smi_by_default(monkeypatch):
     says so (_gpus_visible, _smi_four_v100, or its own patch). Without this the suite fails on
     the GPU server, whose real nvidia-smi lists 4 GPUs (docs/runbook.md runs it there)."""
     monkeypatch.setattr(memory, "nvidia_smi_available", lambda: False)
+    # attention rotation on (the variable unset), as every phase but 13 and 14 needs it; a
+    # test of those sets it itself
+    monkeypatch.delenv(ROTATION_OFF_VAR, raising=False)
 
 
 def _uuid(i: int) -> str:
@@ -940,11 +944,59 @@ def test_run_phase_numbers(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     seen = _capture_conditions(monkeypatch)
-    assert main(["run", "--phase", "10"]) == 2 and seen == []
+    assert main(["run", "--phase", "15"]) == 2 and seen == []
     assert "invalid choice" in capsys.readouterr().err
     assert main(["run", "--phase", "7"]) == 0        # design 12-D: C1 q8_0-q4_0 x S3
     assert [(c, kv) for c, kv, _, _ in seen] == [("C1", "q8_0-q4_0")]
     assert seen[0][3].out_dir == Path("results") / "run1" / "phase7"
+    # the post-hoc phases (docs/posthoc_plan.md) under their own run-id
+    assert main(["run", "--phase", "10", "--run-id", "run_post"]) == 0
+    assert [(c, kv) for c, kv, _, _ in seen[1:]] == [("C3", "q8_0-q8_0")]
+    assert seen[1][3].out_dir == Path("results") / "run_post" / "phase10"
+
+
+def test_posthoc_phase_refused_under_run1(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    for n in (10, 11, 12):
+        assert main(["run", "--phase", str(n)]) == 2         # --run-id defaults to run1
+        assert (f"error: phase {n} is a post-hoc phase (docs/posthoc_plan.md): run it under "
+                "its own --run-id, not run1") in capsys.readouterr().err
+    assert main(["run", "--phase", "11", "--run-id", "run1"]) == 2
+    monkeypatch.setenv(ROTATION_OFF_VAR, "1")
+    assert main(["run", "--phase", "13", "--run-id", "run1"]) == 2
+    assert "phase 13 is a post-hoc phase" in capsys.readouterr().err
+    assert seen == [] and not (tmp_path / "results").exists()
+
+
+def test_rotation_variable_checked_per_phase(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    # 13 and 14 run with rotation off only
+    assert main(["run", "--phase", "13", "--run-id", "run_rot"]) == 2
+    assert ("error: phase 13 needs LLAMA_ATTN_ROT_DISABLE=1 (rotation off, "
+            "docs/posthoc_plan.md)") in capsys.readouterr().err
+    monkeypatch.setenv(ROTATION_OFF_VAR, "0")
+    assert main(["run", "--phase", "14", "--run-id", "run_rot"]) == 2
+    assert "phase 14 needs LLAMA_ATTN_ROT_DISABLE=1" in capsys.readouterr().err
+    assert seen == []
+    # with it set, every other phase (registered or post-hoc) is refused
+    monkeypatch.setenv(ROTATION_OFF_VAR, "1")
+    for n, run_id in ((10, "run_post"), (1, "run1")):
+        assert main(["run", "--phase", str(n), "--run-id", run_id]) == 2
+        assert (f"error: phase {n} must run with attention rotation on: unset "
+                "LLAMA_ATTN_ROT_DISABLE") in capsys.readouterr().err
+    assert seen == [] and not (tmp_path / "results").exists()
+    assert main(["run", "--phase", "13", "--run-id", "run_rot"]) == 0
+    assert [(c, kv) for c, kv, _, _ in seen] == [("C1", "q4_0-q4_0")]
+    assert seen[0][3].out_dir == Path("results") / "run_rot" / "phase13"
+    # =0 counts as unset: phase 1 runs
+    seen.clear()
+    monkeypatch.setenv(ROTATION_OFF_VAR, "0")
+    assert main(["run", "--phase", "1"]) == 0
+    assert [kv for _, kv, _, _ in seen] == ["f16-f16", "q4_0-q4_0"]
 
 
 def test_rerun_subset_needs_preregistration(monkeypatch, capsys):
@@ -2586,7 +2638,7 @@ def test_phase_1_runs_the_confirmatory_conditions_first(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     seen = _capture_conditions(monkeypatch)
     order = {}
-    for n in range(1, 10):
+    for n in REGISTERED_PHASES:
         seen.clear()
         assert main(["run", "--phase", str(n)]) == 0
         order[n] = [kv for _, kv, _, _ in seen]
@@ -2825,6 +2877,29 @@ def test_run_phases_unreadable_completeness_check(monkeypatch, tmp_path, capsys)
     assert "phase 4: could not check whether it is complete" in err
 
 
+def test_run_phases_refused_phase_did_not_run(monkeypatch, tmp_path, capsys):
+    # a phase refused for the run-id or the rotation variable is "did not run:" and the list
+    # goes on, as with any phase that cannot start
+    monkeypatch.chdir(tmp_path)
+    seen = _fake_phases(monkeypatch)
+    monkeypatch.setenv(ROTATION_OFF_VAR, "1")
+    assert main(["run", "--phases", "10,13,14", "--run-id", "run_rot"]) == 2
+    assert seen == [(13, "q4_0-q4_0"), (14, "q4_0-q4_0")]
+    out, err = capsys.readouterr()
+    assert _summary(out) == [
+        "phase 10: did not run: phase 10 must run with attention rotation on: unset "
+        "LLAMA_ATTN_ROT_DISABLE", "phase 13: ok", "phase 14: ok"]
+    assert "error: phase 10 must run with attention rotation on" in err
+    assert not (tmp_path / "results" / "run_rot" / "phase10").exists()
+    monkeypatch.delenv(ROTATION_OFF_VAR)
+    seen.clear()
+    assert main(["run", "--phases", "12,9"]) == 2
+    assert seen == [(9, "f16-f16"), (9, "q4_0-q4_0")]
+    assert _summary(capsys.readouterr().out) == [
+        "phase 12: did not run: phase 12 is a post-hoc phase (docs/posthoc_plan.md): run it "
+        "under its own --run-id, not run1", "phase 9: ok"]
+
+
 def test_run_phases_interrupt_stops_the_list(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
 
@@ -2848,7 +2923,7 @@ def test_run_phase_and_phases_exclusive(monkeypatch, tmp_path, capsys):
     assert "not allowed with argument" in capsys.readouterr().err
     assert main(["run"]) == 2
     assert "one of the arguments --phase --phases is required" in capsys.readouterr().err
-    for bad in ("1,1", "10", "0,2", "2,,3", "two", ""):
+    for bad in ("1,1", "15", "0,2", "2,,3", "two", ""):
         assert main(["run", "--phases", bad]) == 2
         assert "--phases" in capsys.readouterr().err
     assert seen == [] and not (tmp_path / "results").exists()

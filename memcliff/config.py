@@ -67,6 +67,7 @@ F16_Q4_KVS: tuple[KVSpec, ...] = (KVSpec("f16", "f16"), KVSpec("q4_0", "q4_0")) 
 Q8_KVS: tuple[KVSpec, ...] = (KVSpec("q8_0", "q8_0"),)
 K_V_ONLY_KVS: tuple[KVSpec, ...] = (KVSpec("q4_0", "f16"), KVSpec("f16", "q4_0"))   # H4
 K8V4_KVS: tuple[KVSpec, ...] = (KVSpec("q8_0", "q4_0"),)
+Q4_KVS: tuple[KVSpec, ...] = (KVSpec("q4_0", "q4_0"),)
 
 # Model/combo table (GGUF file names may be adjusted once models are downloaded)
 COMBOS: dict[str, Combo] = {
@@ -96,8 +97,20 @@ PHASES: tuple[Phase, ...] = (
     Phase(7, "C1", K8V4_KVS, (Scenario.S3,)),          # tier 4: K 8-bit, V 4-bit
     Phase(8, "C1", K_V_ONLY_KVS, _S1_S2),              # tier 5: H4 on other scenarios
     Phase(9, "C3", F16_Q4_KVS, _S1_S2),                # tier 6
+    # Post-hoc exploration (docs/posthoc_plan.md), added after the registered run1 finished;
+    # each runs under its own --run-id, never run1 (post-hoc number, run-id)
+    Phase(10, "C3", Q8_KVS, (Scenario.S1,)),           # post-hoc 1, run_post
+    Phase(11, "C3", K_V_ONLY_KVS, (Scenario.S1,)),     # post-hoc 2, run_post
+    Phase(12, "C3", F16_Q4_KVS, (Scenario.S1,)),       # post-hoc 4, run_rep2 (tasks_rep2)
+    Phase(13, "C1", Q4_KVS, _S1_S3C),                  # post-hoc 3, run_rot (rotation off)
+    Phase(14, "C3", Q4_KVS, (Scenario.S1,)),           # post-hoc 3, run_rot (rotation off)
 )
 CORE_PHASES: tuple[int, ...] = (1, 2, 3)
+REGISTERED_PHASES: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9)
+POSTHOC_PHASES: tuple[int, ...] = (10, 11, 12, 13, 14)
+ROTATION_OFF_PHASES: tuple[int, ...] = (13, 14)
+REGISTERED_RUN_ID = "run1"
+ROTATION_OFF_VAR = "LLAMA_ATTN_ROT_DISABLE"
 
 
 def trial_key(combo_id: str, kv_label: str, scenario: Scenario, length: int,

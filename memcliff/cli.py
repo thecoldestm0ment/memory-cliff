@@ -27,7 +27,9 @@ Commands, in the order docs/runbook.md uses them:
                 --phase N, a phase with every trial recorded skipped as "already complete",
                 one that ends not ok or cannot start followed by the next (Ctrl-C / SIGTERM
                 stop the list), one summary line per phase at the end. Refuses unless
-                docs/preregistration.md is committed and unchanged
+                docs/preregistration.md is committed and unchanged. Post-hoc phases 10-14
+                (docs/posthoc_plan.md) never run under run1; 13-14 need
+                LLAMA_ATTN_ROT_DISABLE=1, every other phase needs it unset (or 0)
   rerun-subset  design 6-5 reproducibility: C1 x S1-S3 x rep 0, 120 trials per KV condition
                 (--kvs, those of phases 1-2; default f16-f16,q4_0-q4_0: 240) into rerun; on one
                 GPU (--gpus 0) into rerun_1gpu instead (design 12-C: does one GPU give the
@@ -169,8 +171,9 @@ from typing import Callable, Iterable, Iterator, Sequence
 from memcliff import memory
 from memcliff.config import (
     COMBOS, CTX_HEADROOM, CTX_SIZE, DEPTHS, LENGTHS, MEMORY_CURVE_CTXS, MEMORY_LONG_DEPTH_IDX,
-    MEMORY_LONG_REP, MEMORY_LONG_SCENARIO, PHASES, REPS, RESERVE_GIB, Combo, KVSpec, Phase,
-    Scenario, ctx_ladder, lengths_for_ctx, trial_key,
+    MEMORY_LONG_REP, MEMORY_LONG_SCENARIO, PHASES, POSTHOC_PHASES, REGISTERED_PHASES,
+    REGISTERED_RUN_ID, REPS, RESERVE_GIB, ROTATION_OFF_PHASES, ROTATION_OFF_VAR, Combo, KVSpec,
+    Phase, Scenario, ctx_ladder, lengths_for_ctx, trial_key,
 )
 from memcliff.haystack import load_corpus
 from memcliff.memory import GpuSample, GpuSampler, measure_memory_curve
@@ -390,9 +393,16 @@ def _unified_memory_problem() -> str | None:
             f"(`unset {UNIFIED_MEMORY_VAR}`) and run the same command again")
 
 
+def _registered_phases() -> tuple[Phase, ...]:
+    """The phases of the registered experiment (REGISTERED_PHASES), without the post-hoc ones."""
+    return tuple(p for p in PHASES if p.number in REGISTERED_PHASES)
+
+
 def _combo_kvs(combo_id: str) -> tuple[KVSpec, ...]:
-    """KV conditions of all phases of a combo, in phase order, without repeats."""
-    return tuple(dict.fromkeys(kv for p in PHASES if p.combo_id == combo_id for kv in p.kvs))
+    """KV conditions of all registered phases of a combo, in phase order, without repeats
+    (dry-run, memory-curve; post-hoc phases add none, docs/posthoc_plan.md)."""
+    return tuple(dict.fromkeys(kv for p in _registered_phases() if p.combo_id == combo_id
+                               for kv in p.kvs))
 
 
 def _model_scenarios(model_id: str) -> tuple[Scenario, ...]:
@@ -414,8 +424,9 @@ def _check_scenarios(combo: Combo) -> tuple[Scenario, ...]:
 
 def _rerun_kvs(combo_id: str) -> tuple[KVSpec, ...]:
     """KV conditions rerun-subset may repeat: those of the combo's phases that run every
-    scenario of S1-S3, whose trials it repeats (design 12-D: C1 core phases 1 and 2)."""
-    return tuple(dict.fromkeys(kv for p in PHASES if p.combo_id == combo_id
+    scenario of S1-S3, whose trials it repeats (design 12-D: C1 core phases 1 and 2; registered
+    phases only)."""
+    return tuple(dict.fromkeys(kv for p in _registered_phases() if p.combo_id == combo_id
                                and set(BASIC) <= set(p.scenarios) for kv in p.kvs))
 
 
@@ -1246,9 +1257,32 @@ def _phase_job(args: argparse.Namespace, phase: Phase) -> Job:
                      phase.scenarios, cells)
 
 
+def _phase_problem(args: argparse.Namespace, phase: Phase) -> str | None:
+    """Why the phase may not start here, or None (docs/posthoc_plan.md): a post-hoc phase
+    under the registered run-id, or attention rotation not as the phase needs it (off,
+    LLAMA_ATTN_ROT_DISABLE=1, for ROTATION_OFF_PHASES; on, the variable unset or 0, for every
+    other phase)."""
+    n = phase.number
+    if n in POSTHOC_PHASES and args.run_id == REGISTERED_RUN_ID:
+        return (f"phase {n} is a post-hoc phase (docs/posthoc_plan.md): run it under its own "
+                f"--run-id, not {REGISTERED_RUN_ID}")
+    value = os.environ.get(ROTATION_OFF_VAR)
+    if n in ROTATION_OFF_PHASES:
+        if value != "1":
+            return (f"phase {n} needs {ROTATION_OFF_VAR}=1 (rotation off, "
+                    "docs/posthoc_plan.md)")
+    elif value not in (None, "0"):
+        return f"phase {n} must run with attention rotation on: unset {ROTATION_OFF_VAR}"
+    return None
+
+
 def _run_phase(args: argparse.Namespace, phase: Phase,
                statuses: list[tuple[str, str]] | None = None) -> int:
-    """`run --phase N`: the phase's conditions in order in its own job folder."""
+    """`run --phase N`: the phase's conditions in order in its own job folder (SetupError,
+    nothing written, when _phase_problem forbids it)."""
+    problem = _phase_problem(args, phase)
+    if problem:
+        raise SetupError(problem)
     job = _phase_job(args, phase)
     combo = job.combo
     _say(f"phase {phase.number}: {combo.id} ({combo.model.id}) x "
@@ -1296,6 +1330,11 @@ def _run_phases(args: argparse.Namespace, numbers: Sequence[int]) -> int:
         for n in numbers:
             current = n
             phase = _phase(n)
+            problem = _phase_problem(args, phase)
+            if problem:                             # before the completeness check
+                _err(problem)
+                results.append((n, f"did not run: {_one_line(problem)}", 2))
+                continue
             job = _phase_job(args, phase)
             try:
                 complete = _phase_complete(job, phase.kvs)
@@ -1357,7 +1396,7 @@ def cmd_rerun_subset(args: argparse.Namespace) -> int:
     phase_kvs = _rerun_kvs(combo.id)
     other = [kv.label for kv in kvs if kv not in phase_kvs]
     if other:
-        numbers = [str(p.number) for p in PHASES if p.combo_id == combo.id
+        numbers = [str(p.number) for p in _registered_phases() if p.combo_id == combo.id
                    and set(BASIC) <= set(p.scenarios)]
         raise SetupError(f"rerun-subset repeats S1-S3 trials of the {combo.id} phases that run "
                          f"all three (phase {', '.join(numbers)}); {', '.join(other)} is not one "
@@ -2191,7 +2230,7 @@ def _parser() -> argparse.ArgumentParser:
     which = r.add_mutually_exclusive_group(required=True)
     which.add_argument("--phase", type=int, choices=[ph.number for ph in PHASES],
                        help="one phase of config.PHASES (design 12-D: 1-3 core, 4-9 "
-                            "optional tiers)")
+                            "optional tiers; 10-14 post-hoc, docs/posthoc_plan.md)")
     which.add_argument("--phases", type=_phase_list, default=None, metavar="LIST",
                        help="phases in the order to run them, comma-separated, e.g. 2,3: each "
                             "runs as with --phase N; a phase already complete is skipped, one "
