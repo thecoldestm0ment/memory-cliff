@@ -1092,3 +1092,116 @@ def test_h4_grouping_and_char_match_histogram(): ...
    - 이 작업이 과제 생성 경로(needles, haystack, tasks, special_docs, tokenizer)를 바꾸지 않는지 확인하고 보고한다 (바뀌면 위 값이 무효)
 
 **커밋:** `fix: 80-hour rule, core-only H1 count, run --phases status labels; runbook task hashes` (Claude 줄 없음)
+
+
+---
+
+## 사후 탐색 (2026-11-19, 등록 실험 1~9를 모두 마친 뒤)
+
+등록된 실험(run1, 단계 1~9)의 결과를 본 뒤 추가하는 **탐색 실험**이다. 등록된 실험의 동작·과제·검정·`analyze` 결과는 하나도 바뀌면 안 된다. 새 결과는 모두 새 `--run-id`(`run_post`, `run_rot`, `run_rep2`)에 쓴다. S7 다중 키 시나리오(단계 15·16)는 다음 묶음(Task 27)에서 구현하지만, 정의와 비교는 지금 `docs/posthoc_plan.md`에 고정한다.
+
+**사후 탐색 공통 제약 (Task 24~26):**
+- 등록된 단계 1~9의 정의, 기본값 `gen-tasks`가 만드는 과제 파일(바이트 단위), `TASKS_GENERATOR = 2`, `analyze`의 출력은 바뀌지 않는다
+- `docs/preregistration.md`는 고치지 않는다
+- 커밋은 사용자 이름으로만, `Co-Authored-By`나 Claude를 언급하는 줄 없음
+- 전체 테스트 `.venv/bin/python -m pytest -q -W error` 통과
+- 문서는 한국어, 짧고 평이하게
+- 재확인 과제 설정: `seed = 20261209`, `doc_shift = 1`
+- 회전 끔: 환경 변수 `LLAMA_ATTN_ROT_DISABLE=1` (llama.cpp b12342 `src/llama-kv-cache.cpp`, 양자화 KV에만 하다마드 회전 적용)
+
+### Task 24: 사후 탐색 단계 10~14와 사후 탐색 계획 문서
+
+**Files:** `memcliff/config.py`, `memcliff/cli.py`, `docs/posthoc_plan.md`(새로), `tests/test_config.py`, `tests/test_cli.py`
+
+**내용:**
+1. `config.py`
+   - `Q4_KVS: tuple[KVSpec, ...] = (KVSpec("q4_0", "q4_0"),)`
+   - `PHASES` 끝에 추가 (주석: 사후 탐색 번호와 run-id):
+     - `Phase(10, "C3", Q8_KVS, (Scenario.S1,))` — 사후 1, Gemma 8비트 KV × 문장, `run_post`
+     - `Phase(11, "C3", K_V_ONLY_KVS, (Scenario.S1,))` — 사후 2, Gemma K만·V만 4비트 × 문장, `run_post`
+     - `Phase(12, "C3", F16_Q4_KVS, (Scenario.S1,))` — 사후 4, 재확인(새 과제 `tasks_rep2`), `run_rep2`
+     - `Phase(13, "C1", Q4_KVS, _S1_S3C)` — 사후 3, 회전 끔, `run_rot`
+     - `Phase(14, "C3", Q4_KVS, (Scenario.S1,))` — 사후 3, 회전 끔, `run_rot`
+   - `REGISTERED_PHASES: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9)`, `POSTHOC_PHASES: tuple[int, ...] = (10, 11, 12, 13, 14)`, `ROTATION_OFF_PHASES: tuple[int, ...] = (13, 14)`, `REGISTERED_RUN_ID = "run1"`, `ROTATION_OFF_VAR = "LLAMA_ATTN_ROT_DISABLE"`
+2. `cli.py`
+   - `_combo_kvs`(dry-run, memory-curve의 조건 목록)와 `_rerun_kvs`는 `REGISTERED_PHASES`만 본다 → C3 dry-run·memory-curve 조건은 지금처럼 f16-f16, q4_0-q4_0 둘. `_model_scenarios`(gen-tasks)는 지금처럼 모든 단계를 본다
+   - `run --phase/--phases`가 10~14를 받는다
+   - 사후 단계를 `--run-id run1`(`REGISTERED_RUN_ID`)로 돌리면 그 단계를 시작하지 않는다: `error: phase N is a post-hoc phase (docs/posthoc_plan.md): run it under its own --run-id, not run1`
+   - 회전 환경 변수 확인 (단계를 시작하기 전, 단계마다): `ROTATION_OFF_PHASES`의 단계는 `LLAMA_ATTN_ROT_DISABLE`가 `1`일 때만, 그 밖의 모든 단계(등록 단계 포함)는 그 변수가 없거나 `0`일 때만 시작한다. 어기면 `error: phase N needs LLAMA_ATTN_ROT_DISABLE=1 (rotation off, docs/posthoc_plan.md)` 또는 `error: phase N must run with attention rotation on: unset LLAMA_ATTN_ROT_DISABLE`. `run --phases`에서는 그 단계를 "did not run"으로 두고 다음 단계로 간다 (기존 SetupError 처리와 같게)
+3. 테스트
+   - `test_config.py`: 14행 표, 사후 단계의 트라이얼 수(10: 200, 11: 400, 12: 400, 13: 800, 14: 200, 합 2,000), 등록 단계 합 5,800 그대로, `REGISTERED_PHASES`와 `POSTHOC_PHASES`가 PHASES 번호를 나눔, "q8_0-q8_0은 C1 밖에서는 사후 단계에만"
+   - `test_cli.py`: C3 dry-run 조건 2개 그대로, `range(1,10)` 루프를 `REGISTERED_PHASES`로, 사후 단계 + run1 거부, 단계 13을 변수 없이 거부, 단계 10을 `LLAMA_ATTN_ROT_DISABLE=1`로 거부, 단계 1을 `=1`로 거부, `=0`이면 단계 1 허용
+4. `docs/posthoc_plan.md` (새로, 한국어). 들어갈 것:
+   - 목적과 지위: 등록 실험 뒤 결과를 보고 추가한 탐색 실험. 등록 결과는 그대로이며, 이 문서를 커밋한 뒤에 돌리고 아래 비교만 보고한다
+   - 실험 표: 1 Gemma 8비트 KV × S1 (단계 10, `run_post`) / 2 Gemma K만·V만 4비트 × S1 (단계 11, `run_post`) / 3 회전 끔 4비트: Llama × S1·S2·S3·S3c (단계 13), Gemma × S1 (단계 14), `run_rot`, `LLAMA_ATTN_ROT_DISABLE=1` / 4 Gemma S1 재확인, 새 과제 `tasks_rep2` (seed 20261209, doc_shift 1), 단계 12, `run_rep2` / 5 S7 다중 키, Llama·Gemma × f16·q4 (단계 15·16, `run_post`, 다음 묶음)
+   - 회전과 f16: b12342는 양자화 KV에만 회전을 적용한다(소스 `src/llama-kv-cache.cpp`, 서버 로그의 `init_rotation` 줄이 f16-f16에는 없음). 그래서 회전 끔 조건은 run1의 f16과 짝짓는다. 확인: `run_rot`에서 C1 dry-run을 돌려 f16-f16 출력이 run1 dry-run과 같은지 집에서 본다
+   - 재확인: 같은 과제로 다시 돌리면 출력이 같으므로(재현성 120/120), 바늘(seed)과 문서 시작점(doc_shift)을 바꾼 새 과제로 돈다. 원래 결과와 합치지 않고 나란히 보고한다
+   - S7 정의: S2와 같은 문장 틀의 바늘(키와 7자리 숫자) 1개를 그 칸의 깊이에, 키와 숫자가 다른 같은 틀의 방해 바늘 7개를 문서의 다른 위치에 넣는다 (8개가 서로 겹치지 않게 문서 전체에 흩어 놓음, 자세한 위치 규칙은 Task 27). 질문은 목표 키의 숫자. 채점은 S2와 같고, 방해 바늘의 숫자를 답하면 `matched_distractor`로 따로 센다. 길이 8 × 위치 5 × 반복 5
+   - 비교 목록 (아래 ID 그대로 Task 26 `POSTHOC_COMPARISONS`):
+
+     | ID | 무리 | A | B |
+     | --- | --- | --- | --- |
+     | `gemma_q8_vs_f16_S1` | 주 | run_post 단계10 C3 q8_0-q8_0 S1 | run1 단계9 C3 f16-f16 S1 |
+     | `gemma_konly_vs_f16_S1` | 주 | run_post 단계11 C3 q4_0-f16 S1 | run1 단계9 C3 f16-f16 S1 |
+     | `gemma_vonly_vs_f16_S1` | 주 | run_post 단계11 C3 f16-q4_0 S1 | run1 단계9 C3 f16-f16 S1 |
+     | `gemma_konly_vs_vonly_S1` | 주 | run_post 단계11 C3 q4_0-f16 S1 | run_post 단계11 C3 f16-q4_0 S1 |
+     | `llama_q4_rotoff_vs_f16_S1S2S3` | 주 | run_rot 단계13 C1 q4_0-q4_0 S1+S2+S3 (회전 끔) | run1 단계1 C1 f16-f16 S1+S2+S3 |
+     | `gemma_q4_rotoff_vs_f16_S1` | 주 | run_rot 단계14 C3 q4_0-q4_0 S1 (회전 끔) | run1 단계9 C3 f16-f16 S1 |
+     | `gemma_q4_vs_f16_S1_rep2` | 주 | run_rep2 단계12 C3 q4_0-q4_0 S1 (tasks_rep2) | run_rep2 단계12 C3 f16-f16 S1 (tasks_rep2) |
+     | `llama_q4_vs_f16_S7` | 주 | run_post 단계15 C1 q4_0-q4_0 S7 | run_post 단계15 C1 f16-f16 S7 |
+     | `gemma_q4_vs_f16_S7` | 주 | run_post 단계16 C3 q4_0-q4_0 S7 | run_post 단계16 C3 f16-f16 S7 |
+     | `llama_q4_rotoff_vs_roton_S1S2S3` | 보조 | run_rot 단계13 C1 q4_0-q4_0 S1+S2+S3 (회전 끔) | run1 단계1 C1 q4_0-q4_0 S1+S2+S3 |
+     | `gemma_q4_rotoff_vs_roton_S1` | 보조 | run_rot 단계14 C3 q4_0-q4_0 S1 (회전 끔) | run1 단계9 C3 q4_0-q4_0 S1 |
+
+   - 검정: 등록 실험과 같은 방법(칸 25개 정확 부호 뒤집기, 칸 부트스트랩 95% 구간). 주 9개에 Holm(α 0.05)을 함께 적고, 보정 전 p도 적는다. 보조 2개는 보정 없이 기술. 모두 "사후 탐색"으로 보고
+   - 읽기 규칙 (미리 정함): (1) 재확인(`gemma_q4_vs_f16_S1_rep2`)이 같은 방향(q4 < f16)을 보이지 않으면 Gemma 결과는 "한 번 관찰, 재현 안 됨"으로 보고한다. (2) 회전 끈 4비트가 나빠도 실무 권고(현재 빌드의 4비트 KV)는 바꾸지 않는다. 현재 llama.cpp는 회전이 기본이다. (3) S7은 모델별 비교 하나씩만 보고하고 하위 분석을 덧붙이지 않는다
+   - 서버 일정: 1차 (단계 10~14, 두 쌍) → 2차 (단계 15·16, Task 27 뒤)
+
+**커밋:** `feat: post-hoc phases 10-14 and docs/posthoc_plan.md`
+
+### Task 25: 재확인용 과제 — `gen-tasks --seed`, `--doc-shift`
+
+**Files:** `memcliff/tasks.py`, `memcliff/cli.py`, (필요하면 `memcliff/needles.py`, `memcliff/special_docs.py`), `tests/test_tasks.py`, `tests/test_cli.py`
+
+**내용:**
+1. 먼저(코드를 고치기 전에) 테스트용 작은 과제 묶음(테스트들이 쓰는 가짜 토크나이저, 짧은 길이)의 sha256을 지금 코드로 계산해 테스트에 고정한다. 고친 뒤에도 기본값으로 만든 결과가 같아야 한다 (서버의 기존 과제 sha256 유지)
+2. `build_tasks(..., seed: int = SEED, doc_shift: int = 0)`
+   - `seed`는 모든 바늘 생성기(`make_needle`, `make_phrase_needle`, `make_lookalike_needle`, `make_log_needle` 등 `_needle`이 부르는 것)에 그대로 넘긴다
+   - `doc_shift`는 에세이 바탕 문서의 시작 소스에 더한다: `start = (slot_start(depth_idx, rep, n_sources) + doc_shift) % n_sources`. S6 로그 문서의 시작 줄은 바꾸지 않는다 (docstring에 적는다)
+   - `Task.rep`는 0..REPS-1 그대로 (실행 격자와 분석이 `range(REPS)`를 쓰므로)
+3. `gen-tasks --seed N --doc-shift M` (기본 `SEED`, `0`, `doc_shift`는 0 이상)
+4. manifest: seed나 doc_shift가 기본값이 아니면 `"seed"`, `"doc_shift"` 키를 쓴다. 둘 다 기본값이면 키를 쓰지 않는다 (지금 manifest와 같은 내용). 이미 manifest가 있는 과제 폴더에 다른 seed/doc_shift로 시나리오를 더 만들려 하면 거부: `error: tasks/<model> was built with seed X, doc_shift Y; use another --tasks-dir`. 키가 없는 manifest는 기본값으로 본다. `--force`도 이 확인을 건너뛰지 않는다
+5. `TASKS_GENERATOR`는 2 그대로
+6. 테스트: (1) 위 1의 고정 sha256, (2) `seed=20261209`이면 같은 칸의 바늘 값·문장이 기본값과 다름(S1·S2·S3 25칸 모두), 질문 키 집합도 다름, (3) `doc_shift=1`이면 모든 칸의 문서 시작 소스가 기본값과 다름, (4) manifest 키는 기본값이 아닐 때만, (5) 섞기 거부, (6) `gen-tasks --seed --doc-shift`가 build_tasks에 전달됨
+
+**커밋:** `feat: gen-tasks --seed and --doc-shift for a replication task set`
+
+### Task 26: 사후 비교 명령 `analyze-posthoc`, 실행 순서서 14단계
+
+**Files:** `memcliff/posthoc.py`(새로), `memcliff/cli.py`, `docs/runbook.md`, `tests/test_posthoc.py`(새로)
+
+**내용:**
+1. `memcliff/posthoc.py`
+   - `@dataclass(frozen=True) class Side`: `run_id: str`, `job: str`(예: `"phase9"`), `combo: str`, `kv: str`(예: `"q4_0-q4_0"`), `scenarios: tuple[str, ...]`, `tasks_dir: str`(`"tasks"` 또는 `"tasks_rep2"`, `--results-dir`와 같은 위치 기준이 아니라 명령의 작업 폴더 기준 상대 경로), `rotation: str`(`"on"`/`"off"`)
+   - `@dataclass(frozen=True) class PosthocComparison`: `id: str`, `family: str`(`"primary"`/`"secondary"`), `a: Side`, `b: Side`, `description: str`
+   - `POSTHOC_COMPARISONS`: Task 24 `docs/posthoc_plan.md` 비교 표의 11개, ID·무리·A·B 그대로. 차이는 A − B
+   - 단계 번호는 config.PHASES와 대조하지 않는다 (단계 15·16은 아직 없음)
+   - `analyze_posthoc(results_dir: Path, out_dir: Path, comparisons=POSTHOC_COMPARISONS, base_dir: Path = Path(".")) -> dict`
+     - 각 쪽의 채점된 시도를 `analysis`의 기존 로더(채점 포함)로 읽어 job·combo·kv·scenarios로 거른다. 그 결과 폴더(`<results_dir>/<run_id>/<job>`)가 없거나 해당 시도가 없으면 그 비교는 `"status": "not run"`(시도 수 함께)
+     - 회전 확인: 그 결과 폴더의 `job_meta.json` `env_vars`에서 `LLAMA_ATTN_ROT_DISABLE`이 `0`이 아닌 값이면 `"off"`, 없거나 `0`이면 `"on"`. 기대와 다르면 그 비교는 `"status": "error"`, `"detail": "rotation mismatch ..."`
+     - 짝짓기: (scenario, length, depth_idx, rep)로. 두 쪽의 과제가 다른 폴더나 다른 run이면, 그 시나리오 과제 파일의 sha256(각 결과 폴더 `job_meta.json`의 과제 기록, 없으면 manifest)이 같아야 한다. 다르면 `"status": "error"`, `"detail": "task files differ ..."`
+     - 검정: 등록 확증 검정과 같은 함수(칸 25개 정확 부호 뒤집기 `sign_flip_p`, 칸 부트스트랩 `slot_bootstrap_ci`, 10,000회, seed 20261208)를 쓴다. 출력: 쌍 수, b·c(A만 맞음·B만 맞음), A·B 성공률, 차이와 95% 구간, p
+     - Holm: `family == "primary"`이고 `status == "ok"`인 비교들에만, α 0.05. 보조는 `holm_p` 없음
+     - f16 회전 무관 확인: `<results_dir>/run_rot/dry_run`과 `<results_dir>/run1/dry_run`의 C1 f16-f16 답을 trial 키로 맞대어 출력이 같은 개수/전체 (`"f16_rotation_check"`; 폴더가 없으면 `"not run"`)
+     - 쓰는 파일: `summary.json`(비교 전부, Holm, f16 확인, 만든 시각, 저장소 커밋), `comparisons.csv`, 비교에 나오는 조건마다 `success_by_length.csv`(run_id, job, combo, kv, scenario, length, k, n, rate)
+   - CLI `analyze-posthoc [--results-dir results] [--out analysis/posthoc]`: 비교마다 한 줄 요약 출력 (ID, 상태, 차이 [구간], p, Holm p). 오류 상태가 하나라도 있으면 종료 코드 1, 아니면 0 ("not run"은 오류 아님)
+2. 테스트 (`tests/test_posthoc.py`, 작은 가짜 결과 폴더와 과제로): 11개 ID와 무리, 짝짓기와 b·c 계산, 회전 불일치 거부, 과제 sha256 불일치 거부, "not run", Holm이 주 비교에만, f16 확인 개수, CLI 종료 코드
+3. `docs/runbook.md`에 "14단계: 사후 탐색 (docs/posthoc_plan.md)" 추가 — 1차 서버 순서:
+   - `git pull`, `python -m pytest -q`, `git log -1 --oneline`
+   - 재확인 과제: `python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261209 --doc-shift 1 --tasks-dir tasks_rep2 --gpus 0,1` → 출력 sha256 앞 16자리를 표의 집 값과 비교 (값은 집 확인 뒤 채움: `<집 값>` 자리표시)
+   - 창 A (쌍 A, 회전 켬): `echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"`가 `unset`인지 확인 → `python -m memcliff run --phases 11,10 --gpus 0,1 --port 8090 --run-id run_post 2>&1 | tee -ai results/console_post_A.log`
+   - 창 B (쌍 B, 회전 끔): `export LLAMA_ATTN_ROT_DISABLE=1` → `echo`로 `1` 확인 → `python -m memcliff dry-run --gpus 2,3 --run-id run_rot` → `python -m memcliff run --phases 13,14 --gpus 2,3 --port 8091 --run-id run_rot 2>&1 | tee -ai results/console_rot_B.log` → 끝나면 `unset LLAMA_ATTN_ROT_DISABLE` → `echo`로 `unset` 확인 → `python -m memcliff run --phases 12 --gpus 2,3 --port 8091 --run-id run_rep2 --tasks-dir tasks_rep2 2>&1 | tee -ai results/console_rep2_B.log`
+   - 어림 시간 (쌍 A 약 10시간, 쌍 B 약 9 + 6.6시간), 확인할 것(요약표 `ok`, `ctx 131072`), 그리고 끝나면 `python -m memcliff bundle`을 결과 폴더마다 (`--run-id run_post`, `run_rot`, `run_rep2`; 지원 여부를 확인해 맞는 명령으로 적는다) → 집으로
+   - 2차 (S7, 단계 15·16)는 Task 27 뒤에 이어 쓴다는 한 줄
+
+**커밋:** `feat: analyze-posthoc for the post-hoc comparisons; runbook step 14`
