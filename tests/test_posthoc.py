@@ -1,0 +1,385 @@
+"""Tests for memcliff.posthoc: small synthetic result folders and task files in tmp_path."""
+from __future__ import annotations
+
+import csv
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from memcliff import posthoc
+from memcliff.analysis import holm, sign_flip_p, slot_bootstrap_ci
+from memcliff.cli import main
+from memcliff.config import COMBOS, DEPTHS, LENGTHS, REPS, Scenario, trial_key
+from memcliff.posthoc import (
+    NOT_RUN, OK, POSTHOC_COMPARISONS, PosthocComparison, Side, analyze_posthoc,
+    f16_rotation_check, rotation_of,
+)
+from memcliff.tasks import Task, task_key, write_tasks
+
+ROOT = Path(__file__).resolve().parent.parent
+MODEL = {combo: COMBOS[combo].model.id for combo in ("C1", "C3")}
+ANSWERS = {"S1": "smoked paprika", "S2": "4817305", "S3": "0123456789abcdef0123456789abcdef"}
+WRONG = {"S1": "I don't know.", "S2": "1234567", "S3": "fedcba9876543210fedcba9876543210"}
+CELLS = [(n, d, r) for n in LENGTHS for d in range(len(DEPTHS)) for r in range(REPS)]
+F16, Q8, Q4, KONLY, VONLY = "f16-f16", "q8_0-q8_0", "q4_0-q4_0", "q4_0-f16", "f16-q4_0"
+ROT_OFF = {"LLAMA_ATTN_ROT_DISABLE": "1"}
+BY_ID = lambda summary: {r["id"]: r for r in summary["comparisons"]}
+
+
+# ---------------------------------------------------------------- fake tasks and results
+def write_task_set(tasks_dir: Path, prompt: str = "prompt") -> dict[str, dict[str, str]]:
+    """C1 S1-S3 and C3 S1 task files with a manifest each; model -> {file: sha256}."""
+    files = {}
+    for combo, scenarios in (("C1", ("S1", "S2", "S3")), ("C3", ("S1",))):
+        model = MODEL[combo]
+        manifest = {}
+        for sc in scenarios:
+            tasks = [Task(task_key(model, Scenario(sc), n, d, r), model, Scenario(sc), n, d, r,
+                          prompt, n, ANSWERS[sc]) for n, d, r in CELLS]
+            manifest[f"{sc}.jsonl"] = write_tasks(tasks, tasks_dir / model / f"{sc}.jsonl")
+        (tasks_dir / model / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
+        files[model] = manifest
+    return files
+
+
+def grid(combo: str, kv: str, scenarios, wrong=lambda sc, n, d, r: False) -> list[dict]:
+    model = MODEL[combo]
+    return [{"trial": trial_key(combo, kv, Scenario(sc), n, d, r),
+             "task_key": task_key(model, Scenario(sc), n, d, r), "combo": combo, "kv": kv,
+             "model_id": model, "scenario": sc, "length": n, "depth_idx": d, "rep": r,
+             "output": WRONG[sc] if wrong(sc, n, d, r) else ANSWERS[sc], "valid": True,
+             "failure": None, "ctx": 131072}
+            for sc in scenarios for n, d, r in CELLS]
+
+
+def write_job(job_dir: Path, records: list[dict], files: dict[str, dict], env=None) -> None:
+    """A job folder: job_meta.json (task sha256s of the records' model, env_vars) and the
+    answers files."""
+    job_dir.mkdir(parents=True, exist_ok=True)
+    model = records[0]["model_id"]
+    used = {f"{r['scenario']}.jsonl" for r in records}
+    meta = {"repo": {"commit": "c0ffee", "dirty": False}, "env_vars": dict(env or {}),
+            "tasks": {"model_id": model,
+                      "files": {k: v for k, v in files[model].items() if k in used}}}
+    (job_dir / "job_meta.json").write_text(json.dumps(meta))
+    for r in records:
+        with open(job_dir / f"answers_{r['combo']}_{r['kv']}.jsonl", "a") as f:
+            f.write(json.dumps(r) + "\n")
+
+
+@pytest.fixture
+def world(tmp_path):
+    """(results folder, tasks folder files); the working folder (base_dir) is tmp_path."""
+    return tmp_path / "results", write_task_set(tmp_path / "tasks")
+
+
+def run(tmp_path: Path, comparisons=POSTHOC_COMPARISONS) -> dict:
+    return analyze_posthoc(tmp_path / "results", tmp_path / "out", comparisons, base_dir=tmp_path)
+
+
+# ---------------------------------------------------------------- the comparison list
+def _plan_side(text: str) -> Side:
+    m = re.fullmatch(r"(\w+) 단계(\d+) (C\d) (\S+) (\S+)(?: \((.+)\))?", text.strip())
+    assert m, text
+    run_id, phase, combo, kv, scenarios, note = m.groups()
+    assert note in (None, "회전 끔", "tasks_rep2"), note
+    return Side(run_id, f"phase{phase}", combo, kv, tuple(scenarios.split("+")),
+                "tasks_rep2" if note == "tasks_rep2" else "tasks",
+                "off" if note == "회전 끔" else "on")
+
+
+def test_comparisons_are_the_plan_table():
+    plan = (ROOT / "docs" / "posthoc_plan.md").read_text(encoding="utf-8")
+    table = plan.split("\n## 비교 목록", 1)[1].split("\n## ", 1)[0]
+    rows = [[c.strip() for c in line.strip("|").split("|")]
+            for line in table.splitlines() if line.startswith("| `")]
+    family = {"주": "primary", "보조": "secondary"}
+    expected = [(cid.strip("`"), family[fam], _plan_side(a), _plan_side(b))
+                for cid, fam, a, b in rows]
+    assert len(expected) == 11
+    assert [(c.id, c.family, c.a, c.b) for c in POSTHOC_COMPARISONS] == expected
+    assert [c.family for c in POSTHOC_COMPARISONS].count("primary") == 9
+    assert len({c.id for c in POSTHOC_COMPARISONS}) == 11
+    # job folder names only: phases 15 and 16 (S7) are not in config.PHASES yet
+    assert {c.a.job for c in POSTHOC_COMPARISONS} >= {"phase15", "phase16"}
+
+
+def test_side_and_comparison_reject_bad_values():
+    with pytest.raises(ValueError):
+        Side("run1", "phase1", "C1", F16, ("S1",), "tasks", "maybe")
+    a = Side("run1", "phase1", "C1", F16, ("S1",), "tasks", "on")
+    with pytest.raises(ValueError):
+        PosthocComparison("x", "tertiary", a, a, "")
+    with pytest.raises(ValueError):       # pairs by scenario: both sides need the same ones
+        PosthocComparison("x", "primary", a, Side("run1", "phase1", "C1", Q4, ("S2",), "tasks",
+                                                  "on"), "")
+
+
+# ---------------------------------------------------------------- pairs and counts
+def test_pairs_and_discordant_counts(world, tmp_path):
+    results, files = world
+    # A (run_post q8) misses the long lengths at depths 0-1 (30 trials); B (run1 f16) misses
+    # 2048 at depth 0 (5 trials)
+    write_job(results / "run1" / "phase9",
+              grid("C3", F16, ["S1"], wrong=lambda sc, n, d, r: n == 2048 and d == 0), files)
+    write_job(results / "run_post" / "phase10",
+              grid("C3", Q8, ["S1"], wrong=lambda sc, n, d, r: n >= 65536 and d < 2), files)
+    s = run(tmp_path)
+    r = BY_ID(s)["gemma_q8_vs_f16_S1"]
+    assert (r["status"], r["detail"]) == (OK, None)
+    assert (r["n_pairs"], r["n_expected"], r["n_slots"], r["b"], r["c"]) == (200, 200, 25, 5, 30)
+    assert (r["rate_a"], r["rate_b"], r["diff"]) == pytest.approx((0.85, 0.975, -0.125))
+    assert r["paired_by"] == ["length", "depth_idx", "rep"]
+    # the registered tests' functions over the 25 slot sums (slot order: depth_idx, rep)
+    d = [-2] * REPS + [-3] * REPS + [0] * (REPS * 3)       # +1 at 2048 and -3 long at depth 0
+    assert r["p"] == pytest.approx(sign_flip_p(d))
+    assert (r["diff_ci_low"], r["diff_ci_high"]) == pytest.approx(slot_bootstrap_ci(d, [8] * 25))
+    assert r["holm_p"] == pytest.approx(r["p"]) and s["holm"]["ids"] == ["gemma_q8_vs_f16_S1"]
+    assert (r["side_a"]["n_trials"], r["side_b"]["n_trials"]) == (200, 200)
+    assert r["exploratory"] is True and s["exploratory"] is True
+    assert s["parameters"] == {"alpha": 0.05, "bootstrap_reps": 10_000, "bootstrap_seed": 20261208}
+    assert s["created"] and "commit" in s["repo"]
+
+    out = tmp_path / "out"
+    assert json.loads((out / "summary.json").read_text())["comparisons"][0]["b"] == 5
+    with open(out / "comparisons.csv") as f:
+        rows = {row["id"]: row for row in csv.DictReader(f)}
+    assert len(rows) == 11 and rows["gemma_q8_vs_f16_S1"]["c"] == "30"
+    assert rows["gemma_q4_vs_f16_S7"]["status"] == NOT_RUN
+    with open(out / "success_by_length.csv") as f:
+        lengths = list(csv.DictReader(f))
+    assert list(lengths[0]) == ["run_id", "job", "combo", "kv", "scenario", "length", "k", "n",
+                                "rate"]
+    by_key = {(x["run_id"], x["job"], x["kv"], x["length"]): x for x in lengths}
+    assert len(by_key) == 16                       # two conditions x 8 lengths
+    assert (by_key[("run1", "phase9", F16, "2048")]["k"], by_key[("run1", "phase9", F16, "2048")]["n"]) == ("20", "25")
+    assert by_key[("run_post", "phase10", Q8, "129024")]["rate"] == "0.6"
+
+
+def test_pooled_scenarios_pair_by_scenario(world, tmp_path):
+    results, files = world
+    write_job(results / "run1" / "phase1", grid("C1", F16, ["S1", "S2", "S3"]), files)
+    write_job(results / "run_rot" / "phase13",
+              grid("C1", Q4, ["S1", "S2", "S3"], wrong=lambda sc, n, d, r: sc == "S3" and r == 0),
+              files, env=ROT_OFF)
+    r = BY_ID(run(tmp_path))["llama_q4_rotoff_vs_f16_S1S2S3"]
+    assert r["status"] == OK and r["paired_by"] == ["scenario", "length", "depth_idx", "rep"]
+    assert (r["n_pairs"], r["n_expected"], r["b"], r["c"]) == (600, 600, 0, 40)
+    assert r["side_a"]["rotation"] == "off" and r["side_b"]["rotation"] == "on"
+
+
+# ---------------------------------------------------------------- rotation
+@pytest.mark.parametrize("env, rotation", [
+    ({}, "on"), ({"LLAMA_ATTN_ROT_DISABLE": "0"}, "on"), ({"LLAMA_ATTN_ROT_DISABLE": "1"}, "off"),
+    ({"LLAMA_ATTN_ROT_DISABLE": "2"}, "off"), ({"LLAMA_ATTN_ROT_DISABLE": " 1"}, "off"),
+    ({"LLAMA_ATTN_ROT_DISABLE": ""}, "on"), ({"LLAMA_ATTN_ROT_DISABLE": "no"}, "on"),
+    ({"GGML_CUDA_FA": "1"}, "on"), (None, "on")])
+def test_rotation_of_reads_env_vars_like_atoi(env, rotation):
+    assert rotation_of(None if env is None else {"env_vars": env}) == rotation
+
+
+def test_rotation_mismatch_is_an_error(world, tmp_path):
+    results, files = world
+    write_job(results / "run1" / "phase9", grid("C3", F16, ["S1"]) + grid("C3", Q4, ["S1"]), files)
+    # phase 14 run with rotation on: both comparisons that need it off are refused
+    write_job(results / "run_rot" / "phase14", grid("C3", Q4, ["S1"]), files)
+    rows = BY_ID(run(tmp_path))
+    for cid in ("gemma_q4_rotoff_vs_f16_S1", "gemma_q4_rotoff_vs_roton_S1"):
+        assert rows[cid]["status"] == "error"
+        assert rows[cid]["detail"].startswith("rotation mismatch: run_rot/phase14 ran with "
+                                              "attention rotation on")
+        assert rows[cid]["p"] is None and rows[cid]["side_a"]["n_trials"] == 200
+    assert posthoc.has_errors({"comparisons": list(rows.values()),
+                               "f16_rotation_check": {"status": NOT_RUN}})
+    # rotation off as recorded: ok
+    (results / "run_rot" / "phase14" / "job_meta.json").unlink()
+    for f in (results / "run_rot" / "phase14").glob("answers_*"):
+        f.unlink()
+    write_job(results / "run_rot" / "phase14", grid("C3", Q4, ["S1"]), files, env=ROT_OFF)
+    rows = BY_ID(run(tmp_path))
+    assert rows["gemma_q4_rotoff_vs_f16_S1"]["status"] == OK
+    assert rows["gemma_q4_rotoff_vs_roton_S1"]["status"] == OK
+
+
+def test_rotation_off_on_a_rotation_on_side_is_an_error(world, tmp_path):
+    results, files = world
+    write_job(results / "run1" / "phase9", grid("C3", F16, ["S1"]), files, env=ROT_OFF)
+    write_job(results / "run_post" / "phase10", grid("C3", Q8, ["S1"]), files)
+    r = BY_ID(run(tmp_path))["gemma_q8_vs_f16_S1"]
+    assert r["status"] == "error" and "run1/phase9 ran with attention rotation off" in r["detail"]
+    assert r["detail"].endswith("[B]")
+
+
+# ---------------------------------------------------------------- task files
+def test_task_files_must_be_the_same_across_runs(world, tmp_path):
+    results, files = world
+    rep2 = write_task_set(tmp_path / "tasks_rep2", prompt="another document")
+    assert rep2[MODEL["C3"]]["S1.jsonl"] != files[MODEL["C3"]]["S1.jsonl"]
+    write_job(results / "run1" / "phase9", grid("C3", F16, ["S1"]), files)
+    write_job(results / "run_rep2" / "phase12", grid("C3", F16, ["S1"]) + grid("C3", Q4, ["S1"]),
+              rep2)
+    a = Side("run_rep2", "phase12", "C3", Q4, ("S1",), "tasks_rep2", "on")
+    across = PosthocComparison("rep2_vs_run1", "primary", a,
+                               Side("run1", "phase9", "C3", F16, ("S1",), "tasks", "on"), "")
+    within = PosthocComparison("rep2_within", "primary", a,
+                               Side("run_rep2", "phase12", "C3", F16, ("S1",), "tasks_rep2", "on"),
+                               "")
+    rows = BY_ID(run(tmp_path, (across, within)))
+    assert rows["rep2_vs_run1"]["status"] == "error"
+    assert rows["rep2_vs_run1"]["detail"].startswith("task files differ: S1.jsonl run_rep2/phase12 "
+                                                     "(tasks_rep2)")
+    assert rows["rep2_within"]["status"] == OK        # one run, one task folder: not compared
+    # the plan's replication comparison reads tasks_rep2 for both sides
+    assert BY_ID(run(tmp_path))["gemma_q4_vs_f16_S1_rep2"]["status"] == OK
+
+
+def test_task_sha_from_job_meta_else_manifest(world, tmp_path):
+    results, files = world
+    reader = posthoc._Reader(results, tmp_path)
+    side = POSTHOC_COMPARISONS[0].b
+    sha = files[MODEL["C3"]]["S1.jsonl"]
+    in_meta = posthoc._SideData(OK, meta={"tasks": {"model_id": MODEL["C3"],
+                                                    "files": {"S1.jsonl": "f" * 64}}})
+    assert reader.task_sha(side, in_meta, "S1") == "f" * 64
+    no_entry = posthoc._SideData(OK, meta={"tasks": {"model_id": MODEL["C3"], "files": {}}})
+    assert reader.task_sha(side, no_entry, "S1") == sha
+
+
+# ---------------------------------------------------------------- not run, Holm
+def test_not_run_with_trial_counts(world, tmp_path):
+    results, files = world
+    s = run(tmp_path)          # no results at all
+    assert {r["status"] for r in s["comparisons"]} == {NOT_RUN}
+    assert s["status_counts"] == {"ok": 0, "not run": 11, "error": 0}
+    assert s["holm"]["n_tests"] == 0 and not posthoc.has_errors(s)
+    assert BY_ID(s)["gemma_konly_vs_vonly_S1"]["detail"] == "run_post/phase11 not found [A, B]"
+    write_job(results / "run1" / "phase9", grid("C3", F16, ["S1"]), files)
+    rows = BY_ID(run(tmp_path))
+    r = rows["gemma_q8_vs_f16_S1"]
+    assert (r["status"], r["detail"]) == (NOT_RUN, "run_post/phase10 not found [A]")
+    assert (r["side_a"]["n_trials"], r["side_b"]["n_trials"], r["side_b"]["n_valid"]) == (0, 200, 200)
+    assert r["holm_p"] is None
+    # the folder exists, the condition has no trial in it
+    r = rows["gemma_q4_rotoff_vs_roton_S1"]
+    assert r["status"] == NOT_RUN
+    assert "no trial of C3 q4_0-q4_0 S1 in run1/phase9 [B]" in r["detail"]
+    # a folder holding only its lock file has not started
+    (results / "run_post" / "phase10").mkdir(parents=True)
+    (results / "run_post" / "phase10" / ".lock").touch()
+    r = BY_ID(run(tmp_path))["gemma_q8_vs_f16_S1"]
+    assert (r["status"], r["detail"]) == (NOT_RUN, "run_post/phase10 has not started "
+                                                   "(no job_meta.json) [A]")
+
+
+def test_holm_over_the_primary_comparisons_that_ran(world, tmp_path):
+    results, files = world
+    long = lambda depths: (lambda sc, n, d, r: n >= 32768 and d < depths)
+    write_job(results / "run1" / "phase9",
+              grid("C3", F16, ["S1"]) + grid("C3", Q4, ["S1"], wrong=long(1)), files)
+    write_job(results / "run_post" / "phase10", grid("C3", Q8, ["S1"], wrong=long(1)), files)
+    write_job(results / "run_post" / "phase11",
+              grid("C3", KONLY, ["S1"], wrong=long(3)) + grid("C3", VONLY, ["S1"], wrong=long(2)),
+              files)
+    write_job(results / "run_rot" / "phase14", grid("C3", Q4, ["S1"], wrong=long(4)), files,
+              env=ROT_OFF)
+    s = run(tmp_path)
+    rows = BY_ID(s)
+    primary_ok = ["gemma_q8_vs_f16_S1", "gemma_konly_vs_f16_S1", "gemma_vonly_vs_f16_S1",
+                  "gemma_konly_vs_vonly_S1", "gemma_q4_rotoff_vs_f16_S1"]
+    assert s["holm"]["ids"] == primary_ok and s["holm"]["n_tests"] == 5
+    expected = holm([rows[i]["p"] for i in primary_ok])
+    assert [rows[i]["holm_p"] for i in primary_ok] == pytest.approx(expected)
+    assert all(rows[i]["holm_below_alpha"] == (rows[i]["holm_p"] < 0.05) for i in primary_ok)
+    secondary = rows["gemma_q4_rotoff_vs_roton_S1"]
+    assert secondary["status"] == OK and "holm_p" not in secondary
+    assert rows["llama_q4_vs_f16_S7"]["holm_p"] is None          # primary, not run
+    with open(tmp_path / "out" / "comparisons.csv") as f:
+        assert {row["id"]: row["holm_p"] for row in csv.DictReader(f)}[secondary["id"]] == ""
+
+
+# ---------------------------------------------------------------- f16 and rotation
+def write_dry_run(folder: Path, outputs: dict[tuple, str | None], env=None) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "job_meta.json").write_text(json.dumps({"env_vars": dict(env or {})}))
+    with open(folder / "answers_C1_f16-f16.jsonl", "w") as f:
+        for (sc, n), out in outputs.items():
+            f.write(json.dumps({"trial": trial_key("C1", F16, Scenario(sc), n, 2, 0),
+                                "output": out, "valid": out is not None}) + "\n")
+
+
+def test_f16_rotation_check_counts_identical_outputs(tmp_path):
+    results = tmp_path / "results"
+    assert f16_rotation_check(results)["status"] == NOT_RUN
+    on = {("S1", 2048): "a", ("S2", 2048): "b", ("S3", 2048): "c", ("S1", 8192): "d",
+          ("S2", 8192): None, ("S3", 8192): "f"}                # S2 8192: request failed
+    off = {**on, ("S2", 8192): "e", ("S3", 8192): "F"}          # one output differs
+    write_dry_run(results / "run1" / "dry_run", on)
+    assert f16_rotation_check(results)["status"] == NOT_RUN     # run_rot/dry_run missing
+    write_dry_run(results / "run_rot" / "dry_run", off, env=ROT_OFF)
+    c = f16_rotation_check(results)
+    assert (c["status"], c["n_compared"], c["n_same"]) == (OK, 5, 4)
+    assert c["differing_trials"] == ["C1|f16-f16|S3|8192|2|0"]
+    assert (c["n_only_rotation_off"], c["n_only_rotation_on"]) == (1, 0)
+    assert c["rotation"] == {"run_rot": "off", "run1": "on"}
+    # run_rot's dry run with rotation on checks nothing
+    write_dry_run(results / "run_rot" / "dry_run", off)
+    c = f16_rotation_check(results)
+    assert c["status"] == "error" and c["detail"].startswith("rotation mismatch: run_rot/dry_run")
+
+
+# ---------------------------------------------------------------- runbook step 14
+def test_runbook_step_14():
+    runbook = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
+    step = runbook.split("\n## 14단계: 사후 탐색 (docs/posthoc_plan.md)", 1)[1].split("\n## ", 1)[0]
+    for needed in (
+            "gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261209 --doc-shift 1 "
+            "--tasks-dir tasks_rep2 --gpus 0,1",
+            "run --phases 11,10 --gpus 0,1 --port 8090 --run-id run_post 2>&1 | tee -ai "
+            "results/console_post_A.log",
+            "dry-run --gpus 2,3 --port 8091 --run-id run_rot",
+            "run --phases 13,14 --gpus 2,3 --port 8091 --run-id run_rot 2>&1 | tee -ai "
+            "results/console_rot_B.log",
+            "run --phases 12 --gpus 2,3 --port 8091 --run-id run_rep2 --tasks-dir tasks_rep2 "
+            "2>&1 | tee -ai results/console_rep2_B.log",
+            "bundle --run-id run_post", "bundle --run-id run_rot", "bundle --run-id run_rep2",
+            "`<집 값>`", 'echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"', "Task 27"):
+        assert needed in step, needed
+    # window B: rotation off for its dry run and phases 13-14, on again before phase 12
+    marks = ("export LLAMA_ATTN_ROT_DISABLE=1", "dry-run --gpus 2,3", "--run-id run_rot 2>&1",
+             "unset LLAMA_ATTN_ROT_DISABLE", "--run-id run_rep2 --tasks-dir")
+    assert [step.index(m) for m in marks] == sorted(step.index(m) for m in marks)
+    assert "bundle --run-id run_rep2 --tasks-dir" not in step
+    cli_source = (ROOT / "memcliff" / "cli.py").read_text(encoding="utf-8")
+    for quoted in ("is a post-hoc phase (docs/posthoc_plan.md): run it under its own ",
+                   "use another --tasks-dir", "tasks, sha256 "):
+        assert quoted in step and quoted in cli_source, quoted
+
+
+# ---------------------------------------------------------------- command line
+def test_cli_lines_and_exit_codes(world, tmp_path, monkeypatch, capsys):
+    results, files = world
+    monkeypatch.chdir(tmp_path)          # tasks/ and tasks_rep2/ relative to the working folder
+    write_job(results / "run1" / "phase9",
+              grid("C3", F16, ["S1"], wrong=lambda sc, n, d, r: n == 2048 and d == 0), files)
+    write_job(results / "run_post" / "phase10",
+              grid("C3", Q8, ["S1"], wrong=lambda sc, n, d, r: n >= 65536 and d < 2), files)
+    assert main(["analyze-posthoc"]) == 0               # "not run" is not an error
+    out = capsys.readouterr().out
+    lines = {line.split(":")[0].strip(): line for line in out.splitlines() if ": " in line}
+    assert lines["gemma_q8_vs_f16_S1"].startswith("  gemma_q8_vs_f16_S1: ok, diff -0.125 [")
+    p = sign_flip_p([-2] * REPS + [-3] * REPS + [0] * (REPS * 3))
+    assert f"p {p:.3g}, Holm p {p:.3g}; pairs 200/200, b 5 c 30" in lines["gemma_q8_vs_f16_S1"]
+    assert lines["gemma_q4_vs_f16_S7"].startswith(
+        "  gemma_q4_vs_f16_S7: not run, diff - [-, -], p -, Holm p -;")
+    assert "Holm p - (secondary, not corrected)" in lines["gemma_q4_rotoff_vs_roton_S1"]
+    assert sum(re.match(r"  \w+: (ok|not run|error), ", line) is not None
+               for line in out.splitlines()) == 11
+    assert "f16 rotation check" in out and (tmp_path / "analysis/posthoc/summary.json").is_file()
+    # a side run with the wrong rotation: exit 1
+    write_job(results / "run_rot" / "phase14", grid("C3", Q4, ["S1"]), files)
+    assert main(["analyze-posthoc", "--results-dir", "results", "--out", "elsewhere"]) == 1
+    out = capsys.readouterr().out
+    assert "gemma_q4_rotoff_vs_f16_S1: error, " in out and "rotation mismatch" in out
+    assert (tmp_path / "elsewhere" / "comparisons.csv").is_file()

@@ -60,6 +60,9 @@ Commands, in the order docs/runbook.md uses them:
   bundle        memcliff_<run_id>.tar.gz of results/<run_id> and tasks/*/manifest.json
   analyze       at home: score results/<run_id> (+ --remeasure-run-id runs) against tasks/ and
                 write summary.json and CSV tables to analysis/<run_id>/ (memcliff/analysis.py)
+  analyze-posthoc  at home: the post-hoc comparisons of docs/posthoc_plan.md across run1,
+                run_post, run_rot and run_rep2 (memcliff/posthoc.py) into analysis/posthoc/;
+                one line per comparison; exit 1 if any has status "error" ("not run" is none)
 
 GPUs (design 12-A): check, gen-tasks, dry-run, copy-check, run, rerun-subset and
 placement-check (required there) take --gpus 0,1 (GPU numbers as nvidia-smi shows them).
@@ -1777,6 +1780,16 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_analyze_posthoc(args: argparse.Namespace) -> int:
+    from memcliff import posthoc   # pandas/scipy only for this command
+
+    out = Path(args.out)
+    summary = posthoc.analyze_posthoc(Path(args.results_dir), out)
+    for line in posthoc.report_lines(summary, out):
+        _say(line)
+    return 1 if posthoc.has_errors(summary) else 0
+
+
 def _refuse_relabelling(model_dir: Path, todo: Sequence[Scenario], model_id: str) -> None:
     """SetupError if gen-tasks would keep task files (the *.jsonl it does not rebuild) whose
     manifest names an older generator: the manifest it writes would call them current. A
@@ -2319,6 +2332,13 @@ def _parser() -> argparse.ArgumentParser:
                         "folder) units and memory curves are taken from it")
     a.add_argument("--out", default=None, help="output folder (default: analysis/<run-id>)")
     a.set_defaults(func=cmd_analyze)
+
+    ph = sub.add_parser("analyze-posthoc",
+                        help="the post-hoc comparisons of docs/posthoc_plan.md (at home)")
+    ph.add_argument("--results-dir", default="results", help="default: results")
+    ph.add_argument("--out", default="analysis/posthoc",
+                    help="output folder (default: analysis/posthoc)")
+    ph.set_defaults(func=cmd_analyze_posthoc)
     return p
 
 

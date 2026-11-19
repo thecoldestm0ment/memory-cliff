@@ -13,7 +13,7 @@ tags:
 - **시간**: 전체(8-1단계 배치 점검부터 12단계까지)의 계획은 72시간 안쪽이다. 핵심 단계(9단계), C1 메모리 곡선(10단계), 재현성 확인(11단계)은 80시간을 넘더라도 끝까지 돌린다. **80시간 상한은 추가 단계(12단계)만 자른다.** 순서: 핵심 단계(9단계) → 메모리 곡선(10단계)·재현성 확인(11단계) → 남은 시간만큼 추가 단계(12단계). 쌍 B가 쌍 A보다 먼저 끝나므로, 메모리 곡선과 한 장 재현성은 쌍 A가 단계 1을 도는 동안 쌍 B의 남는 시간에 GPU 2·3에서 돈다.
 - 명령은 모두 **저장소 폴더**(`~/memory-cliff`)에서, **conda 환경을 켠 셸**에서 실행한다 (1단계 끝의 "셸 설정 줄"). 아래 `$`는 셸 프롬프트다.
 - 서버에서는 **코드를 고치지 않는다.** 고칠 것이 생기면 결과를 집으로 보내고, 집에서 고친 코드를 `git pull`로 받는다.
-- 오래 걸리는 명령(1·3·5·8·9·10·11·12단계)은 접속이 끊겨도 계속 돌도록 `tmux` 안에서 실행한다 (9단계에 쓰는 법). tmux가 없으면 `nohup ... &`를 쓴다 (9단계 예시).
+- 오래 걸리는 명령(1·3·5·8·9·10·11·12·14단계)은 접속이 끊겨도 계속 돌도록 `tmux` 안에서 실행한다 (9단계에 쓰는 법). tmux가 없으면 `nohup ... &`를 쓴다 (9단계 예시).
 - **8단계에서 반드시 멈춘다.** dry-run·copy-check·배치 점검 결과를 집으로 보내고, 집에서 다시 계산한 일정을 받은 뒤 9단계로 간다. 11단계 뒤에도 멈추고, 집에서 추가 단계의 목록을 받은 뒤 12단계로 간다. 그 밖에 아래에서 "멈춘다"고 한 곳에서도 멈추고 결과를 집으로 보낸다.
 
 ---
@@ -508,6 +508,91 @@ PS> scp cpsgpu:~/memory-cliff/memcliff_run1.tar.gz .
 PS> Get-FileHash memcliff_run1.tar.gz -Algorithm SHA256
 ```
 서버에서 나온 sha256과 같은지 본다. 서버의 `results/`, `tasks/`, 모델은 분석이 끝날 때까지 지우지 않는다.
+
+---
+
+## 14단계: 사후 탐색 (docs/posthoc_plan.md)
+등록된 실험(run1)이 끝난 뒤, 집에서 "진행"을 받으면 한다. 결과를 보고 추가한 **탐색 실험**이다. run1에는 아무것도 쓰지 않고, 새 `--run-id` 세 개에 쓴다. 1차는 단계 10~14를 두 쌍으로 돌린다.
+
+| 단계 | 내용 | 시도 수 | 쌍 | run-id | 회전 |
+| --- | --- | --- | --- | --- | --- |
+| 11 | C3 Gemma q4_0-f16 → f16-q4_0 × S1 | 400 | A | `run_post` | 켬 |
+| 10 | C3 Gemma q8_0-q8_0 × S1 | 200 | A | `run_post` | 켬 |
+| 13 | C1 Llama q4_0-q4_0 × S1·S2·S3·S3c | 800 | B | `run_rot` | **끔** |
+| 14 | C3 Gemma q4_0-q4_0 × S1 | 200 | B | `run_rot` | **끔** |
+| 12 | C3 Gemma f16-f16 → q4_0-q4_0 × S1, 새 과제 `tasks_rep2` | 400 | B | `run_rep2` | 켬 |
+
+- 회전: llama.cpp는 양자화 KV에 회전을 기본으로 쓴다. 환경 변수 `LLAMA_ATTN_ROT_DISABLE=1`이면 끈다. `run`은 단계 13·14를 이 변수가 `1`일 때만, 그 밖의 단계는 변수가 없을 때(또는 `0`)만 시작한다. 맞지 않으면 그 단계를 시작하지 않고(요약 줄 `did not run: ...`) 다음 단계로 간다. 변수를 고친 뒤 같은 명령을 다시 실행한다.
+- 이 변수는 **창 B에서만, 단계 13·14와 그 dry-run 동안만** 켠다. 창 A와 셸 설정 파일(`~/.bashrc` 등)에는 넣지 않는다.
+- 사후 단계를 `--run-id` 없이(run1로) 돌리면 `phase N is a post-hoc phase (docs/posthoc_plan.md): run it under its own --run-id, not run1`로 시작하지 않는다.
+
+**준비** (셸 설정 줄(1단계 끝)을 친 셸에서):
+```bash
+$ git pull                              # Username과 Password(토큰)를 다시 묻는다
+$ python -m pytest -q
+$ git log -1 --oneline                  # 집에서 알려 준 커밋
+```
+
+**재확인 과제 만들기** (두 창을 시작하기 전에. 새 과제 폴더 `tasks_rep2`, 원래 `tasks/`는 그대로 둔다):
+```bash
+$ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261209 --doc-shift 1 --tasks-dir tasks_rep2 --gpus 0,1
+```
+- 출력 줄 `tasks_rep2/gemma3-12b-q4km/S1.jsonl: 200 tasks, sha256 <앞 16자리>, ...`의 값이 아래 집 값과 같아야 한다. 다르면 멈추고 출력과 `tasks_rep2/gemma3-12b-q4km/manifest.json`을 집으로 보낸다.
+
+  | 모델 | 과제 폴더 | 시나리오 | sha256 앞 16자리 |
+  | --- | --- | --- | --- |
+  | `gemma3-12b-q4km` | `tasks_rep2` | S1 | `<집 값>` |
+
+- `--tasks-dir tasks_rep2`를 빠뜨리면 `tasks/gemma3-12b-q4km was built with seed 20261208, doc_shift 0; use another --tasks-dir`로 거부된다 (원래 과제는 바뀌지 않는다).
+
+**두 쌍 동시에** (9단계처럼 tmux 창 둘, 창마다 셸 설정 줄부터).
+
+**창 A** (쌍 A, 회전 켬):
+```bash
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
+$ python -m memcliff run --phases 11,10 --gpus 0,1 --port 8090 --run-id run_post 2>&1 | tee -ai results/console_post_A.log
+```
+
+**창 B** (쌍 B, 회전 끔으로 dry-run과 단계 13·14):
+```bash
+$ export LLAMA_ATTN_ROT_DISABLE=1
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=1 이어야 한다
+$ python -m memcliff dry-run --gpus 2,3 --port 8091 --run-id run_rot
+$ python -m memcliff run --phases 13,14 --gpus 2,3 --port 8091 --run-id run_rot 2>&1 | tee -ai results/console_rot_B.log
+```
+- dry-run은 C1의 6조건을 회전 끈 채 돈다 → `results/run_rot/dry_run/`. 요약표는 6단계와 같아야 한다 (`status ok`, `ctx 131072`). 집에서 f16-f16 출력을 run1의 dry-run과 비교한다 (회전은 양자화 KV에만 쓰이므로 같아야 한다).
+- `--port 8091`: 창 A가 8090을 쓴다 (dry-run의 기본 포트도 8090).
+
+창 B의 `run`이 끝나면(단계별 요약 줄 확인 뒤) **같은 창에서 회전을 다시 켜고** 단계 12:
+```bash
+$ unset LLAMA_ATTN_ROT_DISABLE
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
+$ python -m memcliff run --phases 12 --gpus 2,3 --port 8091 --run-id run_rep2 --tasks-dir tasks_rep2 2>&1 | tee -ai results/console_rep2_B.log
+```
+
+- 시간 어림: 쌍 A 약 10시간, 쌍 B 약 9시간(단계 13·14) + 6.6시간(단계 12).
+- 확인은 9단계와 같다: 단계별 요약 줄이 모두 `ok`, 요약표의 `status`가 모두 `ok`, `ctx`가 모두 `131072`, `oom_lengths`가 `-`, `STOP: kv_mismatch` 없음. 멈추기·이어서 하기(같은 명령 다시)도 9단계와 같다.
+
+**끝나면 묶어서 집으로** (결과 폴더마다):
+```bash
+$ python -m memcliff bundle --run-id run_post
+$ python -m memcliff bundle --run-id run_rot
+$ python -m memcliff bundle --run-id run_rep2
+```
+- `memcliff_run_post.tar.gz`, `memcliff_run_rot.tar.gz`, `memcliff_run_rep2.tar.gz`가 생기고 각각 `sha256 <값>`이 나온다.
+- `--tasks-dir tasks_rep2`는 붙이지 않는다. 묶음 안에서는 과제 폴더 이름이 늘 `tasks/`라서, 붙이면 원래 과제의 manifest와 이름이 겹친다. `tasks_rep2`는 집에서 같은 `gen-tasks` 명령으로 다시 만든다 (위의 sha256이 같으면 같은 과제).
+- 콘솔 로그(`results/console_*.log`)는 결과 폴더 밖이라 묶음에 들어가지 않는다. 문제가 있었으면 따로 가져간다.
+
+집 Windows PowerShell에서:
+```powershell
+PS> scp cpsgpu:~/memory-cliff/memcliff_run_post.tar.gz .
+PS> scp cpsgpu:~/memory-cliff/memcliff_run_rot.tar.gz .
+PS> scp cpsgpu:~/memory-cliff/memcliff_run_rep2.tar.gz .
+PS> Get-FileHash memcliff_run_*.tar.gz -Algorithm SHA256
+```
+서버에서 나온 sha256과 같은지 본다. 집에서는 `python -m memcliff analyze-posthoc`로 비교한다.
+
+2차(S7 다중 키, 단계 15·16)는 Task 27 뒤에 이 단계에 이어 적는다.
 
 ---
 
