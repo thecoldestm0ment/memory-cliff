@@ -21,6 +21,9 @@ the method of the registered confirmatory tests:
   not "ok" counted as p = 1, so the family never shrinks; the secondary ones are described
   without correction (no holm_p). The summary is "interim" while a primary comparison is
   not "ok" or has fewer pairs than the design (n_pairs < n_expected).
+- n_matched_distractor (described, not tested): the valid trials that answered a distractor
+  value (scoring.matched_distractor, S4 and S7; 0 elsewhere), per side in summary.json and
+  per length in success_by_length.csv.
 
 Status of a comparison: "not run" while a side has no result folder or no trial of its
 condition (the trial counts are reported); "error" when a side cannot be read, ran with
@@ -80,7 +83,10 @@ TEST_FIELDS = ("paired_by", "n_expected", "n_pairs", "n_slots", "n_dropped", "dr
 COMPARISON_COLS = ("id", "family", "status", "detail", "cond_a", "cond_b", "rotation_a",
                    "rotation_b", "n_trials_a", "n_valid_a", "n_trials_b", "n_valid_b",
                    *TEST_FIELDS, "holm_p")
-LENGTH_COLS = ("run_id", "job", "combo", "kv", "scenario", "length", "k", "n", "rate")
+LENGTH_COLS = ("run_id", "job", "combo", "kv", "scenario", "length", "k", "n", "rate",
+               "n_matched_distractor")
+# scenarios with distractor values (scoring.matched_distractor); counted as 0 elsewhere
+DISTRACTOR_SCENARIOS = ("S4", "S7")
 # columns of the two sides' trials that run_comparison reads
 PAIR_COLS = ("run_id", "job", *TRIAL_COLS, "correct", "ctx", "reduced_ctx")
 
@@ -357,11 +363,21 @@ def _cond(side: Side) -> dict:
             "scenario": side.scenarios}
 
 
+def _matched_distractor(df: pd.DataFrame) -> pd.Series:
+    """Per trial: answered a distractor value (scoring.matched_distractor; S4 and S7 only)."""
+    return df["scenario"].isin(DISTRACTOR_SCENARIOS) & df["matched_distractor"].astype(bool)
+
+
 def _side_info(side: Side, data: _SideData) -> dict:
+    """n_matched_distractor: valid trials of the side's condition that answered a distractor
+    value (0 without trials, and for scenarios other than S4 and S7)."""
+    n_matched = (int(_matched_distractor(data.df).sum())
+                 if data.df is not None and len(data.df) else 0)
     return {"run_id": side.run_id, "job": side.job, "combo": side.combo, "kv": side.kv,
             "scenarios": list(side.scenarios), "tasks_dir": side.tasks_dir,
             "rotation_needed": side.rotation, "rotation": data.rotation, "status": data.status,
             "detail": data.detail, "n_trials": data.n_trials, "n_valid": data.n_valid,
+            "n_matched_distractor": n_matched,
             **{k: (data.meta or {}).get(k) for k in IDENTITY_KEYS}, "source": MEASURED}
 
 
@@ -516,12 +532,19 @@ def _repo() -> dict:
 
 
 def _length_table(reader: _Reader, comparisons: Sequence[PosthocComparison]) -> pd.DataFrame:
-    """Success rate per length of each side read without problem (analysis.success_table)."""
+    """Success rate per length of each side read without problem (analysis.success_table),
+    with n_matched_distractor: the trials of that length that answered a distractor value
+    (S4 and S7; 0 for the other scenarios)."""
+    keys = ["combo", "kv", "scenario", "length"]
     frames = []
     for side in dict.fromkeys(s for cmp in comparisons for s in (cmp.a, cmp.b)):
         data = reader.side(side)
         if data.status == OK and len(data.df):
             t = success_table(data.df)
+            matched = (data.df.assign(n_matched_distractor=_matched_distractor(data.df))
+                       .groupby(keys, sort=True)["n_matched_distractor"].sum()
+                       .astype(int).reset_index())
+            t = t.merge(matched, on=keys, how="left", validate="one_to_one")
             frames.append(t.assign(run_id=side.run_id, job=side.job)[list(LENGTH_COLS)])
     if not frames:
         return pd.DataFrame(columns=list(LENGTH_COLS))
@@ -609,7 +632,11 @@ def analyze_posthoc(results_dir: Path, out_dir: Path,
                         f"{', '.join(IDENTITY_KEYS)} (job_meta.json; side_a, side_b)",
             "task_files": "sides from different runs or task folders must have used the same "
                           "task file of each scenario (sha256 in job_meta.json, else the "
-                          "manifest)"},
+                          "manifest)",
+            "n_matched_distractor": "valid trials of a side's condition (side_a, side_b; per "
+                                    "length in success_by_length.csv) whose wrong answer is a "
+                                    "distractor value (S4, S7; 0 for other scenarios); "
+                                    "descriptive, not tested"},
         "parameters": {"alpha": ALPHA, "bootstrap_reps": BOOTSTRAP_REPS, "bootstrap_seed": SEED},
         "holm": {"family": PRIMARY, "alpha": ALPHA, "n_tests": len(primary),
                  "ids": [r["id"] for r in primary],

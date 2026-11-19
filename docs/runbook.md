@@ -604,7 +604,65 @@ PS> Get-FileHash memcliff_run_*.tar.gz -Algorithm SHA256
 ```
 서버에서 나온 sha256과 같은지 본다. 집에서는 `python -m memcliff analyze-posthoc`로 비교한다.
 
-2차(S7 다중 키, 단계 15·16)는 Task 27 뒤에 이 단계에 이어 적는다.
+### 2차 (S7, 단계 15·16)
+1차의 두 창이 모두 끝나고(묶음을 집으로 보낸 뒤) 집에서 "진행"을 받으면 한다. S7 다중 키(목표 바늘 1개 + 방해 바늘 7개)를 두 창에서 동시에 돌린다. 결과는 1차와 같은 `run_post`에 단계 15·16 폴더로 더해진다. **두 창 모두 회전 켬.**
+
+| 단계 | 내용 | 시도 수 | 창 | run-id | 회전 |
+| --- | --- | --- | --- | --- | --- |
+| 16 | C3 Gemma f16-f16 → q4_0-q4_0 × S7 | 400 | A | `run_post` | 켬 |
+| 15 | C1 Llama f16-f16 → q4_0-q4_0 × S7 | 400 | B | `run_post` | 켬 |
+
+**명령은 한 줄씩 붙여 넣는다** (여러 줄을 한꺼번에 붙여 넣으면 `git pull`이 토큰을 묻는 동안 뒤의 줄이 그 입력으로 먹힌다).
+
+**준비** (셸 설정 줄(1단계 끝)을 친 셸에서):
+```bash
+$ git pull                              # Username과 Password(토큰)를 다시 묻는다
+$ python -m pytest -q
+$ git log -1 --oneline                  # 집에서 알려 준 커밋
+```
+
+**S7 과제 만들기** (두 창을 시작하기 전에, 어떤 `run`도 돌거나 이어지고 있지 않을 때):
+```bash
+$ python -m memcliff gen-tasks --model-id llama31-8b-q4km --scenarios S7 --gpus 0,1
+$ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S7 --gpus 0,1
+```
+- 원래 `tasks/`에 `S7.jsonl`만 더하고, 다른 시나리오 파일은 그대로 둔다. `manifest.json`은 그 자리에서 다시 쓰이므로, 1차가 다 끝난 뒤, 단계 15·16을 시작하기 전에만 돌린다.
+- `gen-tasks`는 `--scenarios` 없이 돌리지 않는다. `tasks_rep2`(`--tasks-dir tasks_rep2`)에는 2차에서 절대 돌리지 않는다.
+- 출력 줄 `tasks/<모델>/S7.jsonl: 200 tasks, sha256 <앞 16자리>, ...`의 값이 아래 집 값과 같아야 한다. 다르면 멈추고 출력과 `tasks/<모델>/manifest.json`을 집으로 보낸다.
+
+  | 모델 | 과제 폴더 | 시나리오 | sha256 앞 16자리 |
+  | --- | --- | --- | --- |
+  | `llama31-8b-q4km` | `tasks` | S7 | `<집 값 Llama S7>` |
+  | `gemma3-12b-q4km` | `tasks` | S7 | `<집 값 Gemma S7>` |
+
+**두 창 동시에** (tmux 창 둘, 창마다 셸 설정 줄부터). 1차에서 창 B는 `LLAMA_ATTN_ROT_DISABLE`를 켰었다. 두 창 모두 `echo`로 변수가 없는지 먼저 본다. `rot=unset`이 아니면 `unset LLAMA_ATTN_ROT_DISABLE`를 치고 다시 본다.
+
+**창 A** (Gemma, 약 6.6시간):
+```bash
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
+$ python -m memcliff run --phases 16 --gpus 0,1 --port 8090 --run-id run_post 2>&1 | tee -ai results/console_post2_A.log
+```
+
+**창 B** (Llama, 약 2.8시간):
+```bash
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
+$ python -m memcliff run --phases 15 --gpus 2,3 --port 8091 --run-id run_post 2>&1 | tee -ai results/console_post2_B.log
+```
+
+- 확인은 9단계와 같다: 단계별 요약 줄이 모두 `ok`, 요약표의 `status`가 모두 `ok`, `ctx`가 모두 `131072`, `oom_lengths`가 `-`, `STOP: kv_mismatch` 없음. 멈추기·이어서 하기(같은 명령 다시)도 9단계와 같다.
+
+**두 창이 모두 끝나면 묶어서 집으로**:
+```bash
+$ python -m memcliff bundle --run-id run_post
+```
+- `memcliff_run_post.tar.gz`를 새로 쓴다(1차 묶음을 덮어쓴다. 단계 10·11 폴더도 다시 들어간다). `sha256 <값>`이 나온다.
+
+집 Windows PowerShell에서:
+```powershell
+PS> scp cpsgpu:~/memory-cliff/memcliff_run_post.tar.gz .
+PS> Get-FileHash memcliff_run_post.tar.gz -Algorithm SHA256
+```
+서버에서 나온 sha256과 같은지 본다. 집에서는 `python -m memcliff analyze-posthoc`로 비교한다.
 
 ---
 

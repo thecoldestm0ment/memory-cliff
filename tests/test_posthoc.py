@@ -4,16 +4,17 @@ from __future__ import annotations
 import csv
 import json
 import re
+import shlex
 from pathlib import Path
 
 import pytest
 
-from memcliff import posthoc
+from memcliff import cli, posthoc
 from memcliff.analysis import AnalysisError, holm, sign_flip_p, slot_bootstrap_ci
 from memcliff.cli import main
 from memcliff.config import (
     COMBOS, DEPTHS, LENGTHS, PHASES, REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_TASKS_DIR,
-    REPS, Scenario, trial_key,
+    REPS, SEED, Scenario, trial_key,
 )
 from memcliff.posthoc import (
     ERROR, NOT_RUN, OK, POSTHOC_COMPARISONS, PosthocComparison, Side, analyze_posthoc,
@@ -179,7 +180,8 @@ def test_pairs_and_discordant_counts(world, tmp_path):
     with open(out / "success_by_length.csv") as f:
         lengths = list(csv.DictReader(f))
     assert list(lengths[0]) == ["run_id", "job", "combo", "kv", "scenario", "length", "k", "n",
-                                "rate"]
+                                "rate", "n_matched_distractor"]
+    assert {x["n_matched_distractor"] for x in lengths} == {"0"}       # S1: no distractors
     by_key = {(x["run_id"], x["job"], x["kv"], x["length"]): x for x in lengths}
     assert len(by_key) == 16                       # two conditions x 8 lengths
     assert (by_key[("run1", "phase9", F16, "2048")]["k"], by_key[("run1", "phase9", F16, "2048")]["n"]) == ("20", "25")
@@ -543,9 +545,20 @@ def test_f16_rotation_check_needs_started_dry_runs_of_one_server_and_gpu(tmp_pat
 
 
 # ---------------------------------------------------------------- runbook step 14
-def test_runbook_step_14():
+BATCH_2 = "\n### 2차 (S7, 단계 15·16)"
+
+
+def _runbook_step_14() -> tuple[str, str]:
+    """(batch 1, batch 2) of runbook step 14."""
     runbook = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
     step = runbook.split("\n## 14단계: 사후 탐색 (docs/posthoc_plan.md)", 1)[1].split("\n## ", 1)[0]
+    assert step.count(BATCH_2) == 1
+    first, second = step.split(BATCH_2)
+    return first, second
+
+
+def test_runbook_step_14():
+    step = _runbook_step_14()[0]
     for needed in (
             "gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261209 --doc-shift 1 "
             "--tasks-dir tasks_rep2 --gpus 0,1",
@@ -557,7 +570,7 @@ def test_runbook_step_14():
             "run --phases 12 --gpus 2,3 --port 8091 --run-id run_rep2 --tasks-dir tasks_rep2 "
             "2>&1 | tee -ai results/console_rep2_B.log",
             "bundle --run-id run_post", "bundle --run-id run_rot", "bundle --run-id run_rep2",
-            'echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"', "Task 27"):
+            'echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"'):
         assert needed in step, needed
     # the home value of tasks_rep2 (gemma3-12b-q4km S1, seed 20261209, doc_shift 1, built at
     # home with the real tokenizer), the only hash of the step
@@ -587,6 +600,127 @@ def test_runbook_step_14():
                    " runs on the default task set, but ", ": pass --tasks-dir ",
                    ": use the default --tasks-dir "):
         assert quoted in step and quoted in cli_source, quoted
+
+
+def test_runbook_step_14_batch_2():
+    step = _runbook_step_14()[1]
+    commands = [line[len("$ python -m memcliff "):].split(" 2>&1")[0]
+                for line in step.splitlines() if line.startswith("$ python -m memcliff ")]
+    assert commands == [
+        "gen-tasks --model-id llama31-8b-q4km --scenarios S7 --gpus 0,1",
+        "gen-tasks --model-id gemma3-12b-q4km --scenarios S7 --gpus 0,1",
+        "run --phases 16 --gpus 0,1 --port 8090 --run-id run_post",
+        "run --phases 15 --gpus 2,3 --port 8091 --run-id run_post",
+        "bundle --run-id run_post"]
+    # each command parses with the real options
+    parsed = [cli._parser().parse_args(shlex.split(c)) for c in commands]
+    for args, model in zip(parsed[:2], ("llama31-8b-q4km", "gemma3-12b-q4km")):
+        assert (args.command, args.model_id, args.scenarios, args.gpus) == (
+            "gen-tasks", model, cli._scenario_list("S7"), cli._gpu_list("0,1"))
+        assert (args.tasks_dir, args.seed, args.doc_shift, args.force) == (
+            "tasks", SEED, 0, False)
+    for args, phase, gpus, port in ((parsed[2], 16, "0,1", 8090), (parsed[3], 15, "2,3", 8091)):
+        assert (args.command, args.phases, args.gpus, args.port, args.run_id, args.tasks_dir) == (
+            "run", cli._phase_list(str(phase)), cli._gpu_list(gpus), port, "run_post", "tasks")
+    assert (parsed[4].command, parsed[4].run_id, parsed[4].tasks_dir) == (
+        "bundle", "run_post", "tasks")
+    # phase 16 is Gemma (C3), 15 Llama (C1), both S7 with f16-f16 and q4_0-q4_0
+    phases = {p.number: p for p in PHASES}
+    assert (phases[15].combo_id, phases[16].combo_id) == ("C1", "C3")
+    assert phases[15].scenarios == phases[16].scenarios == (Scenario.S7,)
+    # window A runs Gemma (phase 16), window B Llama (phase 15), times from the brief
+    window_a = step.split("**창 A**", 1)[1].split("**창 B**", 1)[0]
+    window_b = step.split("**창 B**", 1)[1].split("**두 창이 모두 끝나면", 1)[0]
+    assert "Gemma, 약 6.6시간" in window_a and "run --phases 16 " in window_a
+    assert "Llama, 약 2.8시간" in window_b and "run --phases 15 " in window_b
+    # rotation on in both windows, checked with echo in each
+    rot = '$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다'
+    assert rot in window_a.splitlines() and rot in window_b.splitlines()
+    assert "export LLAMA_ATTN_ROT_DISABLE" not in step
+    for window in (window_a, window_b):
+        assert window.index(rot) < window.index("$ python -m memcliff run")
+    # order: pull, pytest, the two gen-tasks, then the windows, then bundle
+    marks = ("$ git pull", "$ python -m pytest -q", "gen-tasks --model-id llama31",
+             "gen-tasks --model-id gemma3", "**창 A**", "**창 B**", "bundle --run-id run_post")
+    assert [step.index(m) for m in marks] == sorted(step.index(m) for m in marks)
+    # the home values stay placeholders until the home check
+    assert "| `llama31-8b-q4km` | `tasks` | S7 | `<집 값 Llama S7>` |" in step
+    assert "| `gemma3-12b-q4km` | `tasks` | S7 | `<집 값 Gemma S7>` |" in step
+    assert not re.findall(r"`[0-9a-f]{16}`", step)
+    # notes: one line at a time; gen-tasks never without --scenarios, never on tasks_rep2;
+    # gen-tasks only while no run starts or resumes (manifest.json is rewritten in place)
+    assert "**명령은 한 줄씩 붙여 넣는다**" in step
+    assert "`gen-tasks`는 `--scenarios` 없이 돌리지 않는다" in step
+    assert "`tasks_rep2`(`--tasks-dir tasks_rep2`)에는 2차에서 절대 돌리지 않는다" in step
+    assert "어떤 `run`도 돌거나 이어지고 있지 않을 때" in step
+    assert "`manifest.json`은 그 자리에서 다시 쓰이므로" in step
+    assert "Task 27" not in step
+
+
+# ---------------------------------------------------------------- distractor counts
+def write_s7_tasks(tasks_dir: Path, files: dict[str, dict[str, str]]) -> None:
+    """S7 task files (answer S7_ANSWER, distractors S7_DISTRACTORS) added to the C1 and C3
+    task folders and their manifests (and `files`)."""
+    for combo in ("C1", "C3"):
+        model = MODEL[combo]
+        tasks = [Task(task_key(model, Scenario.S7, n, d, r), model, Scenario.S7, n, d, r,
+                      "prompt", n, S7_ANSWER, S7_DISTRACTORS) for n, d, r in CELLS]
+        files[model]["S7.jsonl"] = write_tasks(tasks, tasks_dir / model / "S7.jsonl")
+        (tasks_dir / model / "manifest.json").write_text(json.dumps(files[model], sort_keys=True))
+
+
+S7_ANSWER = "4817305"
+S7_DISTRACTORS = ("9021337", "1234560", "3300112", "5550123", "6061234", "7072345", "8083456")
+
+
+def s7_grid(combo: str, kv: str, output) -> list[dict]:
+    """grid() for S7, the output of each cell from output(n, d, r)."""
+    rows = grid(combo, kv, ["S2"])
+    model = MODEL[combo]
+    for row in rows:
+        n, d, r = row["length"], row["depth_idx"], row["rep"]
+        row.update(trial=trial_key(combo, kv, Scenario.S7, n, d, r), scenario="S7",
+                   task_key=task_key(model, Scenario.S7, n, d, r), output=output(n, d, r))
+    return rows
+
+
+def test_distractor_counts_per_length_and_side(world, tmp_path):
+    results, files = world
+    write_s7_tasks(tmp_path / "tasks", files)
+    first = LENGTHS[0]
+
+    # q4: at the longest length, reps 0-1 answer a distractor (10), rep 2 another wrong value
+    # (5, not counted); at the first length, depth 0 rep 0 answers a distractor (1)
+    def q4(n, d, r):
+        if n == LENGTHS[-1]:
+            return {0: S7_DISTRACTORS[0], 1: S7_DISTRACTORS[d], 2: "1111111"}.get(r, S7_ANSWER)
+        return S7_DISTRACTORS[6] if (n, d, r) == (first, 0, 0) else S7_ANSWER
+    write_job(results / "run_post" / "phase16",
+              s7_grid("C3", F16, lambda n, d, r: S7_ANSWER) + s7_grid("C3", Q4, q4), files)
+    write_job(results / "run1" / "phase9",
+              grid("C3", F16, ["S1"], wrong=lambda sc, n, d, r: n == first and d == 0), files)
+    s = run(tmp_path)
+    r = BY_ID(s)["gemma_q4_vs_f16_S7"]
+    assert r["status"] == OK and (r["n_pairs"], r["c"], r["b"]) == (200, 16, 0)
+    assert (r["side_a"]["n_matched_distractor"], r["side_b"]["n_matched_distractor"]) == (11, 0)
+    # S1 (no distractors) counts 0 even with wrong answers; sides not run count 0
+    assert BY_ID(s)["gemma_q4_rotoff_vs_f16_S1"]["side_b"]["n_matched_distractor"] == 0
+    assert BY_ID(s)["llama_q4_vs_f16_S7"]["side_a"]["n_matched_distractor"] == 0
+    assert "n_matched_distractor" in s["method"]
+    saved = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert BY_ID(saved)["gemma_q4_vs_f16_S7"]["side_a"]["n_matched_distractor"] == 11
+
+    with open(tmp_path / "out" / "success_by_length.csv") as f:
+        lengths = list(csv.DictReader(f))
+    assert list(lengths[0])[-1] == "n_matched_distractor"
+    by_key = {(x["job"], x["kv"], x["scenario"], int(x["length"])): x for x in lengths}
+    assert len(by_key) == 24                     # three conditions x 8 lengths
+    q4_counts = {n: int(by_key[("phase16", Q4, "S7", n)]["n_matched_distractor"])
+                 for n in LENGTHS}
+    assert q4_counts == {n: 10 if n == LENGTHS[-1] else 1 if n == first else 0 for n in LENGTHS}
+    assert by_key[("phase16", Q4, "S7", LENGTHS[-1])]["k"] == "10"     # 25 - 15 wrong
+    assert {x["n_matched_distractor"] for x in lengths if x["kv"] == F16} == {"0"}
+    assert by_key[("phase9", F16, "S1", first)]["k"] == "20"            # wrong, not counted
 
 
 # ---------------------------------------------------------------- command line
