@@ -1785,6 +1785,12 @@ def cmd_analyze(args: argparse.Namespace) -> int:
          + (f" ({where})" if where else ""))
     _say(f"H1 (descriptive): cliff in {every['n_with_cliff']} of {every['n_curves']} C1 curves "
          "of the core phases")
+    drops = summary["cliff_sensitivity"]
+    _say(f"cliff drop sensitivity (post hoc, descriptive; H1 is judged at "
+         f"{drops['registered_drop']:g}): "
+         + "; ".join(f"{b['drop']:g}: judged {b['h1_judged_n_with_cliff']} of "
+                     f"{b['h1_judged_n_measured']}, core {b['h1_all_n_with_cliff']} of "
+                     f"{b['h1_all_n_curves']}" for b in drops["by_drop"]))
     sens = summary["h3_sensitivity"]
     if sens["n_quads"]:
         agree = {True: "yes", False: "no", None: "- (registered H3 not evaluable)"}

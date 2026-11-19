@@ -842,6 +842,30 @@ def test_h1_all_counts_core_phase_curves_only():
         assert "core phases 1-3" in every["family"]
 
 
+def test_cliff_sensitivity_drops():
+    # post hoc (docs/posthoc_plan.md): cliffs found at drops 0.4, 0.5 and 0.6; H1 stays at 0.5
+    from memcliff.analysis import _curve_sections
+
+    def wrong(combo, kv, sc, n, d, r):
+        slot = d * REPS + r
+        # f16: 11 of 25 wrong from 32768 on (a fall of 0.44); q4: 16 of 25 from 65536 (0.64)
+        return (kv == F16 and n >= 32768 and slot < 11) or (kv == Q4 and n >= 65536 and slot < 16)
+
+    df = frame([("C1", F16, "S3"), ("C1", Q4, "S3")], wrong=wrong)
+    cs = _curve_sections(df, success_table(df), set())
+    sens = cs["cliff_sensitivity"]
+    assert sens["drops"] == [0.4, 0.5, 0.6] and sens["registered_drop"] == 0.5
+    assert sens["post_hoc"] is True and sens["exploratory"] is True
+    got = {b["drop"]: (b["h1_judged_n_with_cliff"], b["h1_all_n_with_cliff"], b["registered"])
+           for b in sens["by_drop"]}
+    assert got == {0.4: (2, 2, False), 0.5: (1, 1, True), 0.6: (1, 1, False)}
+    at_04 = sens["by_drop"][0]
+    assert at_04["h1_judged_where"] == ["f16-f16 16384 -> 32768", "q4_0-q4_0 32768 -> 65536"]
+    assert [(c["kv"], c["from_length"], c["to_length"]) for c in at_04["curves_with_cliff"]] == [
+        (F16, 16384, 32768), (Q4, 32768, 65536)]
+    assert cs["h1_judged"]["n_with_cliff"] == 1          # the registered judgement is unchanged
+
+
 # ---------------------------------------------------------------- memory
 def mp(kv, ctx, used, kv_mib=0.0, status="ok", combo="C1", idle=500, shared=None,
        long_status="ok"):
@@ -1710,6 +1734,13 @@ def test_h1_judged_on_s3_curves(full_run, tmp_path, capsys):
     assert "H1 (judged on C1 S3 f16-f16 and q4_0-q4_0): cliff in 1 of 2 measured" in printed
     assert "q4_0-q4_0 32768 -> 65536" in printed
     assert "cliff in 5 of 14 C1 curves of the core phases" in printed
+    sens = s["cliff_sensitivity"]
+    registered = [b for b in sens["by_drop"] if b["registered"]]
+    assert len(registered) == 1 and registered[0]["drop"] == 0.5
+    assert (registered[0]["h1_judged_n_with_cliff"], registered[0]["h1_all_n_with_cliff"]) == (1, 5)
+    assert list(s["parameters"]["cliff_sensitivity_drops"]) == [0.4, 0.5, 0.6]
+    assert "cliff drop sensitivity (post hoc, descriptive; H1 is judged at 0.5)" in printed
+    assert "0.5: judged 1 of 2, core 5 of 14" in printed
 
 
 def test_h7_no_threshold_verdict(full_run, tmp_path):

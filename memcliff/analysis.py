@@ -5,7 +5,8 @@ memcliff.scoring against the task files, and writes summary.json plus CSV tables
 success rates with Wilson intervals, reliable lengths (80/90/95 %, each with a slot
 bootstrap interval, reliable_lo / reliable_hi), cliffs (H1: judged on the curves H1_JUDGED,
 C1 S3 f16-f16 and q4_0-q4_0, and counted over the C1 curves of the core phases 1-3,
-H1_ALL_CURVES, so the count does not depend on which optional phases ran), onset lengths
+H1_ALL_CURVES, so the count does not depend on which optional phases ran; post hoc, the
+same counts at the drops CLIFF_SENSITIVITY_DROPS, H1 still judged at 0.5), onset lengths
 (per-length exact McNemar, with the Agresti-Min interval of each one-length difference), the three
 confirmatory tests (C1 H2/H3/H4, Holm, alpha 0.05), the H3 sensitivity analysis, the 8-bit
 equivalence rule, exploratory comparisons, failure shapes (H4: refusal + wrong_value against
@@ -114,6 +115,9 @@ Z95 = 1.96
 MAIN_THRESHOLD = 0.9
 THRESHOLDS = (0.8, 0.9, 0.95)
 CLIFF_DROP = 0.5
+# post hoc (docs/posthoc_plan.md, 2026-11-19, after the run1 results were seen): the cliff is
+# also reported at these drops; H1 stays judged at CLIFF_DROP
+CLIFF_SENSITIVITY_DROPS = (0.4, 0.5, 0.6)
 EVALUABLE_SHARE = 0.5            # a confirmatory test needs this share of its registered units
 BOOTSTRAP_REPS = 10_000          # slot bootstrap resamples (seed config.SEED)
 EQUIVALENCE_MARGIN = 0.05        # 8-bit: f16 - q8 interval below this -> equivalent (12-C)
@@ -1822,10 +1826,10 @@ def split_invariance(original: pd.DataFrame, single: pd.DataFrame) -> dict:
 
 
 # ---------------------------------------------------------------- whole run
-def _cliff_rows(curve_map: dict) -> list[dict]:
+def _cliff_rows(curve_map: dict, drop: float = CLIFF_DROP) -> list[dict]:
     rows = []
     for (combo, kv, sc), rates in curve_map.items():
-        cl = find_cliff(rates)
+        cl = find_cliff(rates, drop)
         row = {"combo": combo, "kv": kv, "scenario": sc, "cliff": cl is not None,
                "from_length": None, "to_length": None, "length_ratio": None, "rate_from": None,
                "rate_to": None, "drop": None,
@@ -1887,6 +1891,34 @@ def _h1_sections(cliffs: list[dict]) -> tuple[dict, dict]:
                         + ", ".join(H1_SCENARIOS) + "; optional phases not counted)"),
              "source": MEASURED, "exploratory": False}
     return judged, every
+
+
+def _cliff_sensitivity(curve_map: dict) -> dict:
+    """Post-hoc sensitivity of the cliff drop (docs/posthoc_plan.md, added 2026-11-19 after
+    the run1 results were seen): at each drop of CLIFF_SENSITIVITY_DROPS, the H1 counts
+    (h1_judged, h1_all) and the first cliff of every curve. H1 stays judged at CLIFF_DROP;
+    the other drops are described, not judged."""
+    by_drop = []
+    for drop in CLIFF_SENSITIVITY_DROPS:
+        rows = _cliff_rows(curve_map, drop)
+        judged, every = _h1_sections(rows)
+        by_drop.append({
+            "drop": drop, "registered": abs(drop - CLIFF_DROP) < _EPS,
+            "h1_judged_n_with_cliff": judged["n_with_cliff"],
+            "h1_judged_n_measured": judged["n_measured"],
+            "h1_judged_where": [f"{c['kv']} {c['from_length']} -> {c['to_length']}"
+                                for c in judged["curves"] if c["cliff"]],
+            "h1_all_n_with_cliff": every["n_with_cliff"], "h1_all_n_curves": every["n_curves"],
+            "h1_all_with_cliff": every["with_cliff"],
+            "curves_with_cliff": [{k: r[k] for k in ("combo", "kv", "scenario", "from_length",
+                                                     "to_length", "drop", "source", "exploratory")}
+                                  for r in rows if r["cliff"]],
+            "source": MEASURED, "exploratory": True})
+    return {"drops": list(CLIFF_SENSITIVITY_DROPS), "registered_drop": CLIFF_DROP,
+            "by_drop": by_drop, "post_hoc": True,
+            "added": "2026-11-19, after the run1 results were seen (docs/posthoc_plan.md)",
+            "note": "H1 is judged at the registered drop only; the other drops are described",
+            "source": MEASURED, "exploratory": True}
 
 
 def _h8_rows(details: dict, onset_of: dict) -> list[dict]:
@@ -1972,7 +2004,8 @@ def _curve_sections(df: pd.DataFrame, table: pd.DataFrame, oom: set) -> dict:
     onset_of = {(o["combo"], o["kv"], o["scenario"]): o["onset_length"] for o in onsets}
     return {"curve_map": curve_map, "details": details, "reliable_lengths": reliable,
             "reliable_ratios": ratios, "cliffs": cliffs, "h1_judged": h1_judged,
-            "h1_all": h1_all, "onset_lengths": onsets, "h8": _h8_rows(details, onset_of)}
+            "h1_all": h1_all, "cliff_sensitivity": _cliff_sensitivity(curve_map),
+            "onset_lengths": onsets, "h8": _h8_rows(details, onset_of)}
 
 
 def _failure_sections(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict], list[dict]]:
@@ -2142,6 +2175,7 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
         "parameters": {"alpha": ALPHA, "correction": "holm", "evaluable_share": EVALUABLE_SHARE,
                        "z": Z95, "thresholds": THRESHOLDS,
                        "main_threshold": MAIN_THRESHOLD, "cliff_drop": CLIFF_DROP,
+                       "cliff_sensitivity_drops": CLIFF_SENSITIVITY_DROPS,
                        "h1_judged_curves": [" ".join(c) for c in H1_JUDGED],
                        "equivalence_margin": EQUIVALENCE_MARGIN,
                        "h5_scenarios": H5_SCENARIOS, "h6_support_below": H6_SUPPORT_BELOW,
@@ -2205,6 +2239,7 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
         "reliable_lengths": cs["reliable_lengths"],
         "reliable_ratios": cs["reliable_ratios"],
         "cliffs": cs["cliffs"],
+        "cliff_sensitivity": cs["cliff_sensitivity"],
         "onset_lengths": cs["onset_lengths"],
         "fit_lengths": ms["fit_lengths"],
         "h5": ms["h5"],
