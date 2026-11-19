@@ -822,6 +822,27 @@ def test_job_meta_refuses_rebuilt_tasks(world, tmp_path):
         cli._run_one_condition(C1, KVSpec("q8_0", "q8_0"), again)
 
 
+def test_job_meta_resumes_after_another_scenario_is_added(world, tmp_path):
+    # gen-tasks --scenarios S7 (post-hoc phases 15-16) adds S7.jsonl and its manifest entry to
+    # a task folder whose phases have started: job_meta records the phase's own scenario
+    # files only, so a started phase still resumes, and its job_meta stays as it was
+    world()
+    tasks = _grid((S1,), (2048,), depths=(2,), reps=(0,))
+    model_dir = _write_task_files(tmp_path / "tasks", tasks)
+    job = _job(tmp_path, tasks)
+    job._tasks = None
+    assert cli._run_one_condition(C1, F16, job) == "ok"
+    meta = (job.out_dir / "job_meta.json").read_text()
+    write_tasks([_task(Scenario.S7, 2048, 2, 0)], model_dir / "S7.jsonl")
+    cli._write_manifest(model_dir)
+    assert set(json.loads((model_dir / "manifest.json").read_text())) == {
+        "S1.jsonl", "S7.jsonl", "generator"}
+    again = _job(tmp_path, tasks)
+    again._tasks = None
+    assert cli._run_one_condition(C1, KVSpec("q4_0", "q4_0"), again) == "ok"
+    assert (job.out_dir / "job_meta.json").read_text() == meta
+
+
 # ---------------------------------------------------------------- dry-run, rerun
 def _capture_conditions(monkeypatch):
     seen = []
@@ -946,7 +967,7 @@ def test_run_phase_numbers(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     seen = _capture_conditions(monkeypatch)
-    assert main(["run", "--phase", "15"]) == 2 and seen == []
+    assert main(["run", "--phase", "17"]) == 2 and seen == []
     assert "invalid choice" in capsys.readouterr().err
     assert main(["run", "--phase", "7"]) == 0        # design 12-D: C1 q8_0-q4_0 x S3
     assert [(c, kv) for c, kv, _, _ in seen] == [("C1", "q8_0-q4_0")]
@@ -955,13 +976,21 @@ def test_run_phase_numbers(monkeypatch, tmp_path, capsys):
     assert main(["run", "--phase", "10", "--run-id", "run_post"]) == 0
     assert [(c, kv) for c, kv, _, _ in seen[1:]] == [("C3", "q8_0-q8_0")]
     assert seen[1][3].out_dir == Path("results") / "run_post" / "phase10"
+    # S7 (post-hoc 5): phase 15 on C1, phase 16 on C3, f16-f16 and q4_0-q4_0, run_post
+    assert main(["run", "--phase", "15", "--run-id", "run_post"]) == 0
+    assert main(["run", "--phase", "16", "--run-id", "run_post"]) == 0
+    assert [(c, kv) for c, kv, _, _ in seen[2:]] == [
+        ("C1", "f16-f16"), ("C1", "q4_0-q4_0"), ("C3", "f16-f16"), ("C3", "q4_0-q4_0")]
+    assert {j.out_dir for _, _, _, j in seen[2:]} == {
+        Path("results") / "run_post" / "phase15", Path("results") / "run_post" / "phase16"}
+    assert all(j.scenarios == (Scenario.S7,) for _, _, _, j in seen[2:])
 
 
 def test_posthoc_phase_refused_under_run1(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     seen = _capture_conditions(monkeypatch)
-    for n in (10, 11, 12):
+    for n in (10, 11, 12, 15, 16):
         assert main(["run", "--phase", str(n)]) == 2         # --run-id defaults to run1
         assert (f"error: phase {n} is a post-hoc phase (docs/posthoc_plan.md): run it under "
                 "its own --run-id, not run1") in capsys.readouterr().err
@@ -1333,6 +1362,25 @@ def test_gen_tasks_passes_seed_and_doc_shift_to_build_tasks(gen_env, monkeypatch
     assert len(seen) == 2
 
 
+def test_gen_tasks_s7_adds_only_its_file(gen_env):
+    # post-hoc phases 15-16: gen-tasks --scenarios S7 into a task folder in use adds S7.jsonl
+    # and its manifest entry; the other task files and manifest entries stay byte for byte
+    w, args, model_dir = gen_env
+    small = args + ["--lengths", "2048", "--reps", "1"]
+    assert main(small + ["--scenarios", "S1,S2"]) == 0
+    before = {p.name: p.read_bytes() for p in model_dir.glob("*.jsonl")}
+    manifest = json.loads((model_dir / "manifest.json").read_text())
+    assert main(small + ["--scenarios", "S7"]) == 0
+    assert {p.name: p.read_bytes() for p in model_dir.glob("*.jsonl")
+            if p.name != "S7.jsonl"} == before
+    sha = hashlib.sha256((model_dir / "S7.jsonl").read_bytes()).hexdigest()
+    assert json.loads((model_dir / "manifest.json").read_text()) == {**manifest,
+                                                                       "S7.jsonl": sha}
+    s7 = read_tasks(model_dir / "S7.jsonl")
+    assert len(s7) == 5 and all(t.scenario is Scenario.S7 and len(t.distractors) == 7
+                                for t in s7)
+
+
 def test_gen_tasks_s6_needs_log_file(gen_env, tmp_path, capsys):
     w, args, _ = gen_env
     rc = main(args + ["--lengths", "2048", "--reps", "1", "--logs", str(tmp_path / "none.log")])
@@ -1344,9 +1392,11 @@ def test_gen_tasks_always_builds_s1(gen_env, monkeypatch):
     # builds S1 besides the scenarios of the model's phases (design 12-D: C2 runs only S3).
     # S4 is in no phase since design 12-C: gen-tasks no longer builds it
     assert cli.MEMORY_LONG_SCENARIO == S1
-    assert cli._model_scenarios("llama31-8b-q4km") == (S1, S2, S3, S3C, Scenario.S6)
+    # (S7: post-hoc phases 15 on C1 and 16 on C3)
+    assert cli._model_scenarios("llama31-8b-q4km") == (S1, S2, S3, S3C, Scenario.S6,
+                                                       Scenario.S7)
     assert cli._model_scenarios("llama31-8b-q8") == (S1, S3)
-    assert cli._model_scenarios("gemma3-12b-q4km") == (S1, S2, S3)
+    assert cli._model_scenarios("gemma3-12b-q4km") == (S1, S2, S3, Scenario.S7)
     # also for a model none of whose phases runs S1 (here: only phase 3 of C3, S3)
     with monkeypatch.context() as m:
         m.setattr(cli, "PHASES", tuple(p for p in cli.PHASES if p.number == 4))
@@ -3090,7 +3140,7 @@ def test_run_phase_and_phases_exclusive(monkeypatch, tmp_path, capsys):
     assert "not allowed with argument" in capsys.readouterr().err
     assert main(["run"]) == 2
     assert "one of the arguments --phase --phases is required" in capsys.readouterr().err
-    for bad in ("1,1", "15", "0,2", "2,,3", "two", ""):
+    for bad in ("1,1", "17", "0,2", "2,,3", "two", ""):
         assert main(["run", "--phases", bad]) == 2
         assert "--phases" in capsys.readouterr().err
     assert seen == [] and not (tmp_path / "results").exists()

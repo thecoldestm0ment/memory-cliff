@@ -5,11 +5,12 @@ import pytest
 import memcliff.special_docs as special_docs
 import memcliff.tasks as tasks_mod
 from conftest import WhitespaceTokenizer
-from memcliff.config import DEPTHS, REPS, Scenario
+from memcliff.config import DEPTHS, REPLICATION_SEED, REPS, SEED, Scenario
 from memcliff.haystack import slot_start
+from memcliff.needles import _S2_AREAS, _S2_ROOMS, make_needle
 from memcliff.special_docs import (
-    build_log_document, build_lookalike_document, make_log_needle, make_lookalike_needle,
-    scan_log,
+    build_log_document, build_lookalike_document, build_multikey_document, make_log_needle,
+    make_lookalike_needle, multikey_depths, multikey_distractors, scan_log,
 )
 from memcliff.tasks import build_tasks, make_prompt
 
@@ -85,6 +86,73 @@ def test_lookalike_deterministic(essays, tok):
     a = build_lookalike_document(essays, t, 2048, 0.5, 4, tok)
     b = build_lookalike_document(essays, t, 2048, 0.5, 4, WhitespaceTokenizer())
     assert a == b
+
+
+# ------------------------------------------------------------------ S7
+# distractor grid points k (of k/7, k = 0..7) for each target depth: all but the point
+# nearest the target (0.5 lies halfway between 3/7 and 4/7: the smaller k, 3)
+_S7_GRID = {0.0: (1, 2, 3, 4, 5, 6, 7), 0.25: (0, 1, 3, 4, 5, 6, 7),
+            0.5: (0, 1, 2, 4, 5, 6, 7), 0.75: (0, 1, 2, 3, 4, 6, 7),
+            1.0: (0, 1, 2, 3, 4, 5, 6)}
+_S7_SENTENCE = re.compile(r"The access code for the (.+?) is (\d{7})\.")
+
+
+def test_multikey_depths_per_target_depth():
+    assert {d: multikey_depths(d) for d in DEPTHS} == {
+        d: tuple(k / 7 for k in ks) for d, ks in _S7_GRID.items()}
+
+
+@pytest.mark.parametrize("seed", [SEED, REPLICATION_SEED])
+def test_multikey_keys_and_values(seed):
+    places = {f"{a} {r}" for a in _S2_AREAS for r in _S2_ROOMS}
+    for d, r in _SLOTS:
+        target = make_needle(Scenario.S7, d, r, seed=seed)
+        inserts, values = multikey_distractors(target, DEPTHS[d], seed)
+        assert len(inserts) == len(values) == 7
+        pairs = [_S7_SENTENCE.fullmatch(sent).groups() for sent, _ in inserts]
+        keys = [k for k, _ in pairs]
+        # the target's sentence format; the 8 keys are different places
+        assert _S7_SENTENCE.fullmatch(target.sentence).groups() == (target.key, target.value)
+        assert set(keys) <= places and len(set(keys) | {target.key}) == 8
+        # 7 different values, none the target's or starting with its first 3 digits
+        assert [v for _, v in pairs] == list(values) and len(set(values)) == 7
+        assert target.value not in values
+        assert all(v[:3] != target.value[:3] for v in values)
+        assert [depth for _, depth in inserts] == list(multikey_depths(DEPTHS[d]))
+
+
+def test_multikey_deterministic(essays, tok):
+    target = make_needle(Scenario.S7, 3, 4)
+    a = multikey_distractors(target, DEPTHS[3])
+    assert multikey_distractors(make_needle(Scenario.S7, 3, 4), DEPTHS[3]) == a
+    other = make_needle(Scenario.S7, 3, 4, seed=REPLICATION_SEED)
+    assert multikey_distractors(other, DEPTHS[3], REPLICATION_SEED)[1] != a[1]
+    doc = build_multikey_document(essays, target, 2048, DEPTHS[3], 4, tok)
+    assert build_multikey_document(essays, target, 2048, DEPTHS[3], 4,
+                                   WhitespaceTokenizer()) == doc
+
+
+@pytest.mark.parametrize("d", range(len(DEPTHS)))
+def test_multikey_document_has_the_eight_sentences_once_in_order(essays, tok, d):
+    target = make_needle(Scenario.S7, d, 1)
+    depth = DEPTHS[d]
+    inserts, values = multikey_distractors(target, depth)
+    doc, got = build_multikey_document(essays, target, 2048, depth, 2, tok)
+    assert got == values
+    placed = sorted([(depth, target.sentence)] + [(dd, sent) for sent, dd in inserts])
+    assert doc.count("The access code for the ") == 8
+    assert all(doc.count(sent) == 1 for _, sent in placed)
+    at = [doc.index(sent) for _, sent in placed]
+    assert at == sorted(at)                        # in depth order through the document
+    # each at the sentence boundary nearest its depth of the filler
+    sentences = [sent for _, sent in placed]
+    filler = len(doc.split()) - sum(len(sent.split()) for sent in sentences)
+    for (dd, sent), i in zip(placed, at):
+        before = doc[:i]
+        before_words = len(before.split()) - sum(len(x.split()) for x in sentences
+                                                 if x in before)
+        assert abs(before_words / filler - dd) < 0.02, (dd, sent)
+    assert abs(len(tok.tokenize(doc)) - 2048) <= 16
 
 
 # ------------------------------------------------------------------ S6
@@ -288,3 +356,52 @@ def test_build_tasks_scans_log_once(monkeypatch, essays, tok, log_lines):
 def test_build_tasks_s6_requires_log_lines(essays, tok):
     with pytest.raises(ValueError):
         build_tasks("m", (Scenario.S6,), essays, tok, **SHORT)
+
+
+def test_build_tasks_s7(essays, tok):
+    ts = build_tasks("m", (Scenario.S7,), essays, tok, lengths=(512, 1024, 2048), reps=REPS)
+    assert len(ts) == 3 * len(DEPTHS) * REPS
+    by_slot = {}
+    for t in ts:
+        target = make_needle(Scenario.S7, t.depth_idx, t.rep)
+        _, values = multikey_distractors(target, DEPTHS[t.depth_idx])
+        assert t.key == f"m|S7|{t.length}|{t.depth_idx}|{t.rep}" and t.scenario is Scenario.S7
+        assert t.answer == target.value and t.distractors == values
+        assert t.prompt.count(target.sentence) == 1
+        assert t.prompt.count("The access code for the ") == 8
+        assert t.prompt.endswith(f"\n\n{target.question} Answer with the exact value only.</user>")
+        assert abs(t.prompt_tokens - t.length) <= 16
+        assert t.prompt_tokens == len(tok.tokenize(t.prompt))
+        by_slot.setdefault((t.depth_idx, t.rep), set()).add(t.distractors)
+    # a slot has the same target and distractors at every length
+    assert len(by_slot) == 25 and all(len(v) == 1 for v in by_slot.values())
+
+
+def test_build_tasks_s7_uses_public_builder(monkeypatch, essays, tok):
+    calls = _spy(monkeypatch, "build_multikey_document")
+    ts = build_tasks("m", (Scenario.S7,), essays, tok, lengths=(1024,), reps=1)
+    for t in ts:
+        target = make_needle(Scenario.S7, t.depth_idx, t.rep)
+        body, (doc, distractors) = [c for c in calls if target.sentence in c[1][0]][-1]
+        assert t.prompt == make_prompt(doc, target.question, tok)
+        assert t.distractors == distractors
+        start = slot_start(t.depth_idx, t.rep, len(essays))
+        assert build_multikey_document(essays, target, body, DEPTHS[t.depth_idx], start,
+                                       tok) == (doc, distractors)
+
+
+def test_build_tasks_s7_seed_and_doc_shift(tok):
+    # as for S1-S4: the seed reaches the target and the distractors, and the document of
+    # slot (d, r) starts at essay (slot_start + doc_shift) % number of essays
+    essays = [f"Essay {i} opens here. " + "It has a few ordinary words in it. " * 20
+              for i in range(49)]
+    for seed, shift in ((SEED, 0), (REPLICATION_SEED, 1)):
+        ts = build_tasks("m", (Scenario.S7,), essays, tok, lengths=(2048,), reps=REPS,
+                         seed=seed, doc_shift=shift)
+        for t in ts:
+            target = make_needle(Scenario.S7, t.depth_idx, t.rep, seed=seed)
+            assert t.answer == target.value
+            assert t.distractors == multikey_distractors(target, DEPTHS[t.depth_idx], seed)[1]
+        first = {(t.depth_idx, t.rep): int(re.search(r"Essay (\d+) opens here",
+                                                     t.prompt).group(1)) for t in ts}
+        assert first == {(d, r): (slot_start(d, r, 49) + shift) % 49 for d, r in _SLOTS}

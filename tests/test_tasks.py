@@ -135,8 +135,13 @@ def test_task_is_frozen():
 REP2_SEED, REP2_SHIFT = REPLICATION_SEED, REPLICATION_DOC_SHIFT
 
 
-def _all_scenario_bytes(essays, log_lines, **kw) -> bytes:
-    ts = build_tasks("m", tuple(Scenario), essays, ChunkTokenizer(), lengths=(512, 1024),
+# the scenarios that existed when the sha256 below was pinned (Task 25); S7 came later
+PINNED_SCENARIOS = (Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S3C, Scenario.S4,
+                    Scenario.S6)
+
+
+def _all_scenario_bytes(essays, log_lines, scenarios=PINNED_SCENARIOS, **kw) -> bytes:
+    ts = build_tasks("m", scenarios, essays, ChunkTokenizer(), lengths=(512, 1024),
                      reps=5, log_lines=log_lines, **kw)
     return "".join(_to_json(t) + "\n" for t in ts).encode("utf-8")
 
@@ -148,6 +153,18 @@ def test_default_tasks_bytes_pinned(essays, log_lines):
     assert hashlib.sha256(data).hexdigest() == (
         "31b300bfb54d6cd980cf91ae83b7e0666845f9e1b0ac3f335a9029168b646f06")
     assert _all_scenario_bytes(essays, log_lines, seed=SEED, doc_shift=0) == data
+
+
+def test_s7_leaves_the_other_scenarios_unchanged(essays, log_lines):
+    # S7 (post-hoc) adds tasks of its own: built together with every other scenario, the
+    # S1-S6 tasks are still the pinned bytes, and the S7 tasks come last
+    assert tuple(Scenario)[:len(PINNED_SCENARIOS)] == PINNED_SCENARIOS
+    assert tuple(Scenario)[len(PINNED_SCENARIOS):] == (Scenario.S7,)
+    every = _all_scenario_bytes(essays, log_lines, scenarios=tuple(Scenario))
+    pinned = _all_scenario_bytes(essays, log_lines)
+    assert every.startswith(pinned)
+    s7 = every[len(pinned):].decode("utf-8").splitlines()
+    assert len(s7) == 2 * 25 and all('"scenario": "S7"' in line for line in s7)
 
 
 def test_seed_changes_every_needle(essays, tok):

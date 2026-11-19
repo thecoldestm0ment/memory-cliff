@@ -1,12 +1,16 @@
-"""Special documents: S4 look-alike distractors and S6 system logs.
+"""Special documents: S4 look-alike distractors, S7 multi-key distractors and S6 system logs.
 
 S4 hides one "The access code for server-NNNN is DDDDDDD." sentence among many
 sentences of the identical format (one per 256 body tokens, at least 4) spread
-evenly through essay filler. S6 hides one sshd "Accepted publickey" line in a
-public system log; the answer is the client IP address. Both builders take the first
-source to read, `start` (S4: essay index, S6: non-blank log line); build_tasks passes
-`haystack.slot_start(depth_idx, rep, number of sources)`, so the 25 slots read different
-parts of the essays or of the log, each slot the same part at every length.
+evenly through essay filler. S7 (multi-key, post-hoc) hides the S2-format target
+"The access code for the <area> <room> is DDDDDDD." (needles.make_needle(Scenario.S7,
+...)) in essay filler at its depth, and 7 sentences of the same format (other places,
+unlike values) at the grid points k/7 (k = 0..7) other than the one nearest it. S6 hides
+one sshd "Accepted publickey" line in a public system log; the answer is the client IP
+address. The builders take the first source to read, `start` (S4, S7: essay index, S6:
+non-blank log line); build_tasks passes `haystack.slot_start(depth_idx, rep, number of
+sources)` (plus doc_shift for essays), so the 25 slots read different parts of the essays
+or of the log, each slot the same part at every length.
 
 Like `needles.py`, all randomness comes from string-seeded `random.Random`, and
 target keys/values are distinct across the 25 (depth_idx, rep) slots.
@@ -14,13 +18,15 @@ target keys/values are distinct across the 25 (depth_idx, rep) slots.
 from __future__ import annotations
 
 import ipaddress
+import itertools
 import random
 import re
 from dataclasses import dataclass
+from fractions import Fraction
 
 from memcliff.config import DEPTHS, REPS, SEED, Scenario
 from memcliff.haystack import Haystack, Insert
-from memcliff.needles import Needle, _rng, _slot
+from memcliff.needles import _S2_AREAS, _S2_ROOMS, Needle, _rng, _slot
 from memcliff.tokenizer import Tokenizer
 
 _N_SLOTS = len(DEPTHS) * REPS
@@ -75,6 +81,60 @@ def build_lookalike_document(essays: list[str], target: Needle, body_tokens: int
     (keeps its token-count cache); `essays` is then not re-read."""
     hay = hay if hay is not None else Haystack(essays, tok)
     inserts, values = lookalike_distractors(target, body_tokens, seed)
+    doc, _ = hay.build(target.sentence, body_tokens, depth, start, extra=inserts)
+    return doc, values
+
+
+# ---------------------------------------------------------------- S7
+MULTIKEY_DISTRACTORS = 7                   # S7 distractor sentences per document
+MULTIKEY_GRID = MULTIKEY_DISTRACTORS + 1   # grid points k / 7 (k = 0..7) of the body
+MULTIKEY_PREFIX = 3                        # leading digits no distractor shares with the target
+
+
+def _multikey_sentence(key: str, value: str) -> str:
+    """The S2 sentence format (needles.make_needle), which the S7 target also has."""
+    return f"The access code for the {key} is {value}."
+
+
+def multikey_depths(depth: float) -> tuple[float, ...]:
+    """Depths of the S7 distractors when the target is at `depth`: the grid points k/7
+    (k = 0..7) except the one nearest `depth` (the smaller k on a tie, compared exactly),
+    ascending."""
+    last = MULTIKEY_GRID - 1
+    near = min(range(MULTIKEY_GRID), key=lambda k: (abs(Fraction(depth) * last - k), k))
+    return tuple(k / last for k in range(MULTIKEY_GRID) if k != near)
+
+
+def multikey_distractors(target: Needle, depth: float,
+                         seed: int = SEED) -> tuple[list[Insert], tuple[str, ...]]:
+    """(inserts, values): MULTIKEY_DISTRACTORS sentences of the target's (S2) format at
+    multikey_depths(depth), in that order, and their values in the same order. Keys are
+    "<area> <room>" places other than the target's and each other's; values are 7-digit
+    numbers different from each other, none starting with the target value's first
+    MULTIKEY_PREFIX digits (unlike S4, the values do not look alike). Drawn from the seed and
+    the target alone, so a slot has the same distractors at every length."""
+    rng = random.Random(f"{seed}|{Scenario.S7.value}|distractors|{target.key}|{target.value}")
+    places = [" ".join(p) for p in itertools.product(_S2_AREAS, _S2_ROOMS)]
+    keys = rng.sample([p for p in places if p != target.key], MULTIKEY_DISTRACTORS)
+    values: list[str] = []
+    while len(values) < MULTIKEY_DISTRACTORS:
+        v = str(rng.randrange(_CODE_RANGE.start, _CODE_RANGE.stop))
+        if v[:MULTIKEY_PREFIX] != target.value[:MULTIKEY_PREFIX] and v not in values:
+            values.append(v)
+    inserts = [(_multikey_sentence(k, v), d)
+               for k, v, d in zip(keys, values, multikey_depths(depth))]
+    return inserts, tuple(values)
+
+
+def build_multikey_document(essays: list[str], target: Needle, body_tokens: int,
+                            depth: float, start: int, tok: Tokenizer, seed: int = SEED,
+                            hay: Haystack | None = None) -> tuple[str, tuple[str, ...]]:
+    """Essay filler of about `body_tokens` from essay `start` (cycling) with the S7 target
+    sentence at `depth` and its distractors (multikey_distractors) at the other grid points,
+    each at the sentence boundary nearest its depth, as any needle. Returns (document,
+    distractor values in document order). `hay` as in build_lookalike_document."""
+    hay = hay if hay is not None else Haystack(essays, tok)
+    inserts, values = multikey_distractors(target, depth, seed)
     doc, _ = hay.build(target.sentence, body_tokens, depth, start, extra=inserts)
     return doc, values
 

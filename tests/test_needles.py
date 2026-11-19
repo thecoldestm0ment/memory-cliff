@@ -3,8 +3,8 @@ import re
 import pytest
 
 from conftest import WhitespaceTokenizer
-from memcliff.config import Scenario
-from memcliff.needles import Needle, make_needle, make_phrase_needle
+from memcliff.config import REPLICATION_SEED, Scenario
+from memcliff.needles import _S2_AREAS, _S2_ROOMS, Needle, make_needle, make_phrase_needle
 
 SLOTS = [(d, r) for d in range(5) for r in range(5)]
 
@@ -68,7 +68,7 @@ def test_seed_changes_needles():
     assert make_needle(Scenario.S3, 0, 0, seed=1) != make_needle(Scenario.S3, 0, 0, seed=2)
 
 
-@pytest.mark.parametrize("scenario", [Scenario.S1, Scenario.S2, Scenario.S3])
+@pytest.mark.parametrize("scenario", [Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S7])
 def test_values_and_keys_distinct_and_no_leaks(scenario):
     needles = [make_needle(scenario, d, r) for d, r in SLOTS]
     assert len({n.value for n in needles}) == 25
@@ -163,3 +163,20 @@ def test_phrase_with_subword_tokenizer(target):
 def test_phrase_impossible_target_raises():
     with pytest.raises(ValueError):
         make_phrase_needle(1, WhitespaceTokenizer(), 0, 0)
+
+
+# ---------------------------------------------------------------- S7 target
+@pytest.mark.parametrize("seed", [None, REPLICATION_SEED])
+def test_s7_target_has_the_s2_format_and_its_own_values(seed):
+    # S7's target is an S2 needle drawn under Scenario.S7: same sentence, question, key pool
+    # and 7-digit values, but another value than the S2 needle of the same slot
+    kw = {} if seed is None else {"seed": seed}
+    places = {f"{a} {r}" for a in _S2_AREAS for r in _S2_ROOMS}
+    for d, r in SLOTS:
+        n, s2 = make_needle(Scenario.S7, d, r, **kw), make_needle(Scenario.S2, d, r, **kw)
+        assert n.scenario is Scenario.S7 and n.key in places
+        assert re.fullmatch(r"[1-9][0-9]{6}", n.value)
+        assert n.sentence == f"The access code for the {n.key} is {n.value}."
+        assert n.question == f"What is the access code for the {n.key}?"
+        assert n.value != s2.value
+        assert make_needle(Scenario.S7, d, r, **kw) == n

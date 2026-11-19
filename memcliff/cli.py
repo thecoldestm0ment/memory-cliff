@@ -11,13 +11,15 @@ Commands, in the order docs/runbook.md uses them:
   gen-tasks     tasks/<model_id>/<scenario>.jsonl + manifest.json (file -> sha256, and
                 "generator": tasks.TASKS_GENERATOR), built with the model's own tokenizer
                 through a short-lived llama-server: the scenarios of the model's phases and
-                S1, the memory curve's long request (C1: S1 S2 S3 S3c S6, C2: S1 S3, C3: S1
-                S2 S3). Every command that reads task files refuses those of an older
-                generator; gen-tasks rebuilds them with --force (and will not keep them under
-                a new manifest without it). --seed N --doc-shift M build a replication task
-                set (other needles, essays started M sources later) in its own --tasks-dir;
-                the manifest then records "seed" and "doc_shift", and gen-tasks refuses to
-                mix them with files built otherwise (even with --force)
+                S1, the memory curve's long request (C1: S1 S2 S3 S3c S6 S7, C2: S1 S3, C3:
+                S1 S2 S3 S7; S7 for post-hoc phases 15-16; existing files are kept, so
+                --scenarios S7 adds S7.jsonl and its manifest entry only). Every command that
+                reads task files refuses those of an older generator; gen-tasks rebuilds them
+                with --force (and will not keep them under a new manifest without it).
+                --seed N --doc-shift M build a replication task set (other needles, essays
+                started M sources later) in its own --tasks-dir; the manifest then records
+                "seed" and "doc_shift", and gen-tasks refuses to mix them with files built
+                otherwise (even with --force)
   dry-run       --combo C1 (default) | C2 | C3: that combo's model and phase KV conditions,
                 the model's tasks among S1-S3 (C2: S1, S3), lengths 2048/8192, depth 0.5,
                 rep 0 (C1: 36 trials, C3: 12, C2: 8) into dry_run (C1) or dry_run_<combo>;
@@ -30,7 +32,7 @@ Commands, in the order docs/runbook.md uses them:
                 --phase N, a phase with every trial recorded skipped as "already complete",
                 one that ends not ok or cannot start followed by the next (Ctrl-C / SIGTERM
                 stop the list), one summary line per phase at the end. Refuses unless
-                docs/preregistration.md is committed and unchanged. Post-hoc phases 10-14
+                docs/preregistration.md is committed and unchanged. Post-hoc phases 10-16
                 (docs/posthoc_plan.md) never run under run1; 13-14 need
                 LLAMA_ATTN_ROT_DISABLE=1, every other phase needs it unset (or 0); 12 runs
                 only on the replication task set (--tasks-dir tasks_rep2: manifest seed
@@ -2322,7 +2324,7 @@ def _parser() -> argparse.ArgumentParser:
     which = r.add_mutually_exclusive_group(required=True)
     which.add_argument("--phase", type=int, choices=[ph.number for ph in PHASES],
                        help="one phase of config.PHASES (design 12-D: 1-3 core, 4-9 "
-                            "optional tiers; 10-14 post-hoc, docs/posthoc_plan.md)")
+                            "optional tiers; 10-16 post-hoc, docs/posthoc_plan.md)")
     which.add_argument("--phases", type=_phase_list, default=None, metavar="LIST",
                        help="phases in the order to run them, comma-separated, e.g. 2,3: each "
                             "runs as with --phase N; a phase already complete is skipped, one "

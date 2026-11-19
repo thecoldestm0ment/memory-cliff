@@ -33,8 +33,7 @@ folders ran with a different llama-server, build or model (job_meta.json
 llama_server_version, build_options, model), when sides from different runs or task folders
 used different task files (the sha256 of each scenario's file, from each side's
 job_meta.json, else its manifest), or when no trial pairs; else "ok". Comparisons name job
-folders only: their phase numbers are not looked up in config.PHASES (phases 15 and 16
-come later).
+folders only: their phase numbers are not looked up in config.PHASES.
 
 f16_rotation_check: llama.cpp b12342 rotates quantized KV only, so f16-f16 should answer the
 same with rotation off. It matches the C1 f16-f16 answers of run_rot/dry_run (rotation off)

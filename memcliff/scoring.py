@@ -16,7 +16,7 @@ Normalization
 Per scenario
     S1  correct iff normalize(output) contains normalize(answer). No value is
         extracted; ``char_match`` is None.
-    S2, S4  first, digit groups joined by single separators are collapsed:
+    S2, S4, S7  first, digit groups joined by single separators are collapsed:
         every maximal match of ``\\d{1,4}([, -]\\d{2,4})+`` that is not
         adjacent to another digit (each separator is exactly one ",", space
         or "-") and whose digits total 5-9 is replaced by its digits alone
@@ -39,7 +39,7 @@ Per scenario
 
 char_match (only when a value was extracted; None otherwise and always for S1;
 1.0 whenever the answer is correct)
-    S2, S3, S4, S6: max(0, 1 - levenshtein(extracted, answer) / len(answer)),
+    S2, S3, S4, S6, S7: max(0, 1 - levenshtein(extracted, answer) / len(answer)),
         case-insensitive; levenshtein = unit-cost insert/delete/substitute
         edit distance over characters.
     S3c: LCS(answer words, output words) / number of answer words, where LCS
@@ -52,12 +52,13 @@ Failure shape
     nothing extracted -> "refusal".
     S1 (no extraction): "refusal" if normalize(output) is empty or contains a
         REFUSAL_PATTERNS entry, else "wrong_value".
-    For S2/S3/S4/S6 refusal patterns are not consulted: a value is graded if
+    For S2/S3/S4/S6/S7 refusal patterns are not consulted: a value is graded if
     present, otherwise the outcome is "refusal".
 
 matched_distractor
-    S4 only: True iff the answer is not correct and the extracted value equals
-    one of the task's distractor values. False for every other scenario.
+    S4 and S7 (S7: post-hoc, added after the registered run): True iff the answer
+    is not correct and the extracted value equals one of the task's distractor
+    values. False for every other scenario.
 """
 from __future__ import annotations
 
@@ -181,7 +182,7 @@ def _extract_hex(output: str) -> str | None:
 
 
 def _extract(scenario: Scenario, output: str) -> str | None:
-    if scenario in (Scenario.S2, Scenario.S4):
+    if scenario in (Scenario.S2, Scenario.S4, Scenario.S7):
         return _extract_number(output)
     if scenario is Scenario.S3:
         return _extract_hex(output)
@@ -232,5 +233,6 @@ def score(scenario: Scenario, answer: str, output: str,
     if extracted == ans:
         return Score(True, "correct", extracted, 1.0, False)
     cm = max(0.0, 1 - levenshtein(extracted, ans) / len(ans))
-    distractor = scenario is Scenario.S4 and extracted in {d.lower() for d in distractors}
+    distractor = (scenario in (Scenario.S4, Scenario.S7)
+                  and extracted in {d.lower() for d in distractors})
     return Score(False, _shape(cm), extracted, cm, distractor)

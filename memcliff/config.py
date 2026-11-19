@@ -12,6 +12,7 @@ class Scenario(str, Enum):
     S3C = "S3c"  # length-matched phrase (control for S3)
     S4 = "S4"    # look-alike distractors (no phase runs it since design 12-C; tasks code kept)
     S6 = "S6"    # log document
+    S7 = "S7"    # multi-key: the S2 needle among 7 distractors of its format (post-hoc 5)
 
 
 @dataclass(frozen=True)
@@ -104,10 +105,12 @@ PHASES: tuple[Phase, ...] = (
     Phase(12, "C3", F16_Q4_KVS, (Scenario.S1,)),       # post-hoc 4, run_rep2 (tasks_rep2)
     Phase(13, "C1", Q4_KVS, _S1_S3C),                  # post-hoc 3, run_rot (rotation off)
     Phase(14, "C3", Q4_KVS, (Scenario.S1,)),           # post-hoc 3, run_rot (rotation off)
+    Phase(15, "C1", F16_Q4_KVS, (Scenario.S7,)),       # post-hoc 5, run_post
+    Phase(16, "C3", F16_Q4_KVS, (Scenario.S7,)),       # post-hoc 5, run_post
 )
 CORE_PHASES: tuple[int, ...] = (1, 2, 3)
 REGISTERED_PHASES: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9)
-POSTHOC_PHASES: tuple[int, ...] = (10, 11, 12, 13, 14)
+POSTHOC_PHASES: tuple[int, ...] = (10, 11, 12, 13, 14, 15, 16)
 ROTATION_OFF_PHASES: tuple[int, ...] = (13, 14)
 REGISTERED_RUN_ID = "run1"
 ROTATION_OFF_VAR = "LLAMA_ATTN_ROT_DISABLE"

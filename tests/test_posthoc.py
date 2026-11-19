@@ -12,8 +12,8 @@ from memcliff import posthoc
 from memcliff.analysis import AnalysisError, holm, sign_flip_p, slot_bootstrap_ci
 from memcliff.cli import main
 from memcliff.config import (
-    COMBOS, DEPTHS, LENGTHS, REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_TASKS_DIR, REPS,
-    Scenario, trial_key,
+    COMBOS, DEPTHS, LENGTHS, PHASES, REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_TASKS_DIR,
+    REPS, Scenario, trial_key,
 )
 from memcliff.posthoc import (
     ERROR, NOT_RUN, OK, POSTHOC_COMPARISONS, PosthocComparison, Side, analyze_posthoc,
@@ -113,8 +113,18 @@ def test_comparisons_are_the_plan_table():
     assert [(c.id, c.family, c.a, c.b) for c in POSTHOC_COMPARISONS] == expected
     assert [c.family for c in POSTHOC_COMPARISONS].count("primary") == 9
     assert len({c.id for c in POSTHOC_COMPARISONS}) == 11
-    # job folder names only: phases 15 and 16 (S7) are not in config.PHASES yet
+    # job folder names only (not looked up in config.PHASES); the S7 sides name phases 15
+    # and 16 as config.PHASES defines them (Task 27): combo, KV condition and scenario
     assert {c.a.job for c in POSTHOC_COMPARISONS} >= {"phase15", "phase16"}
+    phases = {f"phase{p.number}": p for p in PHASES}
+    s7_sides = [side for c in POSTHOC_COMPARISONS for side in (c.a, c.b)
+                if side.job in ("phase15", "phase16")]
+    assert len(s7_sides) == 4
+    for side in s7_sides:
+        ph = phases[side.job]
+        assert (side.run_id, side.combo, side.scenarios) == (
+            "run_post", ph.combo_id, tuple(sc.value for sc in ph.scenarios))
+        assert side.kv in {kv.label for kv in ph.kvs}
 
 
 def test_side_and_comparison_reject_bad_values():

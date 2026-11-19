@@ -23,6 +23,7 @@ from memcliff.config import (
 )
 
 S1, S2, S3, S3C, S6 = Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S3C, Scenario.S6
+S7 = Scenario.S7
 
 
 def _rows():
@@ -49,6 +50,8 @@ def test_phases_follow_12d_priority():
         (12, "C3", ["f16-f16", "q4_0-q4_0"], (S1,)),
         (13, "C1", ["q4_0-q4_0"], (S1, S2, S3, S3C)),
         (14, "C3", ["q4_0-q4_0"], (S1,)),
+        (15, "C1", ["f16-f16", "q4_0-q4_0"], (S7,)),
+        (16, "C3", ["f16-f16", "q4_0-q4_0"], (S7,)),
     ]
     # 12-D does not run: S4 (12-C), 8-bit KV of C2 and C3, S1/S2 of C2
     assert all(Scenario.S4 not in p.scenarios for p in PHASES)
@@ -56,6 +59,9 @@ def test_phases_follow_12d_priority():
     assert all(kv.label != "q8_0-q8_0" for p in PHASES if p.combo_id != "C1"
                and p.number not in POSTHOC_PHASES for kv in p.kvs)
     assert {sc for p in PHASES if p.combo_id == "C2" for sc in p.scenarios} == {S3}
+    # S7 (multi-key) is post-hoc only: phases 15 and 16
+    assert [p.number for p in PHASES if S7 in p.scenarios] == [15, 16]
+    assert all(S7 not in p.scenarios for p in PHASES if p.number in REGISTERED_PHASES)
 
 
 def test_core_phases():
@@ -80,13 +86,16 @@ def test_trial_counts():
     assert [trials(p) for p in registered] == [1600, 800, 400, 400, 400, 400, 200, 800, 800]
     assert sum(trials(p) for p in PHASES if p.number in CORE_PHASES) == 2800
     assert sum(trials(p) for p in registered) == 5800
-    assert [trials(p) for p in posthoc] == [200, 400, 400, 800, 200]
-    assert sum(trials(p) for p in posthoc) == 2000
+    assert [trials(p) for p in posthoc] == [200, 400, 400, 800, 200, 400, 400]
+    assert sum(trials(p) for p in posthoc) == 2800
+    # S7: 8 lengths x 5 depths x 5 reps = 200 tasks per model, under 2 KV conditions
+    assert {p.number: trials(p) // len(p.kvs) for p in posthoc if S7 in p.scenarios} == {
+        15: 200, 16: 200}
 
 
 def test_registered_and_posthoc_phases_split_the_table():
     numbers = [p.number for p in PHASES]
-    assert REGISTERED_PHASES == tuple(range(1, 10)) and POSTHOC_PHASES == tuple(range(10, 15))
+    assert REGISTERED_PHASES == tuple(range(1, 10)) and POSTHOC_PHASES == tuple(range(10, 17))
     assert not set(REGISTERED_PHASES) & set(POSTHOC_PHASES)
     assert sorted(REGISTERED_PHASES + POSTHOC_PHASES) == sorted(numbers)
     assert set(ROTATION_OFF_PHASES) <= set(POSTHOC_PHASES) and ROTATION_OFF_PHASES == (13, 14)

@@ -128,6 +128,57 @@ def test_distractor_flag_false_for_other_scenarios():
     assert not s.matched_distractor
 
 
+@pytest.mark.parametrize("scenario, answer, output", [
+    (Scenario.S1, "smoked paprika", "white miso"),
+    (Scenario.S3, H, "0" * 32),
+    (Scenario.S3C, "the river runs", "the hill sleeps"),
+    (Scenario.S6, "192.0.2.7", "198.51.100.9"),
+])
+def test_distractor_flag_false_for_the_other_scenarios_with_a_listed_value(
+        scenario, answer, output):
+    # only S4 and S7 flag a distractor, even when the wrong output is in the list
+    s = score(scenario, answer, output, distractors=(output,))
+    assert not s.correct and not s.matched_distractor
+
+
+# --- S7 multi-key (post-hoc): S2 extraction, S4 distractor flag -----------
+
+S7_DISTRACTORS = ("8657671", "6499204", "4399517", "6693276", "7503203", "6278127", "4934532")
+
+
+def test_s7_correct():
+    s = score(Scenario.S7, "3734520", "The access code for the upper gatehouse is 3734520.",
+              distractors=S7_DISTRACTORS)
+    assert s == Score(True, "correct", "3734520", 1.0, False)
+
+
+def test_s7_answering_a_distractor_value():
+    s = score(Scenario.S7, "3734520", "6,693,276", distractors=S7_DISTRACTORS)
+    assert not s.correct and s.extracted == "6693276" and s.matched_distractor
+    assert s.failure == "wrong_value"
+
+
+def test_s7_other_wrong_value_is_not_a_distractor():
+    s = score(Scenario.S7, "3734520", "3734529", distractors=S7_DISTRACTORS)
+    assert not s.correct and not s.matched_distractor
+    assert s.failure == "partial" and s.char_match == pytest.approx(6 / 7)
+
+
+def test_s7_refusal():
+    s = score(Scenario.S7, "3734520", "The document does not mention the upper gatehouse.",
+              distractors=S7_DISTRACTORS)
+    assert s == Score(False, "refusal", None, None, False)
+
+
+@pytest.mark.parametrize("output", [
+    "4817305", "The code is 4,817,305.", "481-7305", "48173055", "Maybe 48173055 or 4817305",
+    "1111111 then 4817305", "4817999", "9999999", "no number here", "", "12345", "4817 305",
+])
+def test_s7_extraction_and_grade_equal_s2(output):
+    # without distractors S7 is graded exactly as S2
+    assert score(Scenario.S7, "4817305", output) == score(Scenario.S2, "4817305", output)
+
+
 # --- S3 hash extraction ------------------------------------------------
 
 def test_hash_40_char_run_falls_back_to_longest():

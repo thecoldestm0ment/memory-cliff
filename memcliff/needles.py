@@ -1,4 +1,4 @@
-"""Needle (hidden fact) generators for scenarios S1, S2, S3 and S3c.
+"""Needle (hidden fact) generators for scenarios S1, S2, S3 and S3c, and the S7 target.
 
 All randomness comes from `random.Random` seeded with a *string* built from
 (seed, scenario, depth_idx, rep), so results are identical across Python runs
@@ -7,6 +7,10 @@ All randomness comes from `random.Random` seeded with a *string* built from
 Keys (and S1 answers) are drawn from a per-scenario permutation indexed by the
 slot number `depth_idx * REPS + rep`, so the 25 slots of one scenario never share
 a key or an S1 answer.
+
+The S7 (multi-key) target is an S2 needle drawn under Scenario.S7: the same sentence,
+question and key/value rules, but other keys and values, since the scenario is part of
+every random string. Its distractors are made in `special_docs`.
 """
 from __future__ import annotations
 
@@ -126,7 +130,7 @@ def make_needle(scenario: Scenario, depth_idx: int, rep: int, seed: int = SEED) 
         return Needle(scenario, key, value,
                       f"The secret ingredient in {key} is {value}.",
                       f"What is the secret ingredient in {key}?")
-    if scenario is Scenario.S2:
+    if scenario in (Scenario.S2, Scenario.S7):   # S7: the S2 format, drawn under S7
         key = " ".join(_pick(list(itertools.product(_S2_AREAS, _S2_ROOMS)),
                              seed, scenario, "keys", slot))
         value = str(rng.randint(1_000_000, 9_999_999))
@@ -140,7 +144,7 @@ def make_needle(scenario: Scenario, depth_idx: int, rep: int, seed: int = SEED) 
         return Needle(scenario, key, value,
                       f"The checksum of {key} is {value}.",
                       f"What is the checksum of {key}?")
-    raise ValueError(f"make_needle supports S1, S2, S3 only, not {scenario.value}")
+    raise ValueError(f"make_needle supports S1, S2, S3, S7 only, not {scenario.value}")
 
 
 # ---------------------------------------------------------------- S3c phrase
