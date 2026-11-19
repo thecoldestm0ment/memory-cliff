@@ -12,7 +12,7 @@
 | 2 | Gemma(C3) K만 4비트(q4_0-f16)·V만 4비트(f16-q4_0) × S1 | 11 | `run_post` |
 | 3 | 회전 끈 4비트(q4_0-q4_0): Llama(C1) × S1·S2·S3·S3c (단계 13), Gemma(C3) × S1 (단계 14). `LLAMA_ATTN_ROT_DISABLE=1`로 돌린다 | 13, 14 | `run_rot` |
 | 4 | Gemma(C3) S1 재확인 (f16-f16, q4_0-q4_0), 새 과제 `tasks_rep2` (seed 20261209, doc_shift 1) | 12 | `run_rep2` |
-| 5 | S7 다중 키: Llama(C1)·Gemma(C3) × f16-f16·q4_0-q4_0 (다음 묶음, Task 27) | 15, 16 | `run_post` |
+| 5 | S7 다중 키: Llama(C1)·Gemma(C3) × f16-f16·q4_0-q4_0 (S7 코드 완료. 1차 뒤 2차로 돌린다, runbook 14단계) | 15, 16 | `run_post` |
 
 `memcliff run`은 단계 13·14를 `LLAMA_ATTN_ROT_DISABLE=1`일 때만, 그 밖의 모든 단계(등록 단계 포함)는 그 변수가 없거나 `0`일 때만 시작한다.
 
@@ -68,4 +68,4 @@ llama.cpp b12342는 하다마드 회전을 양자화 KV에만 적용한다(소�
 ## 서버 일정
 
 1. 1차: 단계 10~14 (두 쌍)
-2. 2차: 단계 15·16 (Task 27 뒤)
+2. 2차: 단계 15·16 (S7 코드 완료. 1차가 끝난 뒤 runbook 14단계 2차대로)

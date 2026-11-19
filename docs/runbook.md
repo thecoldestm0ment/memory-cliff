@@ -632,8 +632,8 @@ $ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S7 --gpus 
 
   | 모델 | 과제 폴더 | 시나리오 | sha256 앞 16자리 |
   | --- | --- | --- | --- |
-  | `llama31-8b-q4km` | `tasks` | S7 | `<집 값 Llama S7>` |
-  | `gemma3-12b-q4km` | `tasks` | S7 | `<집 값 Gemma S7>` |
+  | `llama31-8b-q4km` | `tasks` | S7 | `4a4bf8a99b3d19fb` |
+  | `gemma3-12b-q4km` | `tasks` | S7 | `f132c9e4109d863b` |
 
 **두 창 동시에** (tmux 창 둘, 창마다 셸 설정 줄부터). 1차에서 창 B는 `LLAMA_ATTN_ROT_DISABLE`를 켰었다. 두 창 모두 `echo`로 변수가 없는지 먼저 본다. `rot=unset`이 아니면 `unset LLAMA_ATTN_ROT_DISABLE`를 치고 다시 본다.
 
@@ -657,8 +657,10 @@ $ python -m memcliff bundle --run-id run_post
 ```
 - `memcliff_run_post.tar.gz`를 새로 쓴다(1차 묶음을 덮어쓴다. 단계 10·11 폴더도 다시 들어간다). `sha256 <값>`이 나온다.
 
-집 Windows PowerShell에서:
+집 Windows PowerShell에서 (1차 묶음과 같은 폴더에 받으면 이름이 같은 1차 `memcliff_run_post.tar.gz`를 덮어쓰므로, 새 폴더 `E:\memcliff-results\batch2`를 만들어 그 안에 받는다):
 ```powershell
+PS> mkdir E:\memcliff-results\batch2 -Force
+PS> cd E:\memcliff-results\batch2
 PS> scp cpsgpu:~/memory-cliff/memcliff_run_post.tar.gz .
 PS> Get-FileHash memcliff_run_post.tar.gz -Algorithm SHA256
 ```
