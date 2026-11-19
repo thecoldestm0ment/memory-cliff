@@ -1,6 +1,7 @@
 """Tests for the command line (memcliff.cli). No real llama-server or GPU is used."""
 from __future__ import annotations
 
+import argparse
 import contextlib
 import errno
 import fcntl
@@ -25,8 +26,9 @@ from memcliff import cli, memory, runner
 from memcliff import tasks as tasks_mod
 from memcliff.cli import main
 from memcliff.config import (
-    COMBOS, LENGTHS, MEMORY_CURVE_CTXS, REGISTERED_PHASES, ROTATION_OFF_VAR, SEED, KVSpec,
-    Scenario, ctx_ladder, trial_key,
+    COMBOS, DEFAULT_TASKS_DIR, LENGTHS, MEMORY_CURVE_CTXS, REGISTERED_PHASES, REGISTERED_RUN_ID,
+    REPLICATION_DOC_SHIFT, REPLICATION_PHASES, REPLICATION_SEED, REPLICATION_TASKS_DIR,
+    ROTATION_OFF_VAR, SEED, KVSpec, Scenario, ctx_ladder, trial_key,
 )
 from memcliff.runner import RunAborted, RunSummary
 from memcliff.server import (
@@ -968,6 +970,95 @@ def test_posthoc_phase_refused_under_run1(monkeypatch, tmp_path, capsys):
     assert main(["run", "--phase", "13", "--run-id", "run1"]) == 2
     assert "phase 13 is a post-hoc phase" in capsys.readouterr().err
     assert seen == [] and not (tmp_path / "results").exists()
+    args = cli._parser().parse_args(["run", "--phase", "10"])
+    assert (args.run_id, args.tasks_dir) == (REGISTERED_RUN_ID, DEFAULT_TASKS_DIR)
+
+
+@pytest.mark.parametrize("run_id", ["run1/", "./run1", "run1//", "../results/run1"])
+def test_posthoc_phase_refused_under_run1_however_spelled(monkeypatch, tmp_path, capsys, run_id):
+    # the guard compares folders: any spelling of results/run1 is the registered run
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    for results_dir in ("results", "./results/"):
+        assert main(["run", "--phase", "10", "--run-id", run_id,
+                     "--results-dir", results_dir]) == 2
+        assert ("error: phase 10 is a post-hoc phase (docs/posthoc_plan.md): run it under its "
+                "own --run-id, not run1") in capsys.readouterr().err
+    assert main(["run", "--phases", "11", "--run-id", run_id]) == 2
+    assert _summary(capsys.readouterr().out) == [
+        "phase 11: did not run: phase 11 is a post-hoc phase (docs/posthoc_plan.md): run it "
+        "under its own --run-id, not run1"]
+    assert seen == [] and not (tmp_path / "results" / "run1").exists()
+    # a name that only starts like it is another run
+    assert main(["run", "--phase", "10", "--run-id", "run1_post"]) == 0
+    assert seen[0][3].out_dir == Path("results") / "run1_post" / "phase10"
+
+
+def _task_manifest(tasks_dir: Path, model_id: str, **keys) -> None:
+    """A task folder's manifest.json alone (the phase fakes never read the task files)."""
+    folder = tasks_dir / model_id
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "manifest.json").write_text(
+        json.dumps({"S1.jsonl": "0" * 64, "generator": 2, **keys}))
+
+
+def test_phase_12_runs_only_on_the_replication_task_set(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    gemma = COMBOS["C3"].model.id
+    assert (REPLICATION_SEED, REPLICATION_DOC_SHIFT, REPLICATION_PHASES,
+            REPLICATION_TASKS_DIR) == (20261209, 1, (12,), "tasks_rep2")
+    _task_manifest(Path(DEFAULT_TASKS_DIR), gemma)
+    _task_manifest(Path(REPLICATION_TASKS_DIR), gemma, seed=REPLICATION_SEED,
+                   doc_shift=REPLICATION_DOC_SHIFT)
+    # phase 12 on the default task set
+    assert main(["run", "--phase", "12", "--run-id", "run_rep2"]) == 2
+    assert ("error: phase 12 runs on the replication task set (seed 20261209, doc_shift 1, "
+            "docs/posthoc_plan.md), but tasks/gemma3-12b-q4km/manifest.json was built with seed "
+            "20261208, doc_shift 0: pass --tasks-dir tasks_rep2") in capsys.readouterr().err
+    # every other phase of the model (post-hoc or registered) on the replication task set
+    for n, run_id in ((10, "run_post"), (11, "run_post"), (9, "run1")):
+        assert main(["run", "--phase", str(n), "--run-id", run_id,
+                     "--tasks-dir", REPLICATION_TASKS_DIR]) == 2
+        assert (f"error: phase {n} runs on the default task set, but "
+                "tasks_rep2/gemma3-12b-q4km/manifest.json was built with seed 20261209, "
+                "doc_shift 1: use the default --tasks-dir tasks") in capsys.readouterr().err
+    assert seen == [] and not (tmp_path / "results").exists()
+    # each on its own task set starts
+    assert main(["run", "--phase", "12", "--run-id", "run_rep2",
+                 "--tasks-dir", REPLICATION_TASKS_DIR]) == 0
+    assert main(["run", "--phase", "10", "--run-id", "run_post"]) == 0
+    assert [(j.out_dir, kv) for _, kv, _, j in seen] == [
+        (Path("results/run_rep2/phase12"), "f16-f16"),
+        (Path("results/run_rep2/phase12"), "q4_0-q4_0"),
+        (Path("results/run_post/phase10"), "q8_0-q8_0")]
+    # run --phases: the phase on the other task set did not run, the list goes on
+    seen.clear()
+    assert main(["run", "--phases", "10,12", "--run-id", "run_x",
+                 "--tasks-dir", REPLICATION_TASKS_DIR]) == 2
+    assert _summary(capsys.readouterr().out) == [
+        "phase 10: did not run: phase 10 runs on the default task set, but "
+        "tasks_rep2/gemma3-12b-q4km/manifest.json was built with seed 20261209, doc_shift 1: "
+        "use the default --tasks-dir tasks", "phase 12: ok"]
+    # one key of the two is another task set too
+    _task_manifest(Path("tasks_seed_only"), gemma, seed=REPLICATION_SEED)
+    assert main(["run", "--phase", "12", "--run-id", "run_rep2",
+                 "--tasks-dir", "tasks_seed_only"]) == 2
+    assert "was built with seed 20261209, doc_shift 0: pass --tasks-dir tasks_rep2" in (
+        capsys.readouterr().err)
+
+
+def test_task_set_check_leaves_a_missing_or_unreadable_manifest_to_the_task_loader(tmp_path):
+    phase12 = next(p for p in cli.PHASES if p.number == 12)
+    args = argparse.Namespace(tasks_dir=str(tmp_path / "nowhere"))
+    assert cli._task_set_problem(args, phase12) is None
+    bad = tmp_path / "bad" / COMBOS["C3"].model.id
+    bad.mkdir(parents=True)
+    (bad / "manifest.json").write_text("{")
+    assert cli._task_set_problem(argparse.Namespace(tasks_dir=str(tmp_path / "bad")),
+                                 phase12) is None
 
 
 def test_rotation_variable_checked_per_phase(monkeypatch, tmp_path, capsys):

@@ -111,6 +111,15 @@ POSTHOC_PHASES: tuple[int, ...] = (10, 11, 12, 13, 14)
 ROTATION_OFF_PHASES: tuple[int, ...] = (13, 14)
 REGISTERED_RUN_ID = "run1"
 ROTATION_OFF_VAR = "LLAMA_ATTN_ROT_DISABLE"
+# Task folders (--tasks-dir): the default task set (SEED, doc_shift 0) in DEFAULT_TASKS_DIR;
+# the replication task set (docs/posthoc_plan.md, post-hoc 4: gen-tasks --seed
+# REPLICATION_SEED --doc-shift REPLICATION_DOC_SHIFT) in REPLICATION_TASKS_DIR. The
+# REPLICATION_PHASES run only on it, every other phase only on the default task set
+DEFAULT_TASKS_DIR = "tasks"
+REPLICATION_SEED = 20261209
+REPLICATION_DOC_SHIFT = 1
+REPLICATION_PHASES: tuple[int, ...] = (12,)
+REPLICATION_TASKS_DIR = "tasks_rep2"
 
 
 def trial_key(combo_id: str, kv_label: str, scenario: Scenario, length: int,

@@ -344,16 +344,34 @@ def test_runbook_step_14():
             "run --phases 12 --gpus 2,3 --port 8091 --run-id run_rep2 --tasks-dir tasks_rep2 "
             "2>&1 | tee -ai results/console_rep2_B.log",
             "bundle --run-id run_post", "bundle --run-id run_rot", "bundle --run-id run_rep2",
-            "`<집 값>`", 'echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"', "Task 27"):
+            'echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"', "Task 27"):
         assert needed in step, needed
-    # window B: rotation off for its dry run and phases 13-14, on again before phase 12
-    marks = ("export LLAMA_ATTN_ROT_DISABLE=1", "dry-run --gpus 2,3", "--run-id run_rot 2>&1",
-             "unset LLAMA_ATTN_ROT_DISABLE", "--run-id run_rep2 --tasks-dir")
+    # the home value of tasks_rep2 (gemma3-12b-q4km S1, seed 20261209, doc_shift 1, built at
+    # home with the real tokenizer), the only hash of the step
+    assert "| `gemma3-12b-q4km` | `tasks_rep2` | S1 | `6584267ac372b6b9` |" in step
+    assert re.findall(r"`[0-9a-f]{16}`", step) == ["`6584267ac372b6b9`"] and "<집 값>" not in step
+    # home already has tasks_rep2: no home gen-tasks command (the step's only one is the
+    # server's, on --gpus 0,1)
+    assert [line for line in step.splitlines() if "gen-tasks --" in line] == [
+        "$ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed "
+        "20261209 --doc-shift 1 --tasks-dir tasks_rep2 --gpus 0,1"]
+    assert "같은 `gen-tasks` 명령으로 다시 만든다" not in step and "집에 이미 있다" in step
+    # window B: rotation off for its dry run and phases 13-14 (after the server log shows it
+    # off), on again before phase 12
+    check = ('$ grep -h "attention rotation force disabled" '
+             "results/run_rot/dry_run/server_logs/*.log | head -2")
+    assert check in step.splitlines()
+    assert "attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)" in step
+    marks = ("export LLAMA_ATTN_ROT_DISABLE=1", "dry-run --gpus 2,3", check,
+             "--run-id run_rot 2>&1", "unset LLAMA_ATTN_ROT_DISABLE", "--run-id run_rep2 --tasks-dir")
     assert [step.index(m) for m in marks] == sorted(step.index(m) for m in marks)
     assert "bundle --run-id run_rep2 --tasks-dir" not in step
     cli_source = (ROOT / "memcliff" / "cli.py").read_text(encoding="utf-8")
     for quoted in ("is a post-hoc phase (docs/posthoc_plan.md): run it under its own ",
-                   "use another --tasks-dir", "tasks, sha256 "):
+                   "use another --tasks-dir", "tasks, sha256 ",
+                   " runs on the replication task set (seed ",
+                   " runs on the default task set, but ", ": pass --tasks-dir ",
+                   ": use the default --tasks-dir "):
         assert quoted in step and quoted in cli_source, quoted
 
 

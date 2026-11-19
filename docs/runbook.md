@@ -525,6 +525,7 @@ PS> Get-FileHash memcliff_run1.tar.gz -Algorithm SHA256
 - 회전: llama.cpp는 양자화 KV에 회전을 기본으로 쓴다. 환경 변수 `LLAMA_ATTN_ROT_DISABLE=1`이면 끈다. `run`은 단계 13·14를 이 변수가 `1`일 때만, 그 밖의 단계는 변수가 없을 때(또는 `0`)만 시작한다. 맞지 않으면 그 단계를 시작하지 않고(요약 줄 `did not run: ...`) 다음 단계로 간다. 변수를 고친 뒤 같은 명령을 다시 실행한다.
 - 이 변수는 **창 B에서만, 단계 13·14와 그 dry-run 동안만** 켠다. 창 A와 셸 설정 파일(`~/.bashrc` 등)에는 넣지 않는다.
 - 사후 단계를 `--run-id` 없이(run1로) 돌리면 `phase N is a post-hoc phase (docs/posthoc_plan.md): run it under its own --run-id, not run1`로 시작하지 않는다.
+- 과제: 단계 12는 `tasks_rep2`로만, 그 밖의 단계는 원래 `tasks`로만 시작한다. 단계 12를 `--tasks-dir tasks_rep2` 없이 돌리면 `phase 12 runs on the replication task set (seed 20261209, doc_shift 1, docs/posthoc_plan.md), but tasks/gemma3-12b-q4km/manifest.json was built with seed 20261208, doc_shift 0: pass --tasks-dir tasks_rep2`, 다른 단계에 `--tasks-dir tasks_rep2`를 붙이면 `phase N runs on the default task set, but ...: use the default --tasks-dir tasks`로 시작하지 않는다 (요약 줄 `did not run: ...`).
 
 **준비** (셸 설정 줄(1단계 끝)을 친 셸에서):
 ```bash
@@ -537,11 +538,11 @@ $ git log -1 --oneline                  # 집에서 알려 준 커밋
 ```bash
 $ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261209 --doc-shift 1 --tasks-dir tasks_rep2 --gpus 0,1
 ```
-- 출력 줄 `tasks_rep2/gemma3-12b-q4km/S1.jsonl: 200 tasks, sha256 <앞 16자리>, ...`의 값이 아래 집 값과 같아야 한다. 다르면 멈추고 출력과 `tasks_rep2/gemma3-12b-q4km/manifest.json`을 집으로 보낸다.
+- 출력 줄 `tasks_rep2/gemma3-12b-q4km/S1.jsonl: 200 tasks, sha256 <앞 16자리>, ...`의 값이 아래 집 값과 같아야 한다 (집에서 같은 설정과 실제 토크나이저로 만든 `tasks_rep2`의 값). 다르면 멈추고 출력과 `tasks_rep2/gemma3-12b-q4km/manifest.json`을 집으로 보낸다.
 
   | 모델 | 과제 폴더 | 시나리오 | sha256 앞 16자리 |
   | --- | --- | --- | --- |
-  | `gemma3-12b-q4km` | `tasks_rep2` | S1 | `<집 값>` |
+  | `gemma3-12b-q4km` | `tasks_rep2` | S1 | `6584267ac372b6b9` |
 
 - `--tasks-dir tasks_rep2`를 빠뜨리면 `tasks/gemma3-12b-q4km was built with seed 20261208, doc_shift 0; use another --tasks-dir`로 거부된다 (원래 과제는 바뀌지 않는다).
 
@@ -558,10 +559,21 @@ $ python -m memcliff run --phases 11,10 --gpus 0,1 --port 8090 --run-id run_post
 $ export LLAMA_ATTN_ROT_DISABLE=1
 $ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=1 이어야 한다
 $ python -m memcliff dry-run --gpus 2,3 --port 8091 --run-id run_rot
-$ python -m memcliff run --phases 13,14 --gpus 2,3 --port 8091 --run-id run_rot 2>&1 | tee -ai results/console_rot_B.log
 ```
 - dry-run은 C1의 6조건을 회전 끈 채 돈다 → `results/run_rot/dry_run/`. 요약표는 6단계와 같아야 한다 (`status ok`, `ctx 131072`). 집에서 f16-f16 출력을 run1의 dry-run과 비교한다 (회전은 양자화 KV에만 쓰이므로 같아야 한다).
 - `--port 8091`: 창 A가 8090을 쓴다 (dry-run의 기본 포트도 8090).
+
+같은 창에서 회전이 정말 꺼졌는지 서버 로그로 확인한다:
+```bash
+$ grep -h "attention rotation force disabled" results/run_rot/dry_run/server_logs/*.log | head -2
+```
+- `attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)`가 든 줄이 나와야 한다 (llama.cpp b12342가 변수로 회전을 끌 때 쓰는 줄).
+- **아무것도 나오지 않으면 회전이 아직 켜져 있다.** 멈추고 단계 13·14를 돌리지 않는다. `echo` 줄의 출력과 `results/run_rot/dry_run/server_logs/`를 집으로 보낸다.
+
+줄이 나왔으면 같은 창에서 단계 13·14:
+```bash
+$ python -m memcliff run --phases 13,14 --gpus 2,3 --port 8091 --run-id run_rot 2>&1 | tee -ai results/console_rot_B.log
+```
 
 창 B의 `run`이 끝나면(단계별 요약 줄 확인 뒤) **같은 창에서 회전을 다시 켜고** 단계 12:
 ```bash
@@ -580,7 +592,7 @@ $ python -m memcliff bundle --run-id run_rot
 $ python -m memcliff bundle --run-id run_rep2
 ```
 - `memcliff_run_post.tar.gz`, `memcliff_run_rot.tar.gz`, `memcliff_run_rep2.tar.gz`가 생기고 각각 `sha256 <값>`이 나온다.
-- `--tasks-dir tasks_rep2`는 붙이지 않는다. 묶음 안에서는 과제 폴더 이름이 늘 `tasks/`라서, 붙이면 원래 과제의 manifest와 이름이 겹친다. `tasks_rep2`는 집에서 같은 `gen-tasks` 명령으로 다시 만든다 (위의 sha256이 같으면 같은 과제).
+- `--tasks-dir tasks_rep2`는 붙이지 않는다. 묶음 안에서는 과제 폴더 이름이 늘 `tasks/`라서, 붙이면 원래 과제의 manifest와 이름이 겹친다. `tasks_rep2`는 집에 이미 있다 (위 표의 값이 집의 `tasks_rep2`에서 나왔다). 같은 과제인지는 sha256으로 본다: 서버의 `gen-tasks` 출력이 표의 값과 같았고, 집의 `analyze-posthoc`는 결과 폴더의 `job_meta.json`에 적힌 과제 sha256을 집의 `tasks_rep2` manifest와 맞대 본다.
 - 콘솔 로그(`results/console_*.log`)는 결과 폴더 밖이라 묶음에 들어가지 않는다. 문제가 있었으면 따로 가져간다.
 
 집 Windows PowerShell에서:

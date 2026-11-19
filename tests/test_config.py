@@ -1,15 +1,21 @@
 from memcliff.config import (
     CORE_PHASES,
     CTX_SIZE,
+    DEFAULT_TASKS_DIR,
     DEPTHS,
     LENGTHS,
     PHASES,
     POSTHOC_PHASES,
     REGISTERED_PHASES,
     REGISTERED_RUN_ID,
+    REPLICATION_DOC_SHIFT,
+    REPLICATION_PHASES,
+    REPLICATION_SEED,
+    REPLICATION_TASKS_DIR,
     REPS,
     ROTATION_OFF_PHASES,
     ROTATION_OFF_VAR,
+    SEED,
     Scenario,
     ctx_ladder,
     lengths_for_ctx,
@@ -85,6 +91,10 @@ def test_registered_and_posthoc_phases_split_the_table():
     assert sorted(REGISTERED_PHASES + POSTHOC_PHASES) == sorted(numbers)
     assert set(ROTATION_OFF_PHASES) <= set(POSTHOC_PHASES) and ROTATION_OFF_PHASES == (13, 14)
     assert REGISTERED_RUN_ID == "run1" and ROTATION_OFF_VAR == "LLAMA_ATTN_ROT_DISABLE"
+    # the replication task set (docs/posthoc_plan.md): post-hoc phase 12 only
+    assert REPLICATION_PHASES == (12,) and set(REPLICATION_PHASES) <= set(POSTHOC_PHASES)
+    assert (REPLICATION_SEED, REPLICATION_DOC_SHIFT) == (20261209, 1) and REPLICATION_SEED != SEED
+    assert (DEFAULT_TASKS_DIR, REPLICATION_TASKS_DIR) == ("tasks", "tasks_rep2")
 
 
 def test_grid_constants():

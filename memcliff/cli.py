@@ -18,7 +18,7 @@ Commands, in the order docs/runbook.md uses them:
                 set (other needles, essays started M sources later) in its own --tasks-dir;
                 the manifest then records "seed" and "doc_shift", and gen-tasks refuses to
                 mix them with files built otherwise (even with --force)
-  dry-run      --combo C1 (default) | C2 | C3: that combo's model and phase KV conditions,
+  dry-run       --combo C1 (default) | C2 | C3: that combo's model and phase KV conditions,
                 the model's tasks among S1-S3 (C2: S1, S3), lengths 2048/8192, depth 0.5,
                 rep 0 (C1: 36 trials, C3: 12, C2: 8) into dry_run (C1) or dry_run_<combo>;
                 --capture-fallback adds q5_1-q5_1 to capture the FlashAttention fallback
@@ -32,7 +32,9 @@ Commands, in the order docs/runbook.md uses them:
                 stop the list), one summary line per phase at the end. Refuses unless
                 docs/preregistration.md is committed and unchanged. Post-hoc phases 10-14
                 (docs/posthoc_plan.md) never run under run1; 13-14 need
-                LLAMA_ATTN_ROT_DISABLE=1, every other phase needs it unset (or 0)
+                LLAMA_ATTN_ROT_DISABLE=1, every other phase needs it unset (or 0); 12 runs
+                only on the replication task set (--tasks-dir tasks_rep2: manifest seed
+                20261209, doc_shift 1), every other phase only on the default one
   rerun-subset  design 6-5 reproducibility: C1 x S1-S3 x rep 0, 120 trials per KV condition
                 (--kvs, those of phases 1-2; default f16-f16,q4_0-q4_0: 240) into rerun; on one
                 GPU (--gpus 0) into rerun_1gpu instead (design 12-C: does one GPU give the
@@ -176,11 +178,12 @@ from typing import Callable, Iterable, Iterator, Sequence
 
 from memcliff import memory
 from memcliff.config import (
-    COMBOS, CTX_HEADROOM, CTX_SIZE, DEPTHS, LENGTHS, MEMORY_CURVE_CTXS, MEMORY_LONG_DEPTH_IDX,
-    MEMORY_LONG_REP, MEMORY_LONG_SCENARIO, PHASES, POSTHOC_PHASES, REGISTERED_PHASES,
-    REGISTERED_RUN_ID, REPS, RESERVE_GIB, ROTATION_OFF_PHASES, ROTATION_OFF_VAR, SEED, Combo,
-    KVSpec,
-    Phase, Scenario, ctx_ladder, lengths_for_ctx, trial_key,
+    COMBOS, CTX_HEADROOM, CTX_SIZE, DEFAULT_TASKS_DIR, DEPTHS, LENGTHS, MEMORY_CURVE_CTXS,
+    MEMORY_LONG_DEPTH_IDX, MEMORY_LONG_REP, MEMORY_LONG_SCENARIO, PHASES, POSTHOC_PHASES,
+    REGISTERED_PHASES, REGISTERED_RUN_ID, REPLICATION_DOC_SHIFT, REPLICATION_PHASES,
+    REPLICATION_SEED, REPLICATION_TASKS_DIR, REPS, RESERVE_GIB, ROTATION_OFF_PHASES,
+    ROTATION_OFF_VAR, SEED, Combo, KVSpec, Phase, Scenario, ctx_ladder, lengths_for_ctx,
+    trial_key,
 )
 from memcliff.haystack import load_corpus
 from memcliff.memory import GpuSample, GpuSampler, measure_memory_curve
@@ -1270,13 +1273,49 @@ def _phase_job(args: argparse.Namespace, phase: Phase) -> Job:
                      phase.scenarios, cells)
 
 
+def _registered_run(args: argparse.Namespace) -> bool:
+    """--run-id names the registered run's folder (results/run1), however it is spelled
+    (run1/, ./run1, ...)."""
+    results = Path(args.results_dir)
+    return (results / args.run_id).resolve() == (results / REGISTERED_RUN_ID).resolve()
+
+
+def _task_set_problem(args: argparse.Namespace, phase: Phase) -> str | None:
+    """Why --tasks-dir holds the wrong task set for the phase, or None: REPLICATION_PHASES
+    need a manifest with MANIFEST_SEED = REPLICATION_SEED and MANIFEST_DOC_SHIFT =
+    REPLICATION_DOC_SHIFT (gen-tasks --seed --doc-shift), every other phase one without
+    these keys (the default task set). A missing or unreadable manifest is not judged here:
+    loading the phase's tasks names it."""
+    path = Path(args.tasks_dir) / COMBOS[phase.combo_id].model.id / MANIFEST
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    built = {k: manifest[k] for k in (MANIFEST_SEED, MANIFEST_DOC_SHIFT) if k in manifest}
+    replication = phase.number in REPLICATION_PHASES
+    needed = ({MANIFEST_SEED: REPLICATION_SEED, MANIFEST_DOC_SHIFT: REPLICATION_DOC_SHIFT}
+              if replication else {})
+    if built == needed:
+        return None
+    found = (f"seed {built.get(MANIFEST_SEED, SEED)}, doc_shift "
+             f"{built.get(MANIFEST_DOC_SHIFT, 0)}")
+    if replication:
+        return (f"phase {phase.number} runs on the replication task set (seed "
+                f"{REPLICATION_SEED}, doc_shift {REPLICATION_DOC_SHIFT}, docs/posthoc_plan.md), "
+                f"but {path} was built with {found}: pass --tasks-dir {REPLICATION_TASKS_DIR}")
+    return (f"phase {phase.number} runs on the default task set, but {path} was built with "
+            f"{found}: use the default --tasks-dir {DEFAULT_TASKS_DIR}")
+
+
 def _phase_problem(args: argparse.Namespace, phase: Phase) -> str | None:
     """Why the phase may not start here, or None (docs/posthoc_plan.md): a post-hoc phase
-    under the registered run-id, or attention rotation not as the phase needs it (off,
-    LLAMA_ATTN_ROT_DISABLE=1, for ROTATION_OFF_PHASES; on, the variable unset or 0, for every
-    other phase)."""
+    under the registered run-id (_registered_run), attention rotation not as the phase needs
+    it (off, LLAMA_ATTN_ROT_DISABLE=1, for ROTATION_OFF_PHASES; on, the variable unset or 0,
+    for every other phase), or --tasks-dir holding the other task set (_task_set_problem)."""
     n = phase.number
-    if n in POSTHOC_PHASES and args.run_id == REGISTERED_RUN_ID:
+    if n in POSTHOC_PHASES and _registered_run(args):
         return (f"phase {n} is a post-hoc phase (docs/posthoc_plan.md): run it under its own "
                 f"--run-id, not {REGISTERED_RUN_ID}")
     value = os.environ.get(ROTATION_OFF_VAR)
@@ -1286,7 +1325,7 @@ def _phase_problem(args: argparse.Namespace, phase: Phase) -> str | None:
                     "docs/posthoc_plan.md)")
     elif value not in (None, "0"):
         return f"phase {n} must run with attention rotation on: unset {ROTATION_OFF_VAR}"
-    return None
+    return _task_set_problem(args, phase)
 
 
 def _run_phase(args: argparse.Namespace, phase: Phase,
@@ -2195,8 +2234,10 @@ def _gpu_list(text: str) -> tuple[int, ...]:
 def _parser() -> argparse.ArgumentParser:
     paths = argparse.ArgumentParser(add_help=False)
     paths.add_argument("--results-dir", default="results", help="default: results")
-    paths.add_argument("--run-id", default="run1", help="results/<run-id>/ (default: run1)")
-    paths.add_argument("--tasks-dir", default="tasks", help="default: tasks")
+    paths.add_argument("--run-id", default=REGISTERED_RUN_ID,
+                       help=f"results/<run-id>/ (default: {REGISTERED_RUN_ID})")
+    paths.add_argument("--tasks-dir", default=DEFAULT_TASKS_DIR,
+                       help=f"default: {DEFAULT_TASKS_DIR}")
     server = argparse.ArgumentParser(add_help=False)
     server.add_argument("--binary", default=DEFAULT_BINARY,
                         help=f"llama-server (default: {DEFAULT_BINARY})")
