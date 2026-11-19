@@ -14,8 +14,11 @@ Commands, in the order docs/runbook.md uses them:
                 S1, the memory curve's long request (C1: S1 S2 S3 S3c S6, C2: S1 S3, C3: S1
                 S2 S3). Every command that reads task files refuses those of an older
                 generator; gen-tasks rebuilds them with --force (and will not keep them under
-                a new manifest without it)
-  dry-run       --combo C1 (default) | C2 | C3: that combo's model and phase KV conditions,
+                a new manifest without it). --seed N --doc-shift M build a replication task
+                set (other needles, essays started M sources later) in its own --tasks-dir;
+                the manifest then records "seed" and "doc_shift", and gen-tasks refuses to
+                mix them with files built otherwise (even with --force)
+  dry-run      --combo C1 (default) | C2 | C3: that combo's model and phase KV conditions,
                 the model's tasks among S1-S3 (C2: S1, S3), lengths 2048/8192, depth 0.5,
                 rep 0 (C1: 36 trials, C3: 12, C2: 8) into dry_run (C1) or dry_run_<combo>;
                 --capture-fallback adds q5_1-q5_1 to capture the FlashAttention fallback
@@ -172,7 +175,8 @@ from memcliff import memory
 from memcliff.config import (
     COMBOS, CTX_HEADROOM, CTX_SIZE, DEPTHS, LENGTHS, MEMORY_CURVE_CTXS, MEMORY_LONG_DEPTH_IDX,
     MEMORY_LONG_REP, MEMORY_LONG_SCENARIO, PHASES, POSTHOC_PHASES, REGISTERED_PHASES,
-    REGISTERED_RUN_ID, REPS, RESERVE_GIB, ROTATION_OFF_PHASES, ROTATION_OFF_VAR, Combo, KVSpec,
+    REGISTERED_RUN_ID, REPS, RESERVE_GIB, ROTATION_OFF_PHASES, ROTATION_OFF_VAR, SEED, Combo,
+    KVSpec,
     Phase, Scenario, ctx_ladder, lengths_for_ctx, trial_key,
 )
 from memcliff.haystack import load_corpus
@@ -197,6 +201,8 @@ DEFAULT_MODELS = "~/models"
 DEFAULT_PORT = 8090
 MANIFEST = "manifest.json"
 MANIFEST_GENERATOR = "generator"   # manifest key: tasks.TASKS_GENERATOR of the files' builder
+MANIFEST_SEED = "seed"             # manifest keys of a replication task set (gen-tasks --seed,
+MANIFEST_DOC_SHIFT = "doc_shift"   # --doc-shift); absent: SEED and 0
 JOB_META = "job_meta.json"
 LOCK_FILE = ".lock"     # <job>/.lock: one command writes a job folder at a time
 # job_meta.json entries that must not change while a job folder is resumed. Recorded but not
@@ -620,11 +626,15 @@ def _gpu_names(gpus: Sequence[int]) -> list[str]:
     return list(_nvidia_smi_call(memory.gpu_names, gpus, "name"))
 
 
-def _write_manifest(model_dir: Path) -> dict[str, str]:
+def _write_manifest(model_dir: Path, seed: int = SEED, doc_shift: int = 0) -> dict[str, str]:
     """manifest.json: task file name -> sha256 of every *.jsonl, and the generator version
-    (TASKS_GENERATOR) under MANIFEST_GENERATOR. Returns the file entries."""
+    (TASKS_GENERATOR) under MANIFEST_GENERATOR; MANIFEST_SEED and MANIFEST_DOC_SHIFT only
+    when seed or doc_shift is not the default (the default manifest stays as it was).
+    Returns the file entries."""
     files = {p.name: _sha256_file(p) for p in sorted(model_dir.glob("*.jsonl"))}
     manifest = {**files, MANIFEST_GENERATOR: TASKS_GENERATOR}
+    if (seed, doc_shift) != (SEED, 0):
+        manifest |= {MANIFEST_SEED: seed, MANIFEST_DOC_SHIFT: doc_shift}
     (model_dir / MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return files
 
@@ -1784,6 +1794,22 @@ def _refuse_relabelling(model_dir: Path, todo: Sequence[Scenario], model_id: str
         raise SetupError(stale)
 
 
+def _refuse_other_task_set(model_dir: Path, seed: int, doc_shift: int) -> None:
+    """SetupError if model_dir's manifest was written for another seed or doc_shift (keys
+    absent: SEED and 0): one folder holds one task set, --force included. A missing or
+    unreadable manifest is not judged (as in _refuse_relabelling)."""
+    try:
+        manifest = json.loads((model_dir / MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(manifest, dict):
+        return
+    built = (manifest.get(MANIFEST_SEED, SEED), manifest.get(MANIFEST_DOC_SHIFT, 0))
+    if built != (seed, doc_shift):
+        raise SetupError(f"{model_dir} was built with seed {built[0]}, doc_shift {built[1]}; "
+                         "use another --tasks-dir")
+
+
 def cmd_gen_tasks(args: argparse.Namespace) -> int:
     combo = next(c for c in COMBOS.values() if c.model.id == args.model_id)
     scenarios = args.scenarios or _model_scenarios(args.model_id)
@@ -1791,7 +1817,11 @@ def cmd_gen_tasks(args: argparse.Namespace) -> int:
     if not 1 <= args.reps <= REPS:
         _err(f"--reps must be 1..{REPS}")
         return 2
+    if args.doc_shift < 0:
+        _err("--doc-shift must be 0 or more")
+        return 2
     model_dir = Path(args.tasks_dir) / args.model_id
+    _refuse_other_task_set(model_dir, args.seed, args.doc_shift)
     todo = [sc for sc in scenarios
             if args.force or not (model_dir / f"{sc.value}.jsonl").exists()]
     _refuse_relabelling(model_dir, todo, args.model_id)
@@ -1831,14 +1861,16 @@ def cmd_gen_tasks(args: argparse.Namespace) -> int:
                 _say(f"building {sc.value}: lengths {', '.join(map(str, lengths))}, "
                      f"{len(DEPTHS)} depths, {args.reps} reps")
                 tasks = build_tasks(args.model_id, (sc,), essays, tok, lengths=lengths,
-                                    reps=args.reps, log_lines=log_lines)
+                                    reps=args.reps, log_lines=log_lines, seed=args.seed,
+                                    doc_shift=args.doc_shift)
                 path = model_dir / f"{sc.value}.jsonl"
                 part = path.with_name(path.name + ".part")
                 sha = write_tasks(tasks, part)
                 os.replace(part, path)   # never leave a half-written file under the final name
                 _say(f"  {path}: {len(tasks)} tasks, sha256 {sha[:16]}, "
                      f"{time.monotonic() - t0:.0f} s")
-    manifest = _write_manifest(model_dir) if model_dir.is_dir() else {}
+    manifest = (_write_manifest(model_dir, args.seed, args.doc_shift) if model_dir.is_dir()
+                else {})
     _say(f"{model_dir / MANIFEST}: {len(manifest)} files, generator {TASKS_GENERATOR}")
     return 0
 
@@ -2208,6 +2240,12 @@ def _parser() -> argparse.ArgumentParser:
     g.add_argument("--log-lines", type=int, default=DEFAULT_LOG_LINES,
                    help=f"use the first N lines of the log (default: {DEFAULT_LOG_LINES})")
     g.add_argument("--force", action="store_true", help="rebuild existing scenario files")
+    g.add_argument("--seed", type=int, default=SEED,
+                   help=f"needle seed (default {SEED}); another one only for a replication "
+                        "task set in its own --tasks-dir")
+    g.add_argument("--doc-shift", type=int, default=0,
+                   help="start every essay document this many sources later (default 0; "
+                        "S6 log documents do not move)")
     g.set_defaults(func=cmd_gen_tasks)
 
     d = sub.add_parser("dry-run", parents=[paths, server, resume, gpus],

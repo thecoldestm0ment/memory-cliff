@@ -1,13 +1,14 @@
+import hashlib
 import math
 import re
 
 import pytest
 
 from conftest import WhitespaceTokenizer
-from memcliff.config import Scenario
+from memcliff.config import SEED, Scenario
 from memcliff.haystack import slot_start
 from memcliff.needles import make_needle
-from memcliff.tasks import Task, build_tasks, make_prompt, read_tasks, write_tasks
+from memcliff.tasks import Task, _to_json, build_tasks, make_prompt, read_tasks, write_tasks
 
 SHORT = dict(lengths=(512, 1024), reps=2)
 
@@ -127,3 +128,63 @@ def test_task_is_frozen():
     t = Task("k", "m", Scenario.S1, 512, 0, 0, "p", 5, "a")
     with pytest.raises(Exception):
         t.answer = "b"
+
+
+# ---------------------------------------------------------------- replication task set
+REP2_SEED, REP2_SHIFT = 20261209, 1   # the replication task set (docs/posthoc_plan.md)
+
+
+def _all_scenario_bytes(essays, log_lines, **kw) -> bytes:
+    ts = build_tasks("m", tuple(Scenario), essays, ChunkTokenizer(), lengths=(512, 1024),
+                     reps=5, log_lines=log_lines, **kw)
+    return "".join(_to_json(t) + "\n" for t in ts).encode("utf-8")
+
+
+def test_default_tasks_bytes_pinned(essays, log_lines):
+    # sha256 computed with the code before --seed/--doc-shift existed (Task 25): the default
+    # build must stay byte-identical, so the task files on the server keep their sha256
+    data = _all_scenario_bytes(essays, log_lines)
+    assert hashlib.sha256(data).hexdigest() == (
+        "31b300bfb54d6cd980cf91ae83b7e0666845f9e1b0ac3f335a9029168b646f06")
+    assert _all_scenario_bytes(essays, log_lines, seed=SEED, doc_shift=0) == data
+
+
+def test_seed_changes_every_needle(essays, tok):
+    scs = (Scenario.S1, Scenario.S2, Scenario.S3)
+    base = build_tasks("m", scs, essays, tok, lengths=(512,), reps=5)
+    other = build_tasks("m", scs, essays, tok, lengths=(512,), reps=5, seed=REP2_SEED)
+    assert [t.key for t in base] == [t.key for t in other]
+    assert {t.rep for t in other} == set(range(5))
+    for sc in scs:
+        cells = [(d, r) for d in range(5) for r in range(5)]
+        a = {c: make_needle(sc, *c) for c in cells}
+        b = {c: make_needle(sc, *c, seed=REP2_SEED) for c in cells}
+        for t in (t for t in other if t.scenario is sc):
+            n = b[t.depth_idx, t.rep]
+            assert t.answer == n.value and n.sentence in t.prompt
+            assert a[t.depth_idx, t.rep].sentence not in t.prompt
+        assert all(a[c].sentence != b[c].sentence for c in cells)
+        # values differ in every cell but one: S1 slot (2, 4) draws the same ingredient
+        # under both seeds (its dish and owner differ, so the sentence does)
+        same_value = [c for c in cells if a[c].value == b[c].value]
+        assert same_value == ([(2, 4)] if sc is Scenario.S1 else [])
+        assert {n.key for n in a.values()} != {n.key for n in b.values()}
+
+
+def test_doc_shift_moves_every_essay_start(tok, log_lines):
+    essays = [f"Essay {i} opens here. " + "It has a few ordinary words in it. " * 20
+              for i in range(49)]
+
+    def starts(**kw):
+        ts = build_tasks("m", (Scenario.S1,), essays, tok, lengths=(2048,), reps=5, **kw)
+        return {(t.depth_idx, t.rep): int(re.search(r"Essay (\d+) opens here",
+                                                     t.prompt).group(1)) for t in ts}
+
+    base, shifted = starts(), starts(doc_shift=REP2_SHIFT)
+    assert len(base) == 25
+    assert all(shifted[c] == (base[c] + 1) % 49 != base[c] for c in base)
+    # S6 log documents do not move
+    s6 = dict(lengths=(512,), reps=2, log_lines=log_lines)
+    assert ([t.prompt for t in build_tasks("m", (Scenario.S6,), essays, tok, **s6)]
+            == [t.prompt for t in build_tasks("m", (Scenario.S6,), essays, tok, doc_shift=3,
+                                              **s6)])

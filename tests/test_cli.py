@@ -25,8 +25,8 @@ from memcliff import cli, memory, runner
 from memcliff import tasks as tasks_mod
 from memcliff.cli import main
 from memcliff.config import (
-    COMBOS, LENGTHS, MEMORY_CURVE_CTXS, REGISTERED_PHASES, ROTATION_OFF_VAR, KVSpec, Scenario,
-    ctx_ladder, trial_key,
+    COMBOS, LENGTHS, MEMORY_CURVE_CTXS, REGISTERED_PHASES, ROTATION_OFF_VAR, SEED, KVSpec,
+    Scenario, ctx_ladder, trial_key,
 )
 from memcliff.runner import RunAborted, RunSummary
 from memcliff.server import (
@@ -1164,6 +1164,82 @@ def test_gen_tasks_does_not_relabel_files_of_an_older_generator(gen_env, capsys)
     assert "generator" not in json.loads((model_dir / "manifest.json").read_text())
     assert main(small + ["--force"]) == 0
     assert json.loads((model_dir / "manifest.json").read_text())["generator"] == 2
+
+
+def _rep2_args(args: list[str], tasks_dir: Path) -> list[str]:
+    """`args` with --tasks-dir replaced by `tasks_dir`."""
+    i = args.index("--tasks-dir")
+    return args[:i + 1] + [str(tasks_dir)] + args[i + 2:]
+
+
+def test_gen_tasks_manifest_records_seed_and_doc_shift_only_when_not_default(gen_env, tmp_path):
+    w, args, model_dir = gen_env
+    small = args + ["--lengths", "2048", "--reps", "1", "--scenarios", "S1"]
+    assert main(small) == 0
+    default = json.loads((model_dir / "manifest.json").read_text())
+    assert set(default) == {"S1.jsonl", "generator"}
+    # the defaults given explicitly: the same manifest, no new keys
+    assert main(small + ["--seed", str(SEED), "--doc-shift", "0", "--force"]) == 0
+    assert json.loads((model_dir / "manifest.json").read_text()) == default
+    for i, (extra, seed, shift) in enumerate(((["--seed", "20261209"], 20261209, 0),
+                                              (["--doc-shift", "1"], SEED, 1),
+                                              (["--seed", "20261209", "--doc-shift", "1"],
+                                               20261209, 1))):
+        rep_dir = tmp_path / f"tasks_rep{i}"
+        assert main(_rep2_args(small, rep_dir) + extra) == 0
+        manifest = json.loads((rep_dir / model_dir.name / "manifest.json").read_text())
+        assert manifest == {"S1.jsonl": manifest["S1.jsonl"], "generator": 2,
+                            "seed": seed, "doc_shift": shift}
+        assert tasks_mod.TASKS_GENERATOR == 2
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_gen_tasks_refuses_to_mix_task_sets(gen_env, capsys, force):
+    w, args, model_dir = gen_env
+    small = args + ["--lengths", "2048", "--reps", "1"]
+    more = ["--force"] if force else []
+    rep2 = ["--seed", "20261209", "--doc-shift", "1"]
+    assert main(small + ["--scenarios", "S1"]) == 0
+    before = (model_dir / "manifest.json").read_text()
+    assert main(small + ["--scenarios", "S2"] + rep2 + more) == 2
+    assert (f"error: {model_dir} was built with seed {SEED}, doc_shift 0; use another "
+            "--tasks-dir") in capsys.readouterr().err
+    assert len(w.servers) == 1 and not (model_dir / "S2.jsonl").exists()
+    assert (model_dir / "manifest.json").read_text() == before
+    # the other way round: a replication folder refuses the defaults (and other settings)
+    shutil.rmtree(model_dir)
+    assert main(small + ["--scenarios", "S1"] + rep2) == 0
+    capsys.readouterr()
+    for extra in ([], ["--doc-shift", "1"], ["--seed", "20261209", "--doc-shift", "2"]):
+        assert main(small + ["--scenarios", "S1,S2"] + extra + more) == 2
+        assert (f"error: {model_dir} was built with seed 20261209, doc_shift 1; use another "
+                "--tasks-dir") in capsys.readouterr().err
+    assert len(w.servers) == 2 and not (model_dir / "S2.jsonl").exists()
+    # the same settings may add scenarios
+    assert main(small + ["--scenarios", "S1,S2"] + rep2 + more) == 0
+    manifest = json.loads((model_dir / "manifest.json").read_text())
+    assert {"S1.jsonl", "S2.jsonl"} <= set(manifest) and manifest["seed"] == 20261209
+
+
+def test_gen_tasks_passes_seed_and_doc_shift_to_build_tasks(gen_env, monkeypatch, tmp_path,
+                                                            capsys):
+    w, args, model_dir = gen_env
+    seen = []
+    real = cli.build_tasks
+
+    def spy(*a, **k):
+        seen.append((k["seed"], k["doc_shift"]))
+        return real(*a, **k)
+
+    monkeypatch.setattr(cli, "build_tasks", spy)
+    small = args + ["--lengths", "2048", "--reps", "1", "--scenarios", "S1"]
+    assert main(small) == 0
+    assert main(_rep2_args(small, tmp_path / "tasks_rep2")
+                + ["--seed", "20261209", "--doc-shift", "1"]) == 0
+    assert seen == [(SEED, 0), (20261209, 1)]
+    assert main(small + ["--doc-shift", "-1"]) == 2
+    assert "--doc-shift must be 0 or more" in capsys.readouterr().err
+    assert len(seen) == 2
 
 
 def test_gen_tasks_s6_needs_log_file(gen_env, tmp_path, capsys):
