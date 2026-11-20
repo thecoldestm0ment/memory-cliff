@@ -691,7 +691,7 @@ $ sha256sum tasks_rep2/gemma3-12b-q4km/S1.jsonl     # 6584267ac372b6b9로 시작
 $ python -m memcliff analyze-verify
 ```
 - 기본으로 `run_post`·`run_rot`(과제 `tasks`), `run_rep2`(과제 `tasks_rep2`)를 시험 데이터로, run1을 기준을 정한 데이터(참고)로 읽는다.
-- `판정 (일부 run만 — 잠정)`이 보이면 읽지 못한 run이 있다(`summary.json`의 `verdicts`에 `"complete": false`, `missing_runs`). 그 판정은 최종 결과로 쓰지 않는다. 종료 코드 1이면 읽다가 오류가 난 run이 있다.
+- 판정은 계획한 시험 데이터(`run_post` 단계 10·11·15·16, `run_rot` 단계 13·14, `run_rep2` 단계 12)가 모두 있을 때만 최종이다. `판정 (일부 run만 — 잠정)`이 보이면 빠진 run이나 단계가 있다(`summary.json`의 `verdicts`에 `"complete": false`, `missing`에 빠진 것, 예: `run_post/phase15`). 그 판정은 최종 결과로 쓰지 않는다. 종료 코드 1이면 읽다가 오류가 난 run이 있다.
 5. **시연 페이지**: 저장소의 `demo/data.js`(run1만, 커밋된 것)는 그대로 두고, 페이지 폴더를 복사해 그 안에 만든다. `analysis/verify/summary.json`이 있으면 그 값을 경고 성적으로 쓴다.
 ```bash
 $ cp -r ~/memory-cliff/demo demo_posthoc

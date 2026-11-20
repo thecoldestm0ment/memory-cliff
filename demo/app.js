@@ -765,21 +765,22 @@
   var VERDICT_CAPTION = "미리 정한 판정";
   var PROVISIONAL = "일부 run만 — 잠정";
   var REFERENCE_VERDICT_CAPTION = "참고 (기준을 정한 데이터 — 판정은 사후 데이터로)";
-  /* 판정 표 제목: 기준 데이터는 참고, 사후 데이터는 읽지 못한 run이 있으면 잠정 (verify.missing_runs와 같은 규칙) */
+  /* 판정 표 제목: 기준 데이터는 참고, 사후 데이터는 계획한 시험 데이터(run·단계) 중 빠진 것이 있으면 잠정.
+     빠진 것(sec.missing)은 export-demo가 verify.missing_parts로 넣는다 (예: "run_post/phase15") */
   function verdictCaption(sec, missing) {
     if (sec.data === "reference") return REFERENCE_VERDICT_CAPTION;
-    if (missing.length) return VERDICT_CAPTION + " — " + PROVISIONAL + " (읽지 못한 run: " + missing.join(", ") + ")";
+    if (missing.length) return VERDICT_CAPTION + " — " + PROVISIONAL + " (빠진 것: " + missing.join(", ") + ")";
     return VERDICT_CAPTION;
   }
   function renderSection(sec, body) {
     body.appendChild(el("div", { class: "section-head" }, [el("h2", { text: sec.label }), badge("src", sec.label)]));
     body.appendChild(el("p", { text: SECTION_NOTE[sec.data] || "" }));
-    var missing = sec.runs.filter(function (r) { return r.status !== "ok"; }).map(function (r) { return r.run_id; });
+    var missing = sec.data === "reference" ? [] : sec.missing;
     if (sec.runs.length) {
       body.appendChild(el("p", { class: "small", text: "실행: " + sec.runs.map(function (r) {
         return r.run_id + " (" + r.tasks_dir + ") " + (r.status === "ok" ? "유효 시도 " + fmtInt(r.n_valid) + "개" : r.status === "not run" ? "아직 없음" : "읽지 못함");
-      }).join(", ") + (missing.length && sec.data !== "reference" && missing.length < sec.runs.length
-        ? " — 판정은 " + PROVISIONAL + "입니다." : "") }));
+      }).join(", ") + (missing.length && sec.groups.length
+        ? " — 계획한 시험 데이터 중 빠진 것이 있어 판정은 " + PROVISIONAL + "입니다." : "") }));
     }
     var groups = sec.groups.filter(function (g) { return g.group_by !== "run" || sec.groups.filter(function (x) { return x.group_by === "run"; }).length > 1; });
     if (!groups.length) {

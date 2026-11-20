@@ -356,7 +356,8 @@ def test_runbook_home_verifier_step():
     for phrase in ("사후 데이터를 읽기 전에 이 커밋을 태그로 고정한다", "git tag verifier-frozen",
                    "results/run_post", "results/run_rot", "results/run_rep2", "tasks_rep2",
                    "sha256sum tasks_rep2/gemma3-12b-q4km/S1.jsonl", "6584267ac372b6b9",
-                   "일부 run만 — 잠정", "missing_runs"):
+                   "일부 run만 — 잠정", "`missing`", "run_post/phase15",
+                   "`run_post` 단계 10·11·15·16"):
         assert phrase in step, phrase
     assert step.index("git tag verifier-frozen") < step.index("tar xzf")
     for line in step.splitlines():

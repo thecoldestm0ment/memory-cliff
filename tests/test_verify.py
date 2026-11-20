@@ -15,12 +15,16 @@ import pytest
 from memcliff import verify
 from memcliff.analysis import _margins, slot_bootstrap_ci
 from memcliff.cli import main
-from memcliff.config import COMBOS, DEPTHS, LENGTHS, REPS, Scenario, trial_key
+from memcliff.config import (
+    COMBOS, DEPTHS, LENGTHS, POSTHOC_PHASES, REPLICATION_PHASES, REPLICATION_TASKS_DIR, REPS,
+    ROTATION_OFF_PHASES, Scenario, trial_key,
+)
+from memcliff.posthoc import POSTHOC_COMPARISONS
 from memcliff.scoring import extract_value, score
 from memcliff.tasks import ANSWER_INSTRUCTION, Task, task_key, write_tasks
 from memcliff.verify import (
-    CONF_THRESHOLD, ERROR, NOT_RUN, OK, analyze_verify, auc, build_reliable_table, check,
-    evidence_lines, group_metrics, length_rule_caught, prompt_document, verdicts,
+    CONF_THRESHOLD, ERROR, NOT_RUN, OK, PLANNED_JOBS, analyze_verify, auc, build_reliable_table,
+    check, evidence_lines, group_metrics, length_rule_caught, prompt_document, verdicts,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -503,10 +507,14 @@ def test_analyze_verify_end_to_end(world, tmp_path):
                                                 ("run", "run_rot" if data == "test" else "run1")}
     ref = by_group(summary["reference"])[("all", "all")]["stages"]
     assert (ref["n_over_reliable"], ref["n_over_reliable_target"]) == (25, 5)
-    # run_post was asked for but not there: the verdicts are on part of the test data
-    assert summary["verdicts"] == {"data": "test", "group": "all", "complete": False,
-                                   "missing_runs": ["run_post"], "helpful": True,
-                                   "confidence_beats_length": False}
+    # run_post was asked for but not there, run_rep2 not asked for, run_rot has phase 13 only:
+    # the verdicts are on part of the plan's test data
+    assert summary["verdicts"] == {
+        "data": "test", "group": "all", "complete": False,
+        "missing": ["run_post/phase10", "run_post/phase11", "run_post/phase15",
+                    "run_post/phase16", "run_rot/phase14", "run_rep2/phase12"],
+        "missing_runs": ["run_post"], "helpful": True, "confidence_beats_length": False}
+    assert summary["rules"]["planned_jobs"] == {k: list(v) for k, v in PLANNED_JOBS.items()}
     assert summary["reference"]["label"] == "기준을 정한 데이터"
     with open(tmp_path / "out" / "metrics.csv") as f:
         rows = list(csv.DictReader(f))
@@ -542,14 +550,91 @@ def test_analyze_verify_bad_run_is_an_error(world, tmp_path):
     assert summary["verdicts"]["helpful"] is None
     assert (summary["verdicts"]["complete"], summary["verdicts"]["missing_runs"]) == (
         False, ["run_post"])
+    # a run not read lacks every planned job folder of it
+    assert summary["verdicts"]["missing"] == [f"{run}/{job}" for run, jobs in PLANNED_JOBS.items()
+                                              for job in jobs]
 
 
-def test_analyze_verify_complete_when_every_test_run_is_read(world, tmp_path):
-    summary = analyze_verify(world, tmp_path / "out", [("run_rot", "tasks")], [],
-                             base_dir=tmp_path, table=fake_table(), reps=50)
-    assert (summary["verdicts"]["complete"], summary["verdicts"]["missing_runs"]) == (True, [])
+def test_planned_jobs_are_the_plans_test_data():
+    # docs/verifier_plan.md 시험 데이터: run_post (10, 11, 15, 16), run_rot (13, 14), run_rep2
+    # (12), derived from config: every post-hoc phase once, run_rot the rotation-off phases,
+    # run_rep2 the replication phases (on tasks_rep2)
+    assert PLANNED_JOBS == {"run_post": ("phase10", "phase11", "phase15", "phase16"),
+                            "run_rot": ("phase13", "phase14"), "run_rep2": ("phase12",)}
+    phases = sorted(int(j[len("phase"):]) for jobs in PLANNED_JOBS.values() for j in jobs)
+    assert phases == sorted(POSTHOC_PHASES)
+    assert PLANNED_JOBS["run_rot"] == tuple(f"phase{n}" for n in ROTATION_OFF_PHASES)
+    assert PLANNED_JOBS["run_rep2"] == tuple(f"phase{n}" for n in REPLICATION_PHASES)
+    assert [r for r, _ in verify.DEFAULT_RUNS] == list(PLANNED_JOBS)
+    assert dict(verify.DEFAULT_RUNS)["run_rep2"] == REPLICATION_TASKS_DIR
+    plan = (ROOT / "docs" / "verifier_plan.md").read_text(encoding="utf-8")
+    text = ", ".join(f"`{run}`(단계 {', '.join(j[len('phase'):] for j in jobs)})"
+                     for run, jobs in PLANNED_JOBS.items())
+    assert f"{text}의 유효 시도 전부" in plan
+    # the post-hoc comparisons (docs/posthoc_plan.md) use the same run / job folders
+    sides = {(s.run_id, s.job) for c in POSTHOC_COMPARISONS for s in (c.a, c.b)
+             if s.run_id in PLANNED_JOBS}
+    assert sides == {(run, job) for run, jobs in PLANNED_JOBS.items() for job in jobs}
+
+
+def test_missing_parts():
+    def run(run_id, status=OK, jobs=()):
+        return {"run_id": run_id, "status": status, "jobs": [{"job": j} for j in jobs]}
+
+    everything = [run("run_post", jobs=("phase10", "phase11", "phase15", "phase16")),
+                  run("run_rot", jobs=("phase13", "phase14")), run("run_rep2", jobs=("phase12",))]
+    assert verify.missing_parts({"runs": everything}) == []
+    batch_1 = [run("run_post", jobs=("phase10", "phase11")), *everything[1:]]
+    assert verify.missing_parts({"runs": batch_1}) == ["run_post/phase15", "run_post/phase16"]
+    not_run = [run("run_post", NOT_RUN), *everything[1:]]
+    assert verify.missing_parts({"runs": not_run}) == [f"run_post/{j}" for j in
+                                                       PLANNED_JOBS["run_post"]]
+    # a planned run not asked for lacks all of its job folders; another run asked for counts
+    # only when it was not read
+    assert verify.missing_parts({"runs": everything[:2]}) == ["run_rep2/phase12"]
+    extra = everything + [run("run_x", jobs=("phase3",)), run("run_y", ERROR)]
+    assert verify.missing_parts({"runs": extra}) == ["run_y"]
+
+
+def _add_job(results: Path, tmp_path: Path, run: str, job: str, kv: str, tasks: str = "tasks",
+             env: dict | None = None) -> None:
+    files = json.loads((tmp_path / tasks / LLAMA / "manifest.json").read_text())
+    write_job(results / run / job, kv, files, env)
+
+
+def test_verdicts_complete_only_with_every_planned_job(world, tmp_path):
+    # batch 1 of the post-hoc runs: run_post phases 10, 11 (batch 2, phases 15, 16, not yet),
+    # run_rot phases 13, 14, run_rep2 phase 12 on tasks_rep2
+    write_tasks_dir(tmp_path / "tasks_rep2")
+    off = {"LLAMA_ATTN_ROT_DISABLE": "1"}
+    _add_job(world, tmp_path, "run_rot", "phase14", "q8_0-q4_0", env=off)
+    _add_job(world, tmp_path, "run_rep2", "phase12", "f16-f16", tasks="tasks_rep2")
+    _add_job(world, tmp_path, "run_post", "phase10", "q8_0-q8_0")
+    _add_job(world, tmp_path, "run_post", "phase11", "q4_0-f16")
+    runs = list(verify.DEFAULT_RUNS)
+    summary = analyze_verify(world, tmp_path / "out", runs, [], base_dir=tmp_path,
+                             table=fake_table(), reps=50)
+    assert all(r["status"] == OK for r in summary["test"]["runs"])
+    v = summary["verdicts"]
+    assert (v["complete"], v["missing"], v["missing_runs"]) == (
+        False, ["run_post/phase15", "run_post/phase16"], [])
+    lines = verify.report_lines(summary, tmp_path / "out")
+    assert ("  판정은 계획한 시험 데이터의 일부만으로 낸 잠정 값입니다 (빠진 것: run_post/phase15, "
+            "run_post/phase16)") in lines
+    assert any(ln.startswith("    판정 (일부 run만 — 잠정): 도움이 된다 ") for ln in lines)
+    assert not any(ln.startswith("    판정: ") for ln in lines)
+    # batch 2 in: every planned job folder loaded, the verdicts are final
+    _add_job(world, tmp_path, "run_post", "phase15", "f16-f16")
+    _add_job(world, tmp_path, "run_post", "phase16", "f16-q4_0")
+    summary = analyze_verify(world, tmp_path / "out", runs, [], base_dir=tmp_path,
+                             table=fake_table(), reps=50)
+    v = summary["verdicts"]
+    assert (v["complete"], v["missing"], v["missing_runs"]) == (True, [], [])
+    lines = verify.report_lines(summary, tmp_path / "out")
+    assert any(ln.startswith("    판정: 도움이 된다 ") for ln in lines)
+    assert not any("잠정" in ln for ln in lines)
     saved = json.loads((tmp_path / "out" / "summary.json").read_text())
-    assert saved["verdicts"]["complete"] is True and saved["verdicts"]["missing_runs"] == []
+    assert saved["verdicts"]["complete"] is True and saved["verdicts"]["missing"] == []
 
 
 def test_cli_analyze_verify(world, tmp_path, monkeypatch, capsys):
@@ -561,11 +646,14 @@ def test_cli_analyze_verify(world, tmp_path, monkeypatch, capsys):
     assert "  run_rot (tasks): 유효 시도 50개" in out
     assert re.search(r"전체: 시도 50, 경고 7개 14\.0% \[[\d.]+, [\d.]+\], 거절 아닌 오답 5개 중 "
                      r"5개 잡음 100\.0%", out)
-    # every test run read: a plain verdict, "confidence beats length" with the primary
+    # run_rot's phase 13 only: provisional; "confidence beats length" with the primary
     # comparison's difference and its interval
-    assert re.search(r"\n    판정: 도움이 된다 예, 확신도가 길이보다 낫다 아니오 \(-8\.0%p "
-                     r"\[[-+][\d.]+, [-+][\d.]+\]\)\n", out)
-    assert "잠정" not in out
+    missing = ("run_post/phase10, run_post/phase11, run_post/phase15, run_post/phase16, "
+               "run_rot/phase14, run_rep2/phase12")
+    assert f"  판정은 계획한 시험 데이터의 일부만으로 낸 잠정 값입니다 (빠진 것: {missing})" in out
+    assert re.search(r"\n    판정 \(일부 run만 — 잠정\): 도움이 된다 예, 확신도가 길이보다 낫다 아니오 "
+                     r"\(-8\.0%p \[[-+][\d.]+, [-+][\d.]+\]\)\n", out)
+    assert "\n    판정: " not in out
     # the reference data: a reference only (the rules were set on it)
     assert re.search(r"\n    참고 판정 \(기준을 정한 데이터 — 판정은 사후 데이터로\): 도움이 된다 예, "
                      r"확신도가 길이보다 낫다 아니오 \(-8\.0%p \[", out)
@@ -577,10 +665,11 @@ def test_cli_analyze_verify(world, tmp_path, monkeypatch, capsys):
     assert main(["analyze-verify", "--out", "elsewhere"]) == 0
     out = capsys.readouterr().out
     assert "run_rep2 (tasks_rep2): not run:" in out and "run1 (tasks): 유효 시도 50개" in out
-    assert "  판정은 일부 run만으로 낸 잠정 값입니다 (읽지 못한 run: run_post, run_rep2)" in out
+    assert f"  판정은 계획한 시험 데이터의 일부만으로 낸 잠정 값입니다 (빠진 것: {missing})" in out
     assert "    판정 (일부 run만 — 잠정): 도움이 된다 예, 확신도가 길이보다 낫다 아니오 (" in out
     assert "\n    판정: " not in out
     saved = json.loads((tmp_path / "elsewhere" / "summary.json").read_text())
     assert saved["verdicts"]["missing_runs"] == ["run_post", "run_rep2"]
+    assert saved["verdicts"]["missing"] == missing.split(", ")
     assert main(["analyze-verify", "--run", "run_post"]) == 2
     assert "RUN=TASKS" in capsys.readouterr().err

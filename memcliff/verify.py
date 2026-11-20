@@ -39,9 +39,11 @@ analyze_verify(): the metrics of docs/verifier_plan.md, all descriptive (no test
   over all wrong answers are secondary;
 - the two verdicts fixed in the plan: "helpful" (the warning's recall >= 50 % and warn rate
   <= 20 %) and "confidence beats length" (the primary comparison: the confidence rule catches
-  more than the length rule); the summary's verdicts say whether every test run was read
-  ("complete", "missing_runs": the runs not run or not readable) and the console marks them
-  provisional (일부 run만 — 잠정) when not; the reference runs' verdicts are shown as a
+  more than the length rule); the summary's verdicts say whether they rest on the whole test
+  data of the plan ("complete": every job folder of PLANNED_JOBS loaded; "missing": the
+  planned job folders not loaded, as "run_post/phase15", and any other run asked for but not
+  read; "missing_runs": the runs asked for but not run or not readable) and the console marks
+  them provisional (일부 run만 — 잠정) when not; the reference runs' verdicts are shown as a
   reference only (the rules were set on that data);
 - for the test runs pooled ("all"), per run and per model (model id); the reference runs
   (run1, "the data the rules were set on") the same way, reported apart.
@@ -63,7 +65,8 @@ from memcliff.analysis import (
     BOOTSTRAP_REPS, MAIN_THRESHOLD, AnalysisError, _jsonable, _margins, load_all,
 )
 from memcliff.config import (
-    DEFAULT_TASKS_DIR, REGISTERED_RUN_ID, REPLICATION_TASKS_DIR, SEED, Scenario,
+    DEFAULT_TASKS_DIR, POSTHOC_PHASES, REGISTERED_RUN_ID, REPLICATION_PHASES,
+    REPLICATION_TASKS_DIR, ROTATION_OFF_PHASES, SEED, Scenario,
 )
 from memcliff.posthoc import ROTATION_ON, _job_meta, rotation_of
 from memcliff.scoring import extract_value, is_refusal, normalize, normalize_s3c
@@ -77,8 +80,19 @@ RELIABLE_THRESHOLD = MAIN_THRESHOLD          # run1 reliable lengths at a 90 % s
 RELIABLE_TABLE = Path(__file__).resolve().parent / "data" / "reliable_lengths.json"
 HELPFUL_MIN_RECALL = Fraction(1, 2)
 HELPFUL_MAX_WARN_RATE = Fraction(1, 5)
-DEFAULT_RUNS = (("run_post", DEFAULT_TASKS_DIR), ("run_rot", DEFAULT_TASKS_DIR),
-                ("run_rep2", REPLICATION_TASKS_DIR))
+POST_RUN_ID, ROTATION_RUN_ID, REPLICATION_RUN_ID = "run_post", "run_rot", "run_rep2"
+DEFAULT_RUNS = ((POST_RUN_ID, DEFAULT_TASKS_DIR), (ROTATION_RUN_ID, DEFAULT_TASKS_DIR),
+                (REPLICATION_RUN_ID, REPLICATION_TASKS_DIR))
+# The test data of docs/verifier_plan.md (시험 데이터), from config: the job folders each test
+# run holds when every post-hoc phase has run. run_rot: the rotation-off phases, run_rep2: the
+# replication phases (task set tasks_rep2), run_post: the other post-hoc phases (10, 11 of
+# batch 1 and 15, 16 of batch 2). The verdicts are final only when all of them are loaded.
+PLANNED_JOBS: dict[str, tuple[str, ...]] = {
+    POST_RUN_ID: tuple(f"phase{n}" for n in POSTHOC_PHASES
+                       if n not in ROTATION_OFF_PHASES and n not in REPLICATION_PHASES),
+    ROTATION_RUN_ID: tuple(f"phase{n}" for n in ROTATION_OFF_PHASES),
+    REPLICATION_RUN_ID: tuple(f"phase{n}" for n in REPLICATION_PHASES),
+}
 DEFAULT_REFERENCE = ((REGISTERED_RUN_ID, DEFAULT_TASKS_DIR),)
 OK, NOT_RUN, ERROR = "ok", "not run", "error"
 TEST, REFERENCE = "test", "reference"
@@ -575,7 +589,7 @@ def analyze_verify(results_dir: Path, out_dir: Path,
         sections[data] = {"label": DATA_LABELS[data], "runs": infos,
                           "groups": group_rows(checked, data, reps, seed)}
     overall = next((g for g in sections[TEST]["groups"] if g["group_by"] == "all"), None)
-    missing = missing_runs(sections[TEST])
+    missing = missing_parts(sections[TEST])
     summary = _jsonable({
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "repo": _repo(),
@@ -586,6 +600,7 @@ def analyze_verify(results_dir: Path, out_dir: Path,
                   "warn": "check 1 (absent) or check 2 (low_confidence); check 3 "
                           "(over_reliable) is counted apart",
                   "literal_scenarios": LITERAL_SCENARIOS,
+                  "planned_jobs": PLANNED_JOBS,
                   "reliable_table": {k: table.get(k) for k in ("source", "run_id", "threshold")},
                   "helpful": {"min_recall": float(HELPFUL_MIN_RECALL),
                               "max_warn_rate": float(HELPFUL_MAX_WARN_RATE)}},
@@ -615,7 +630,7 @@ def analyze_verify(results_dir: Path, out_dir: Path,
             "groups": "all (the runs pooled), run, model (model id)"},
         "parameters": {"bootstrap_reps": reps, "bootstrap_seed": seed},
         "verdicts": {"data": TEST, "group": "all", "complete": not missing,
-                     "missing_runs": missing,
+                     "missing": missing, "missing_runs": missing_runs(sections[TEST]),
                      **((overall or {}).get("verdicts")
                         or {"helpful": None, "confidence_beats_length": None})},
         TEST: sections[TEST],
@@ -633,9 +648,26 @@ def analyze_verify(results_dir: Path, out_dir: Path,
 
 
 def missing_runs(section: Mapping) -> list[str]:
-    """The runs of a data section that were not read (status "not run" or "error"): verdicts
-    on the others are provisional."""
+    """The runs of a data section asked for but not read (status "not run" or "error")."""
     return [r["run_id"] for r in section["runs"] if r["status"] != OK]
+
+
+def missing_parts(section: Mapping,
+                  planned: Mapping[str, Sequence[str]] = PLANNED_JOBS) -> list[str]:
+    """What the test section lacks of the plan's test data: each planned job folder not loaded
+    (its run not asked for, not run or not readable, or the folder without a valid trial) as
+    "<run id>/<job>", in plan order; then each other run asked for but not read, by its id.
+    [] when the verdicts rest on all of it. A run's loaded job folders are its "jobs"."""
+    runs = {r["run_id"]: r for r in section["runs"]}
+    out = []
+    for run_id, jobs in planned.items():
+        r = runs.get(run_id)
+        loaded = ({j["job"] for j in r.get("jobs") or []}
+                  if r is not None and r["status"] == OK else set())
+        out += [f"{run_id}/{job}" for job in jobs if job not in loaded]
+    out += [r["run_id"] for r in section["runs"]
+            if r["run_id"] not in planned and r["status"] != OK]
+    return out
 
 
 def has_errors(summary: Mapping) -> bool:
@@ -701,8 +733,8 @@ def group_lines(g: Mapping, indent: str = "  ", verdict_label: str = VERDICT_LAB
 
 def report_lines(summary: Mapping, out_dir: Path) -> list[str]:
     """What analyze-verify prints: the rule, then per data set its runs and groups. The test
-    data's verdicts are marked provisional when a test run was not read; the reference data's
-    are a reference only."""
+    data's verdicts are marked provisional when part of the plan's test data was not loaded
+    (missing_parts); the reference data's are a reference only."""
     lines = [f"확인 도우미 평가 ({PLAN}; 탐색 분석, 검정 없음; [ ]는 칸 부트스트랩 95% 구간)",
              f"경고 = 1단계 문서에 없는 값 또는 2단계 확신도 {CONF_THRESHOLD} 이하 "
              "(3단계 길이 주의는 따로 셈)"]
@@ -715,14 +747,14 @@ def report_lines(summary: Mapping, out_dir: Path) -> list[str]:
             state = (f"유효 시도 {r['n_valid']}개" if r["status"] == OK
                      else f"{r['status']}: {r['detail']}")
             lines.append(f"  {r['run_id']} ({r['tasks_dir']}): {state}")
-        missing = missing_runs(section)
         n_runs = sum(r["status"] == OK for r in section["runs"])
+        missing = missing_parts(section) if data == TEST else []
         if data == REFERENCE:
             label = REFERENCE_VERDICT_LABEL
         elif missing:
             label = PROVISIONAL_LABEL
             if n_runs:
-                lines.append(f"  판정은 일부 run만으로 낸 잠정 값입니다 (읽지 못한 run: "
+                lines.append(f"  판정은 계획한 시험 데이터의 일부만으로 낸 잠정 값입니다 (빠진 것: "
                              f"{', '.join(missing)})")
         else:
             label = VERDICT_LABEL

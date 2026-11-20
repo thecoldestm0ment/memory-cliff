@@ -318,6 +318,29 @@ def test_metrics_from_verify_summary(world):
     assert test["runs"] == [{"run_id": "run_post", "tasks_dir": "tasks", "status": "not run",
                              "n_valid": 0}] and test["groups"] == []
     assert data["sources"]["verify_summary"] == str(path)
+    # what the post-hoc section lacks of the plan, as analyze-verify's verdicts say
+    assert test["missing"] == saved["verdicts"]["missing"] == [
+        f"{run}/{job}" for run, jobs in verify.PLANNED_JOBS.items() for job in jobs]
+    assert ref["missing"] == []
+
+
+def test_sections_say_what_the_plan_lacks(world):
+    """run_post with batch 1 only (phases 10, 11): the post-hoc section lacks its phases 15, 16
+    and the other planned runs, computed here as from an analyze-verify summary."""
+    files = json.loads((world / "tasks" / LLAMA / "manifest.json").read_text())
+    write_job(world / "results" / "run_post" / "phase10", ("q8_0-q8_0",), files)
+    write_job(world / "results" / "run_post" / "phase11", ("q4_0-f16",), files)
+    runs = (("run1", "tasks"), ("run_post", "tasks"))
+    lacking = ["run_post/phase15", "run_post/phase16", "run_rot/phase13", "run_rot/phase14",
+               "run_rep2/phase12"]
+    ref, test = export(world, runs=runs)["metrics"]["sections"]
+    assert test["groups"] and test["missing"] == lacking and ref["missing"] == []
+    verify.analyze_verify(world / "results", world / "verify_out", [("run_post", "tasks")],
+                          [("run1", "tasks")], base_dir=world, table=fake_table(), reps=50)
+    path = world / "verify_out" / "summary.json"
+    ref, test = export(world, runs=runs, verify_summary_path=path)["metrics"]["sections"]
+    assert test["missing"] == lacking
+    assert json.loads(path.read_text(encoding="utf-8"))["verdicts"]["missing"] == lacking
 
 
 def test_post_hoc_run_is_labelled(world):
@@ -455,18 +478,19 @@ def _js_function(app: str, name: str) -> str:
 
 
 def test_verdict_table_marks_reference_and_provisional_verdicts():
-    """Reference (run1) verdicts are titled as a reference; post-hoc verdicts with a run not
-    read are provisional (the rule of verify.missing_runs); "confidence beats length" carries
-    the primary comparison's difference and its interval."""
+    """Reference (run1) verdicts are titled as a reference; post-hoc verdicts lacking part of
+    the plan's test data (the section's "missing", verify.missing_parts) are provisional;
+    "confidence beats length" carries the primary comparison's difference and its interval."""
     app = (DEMO / "app.js").read_text(encoding="utf-8")
     assert 'var REFERENCE_VERDICT_CAPTION = "참고 (기준을 정한 데이터 — 판정은 사후 데이터로)";' in app
     assert 'var PROVISIONAL = "일부 run만 — 잠정";' in app
     caption = _js_function(app, "verdictCaption")
     assert 'if (sec.data === "reference") return REFERENCE_VERDICT_CAPTION;' in caption
-    assert "if (missing.length) return VERDICT_CAPTION + \" — \" + PROVISIONAL" in caption
+    assert ("if (missing.length) return VERDICT_CAPTION + \" — \" + PROVISIONAL + \" (빠진 것: \""
+            in caption)
     section = _js_function(app, "renderSection")
-    assert ('var missing = sec.runs.filter(function (r) { return r.status !== "ok"; })'
-            in section)
+    assert 'var missing = sec.data === "reference" ? [] : sec.missing;' in section
+    assert "r.status !== \"ok\"" not in section           # not re-derived from run statuses
     assert "table(verdictCaption(sec, missing)" in section
     assert '"미리 정한 판정", ["묶음"' not in section
     assert "확신도가 길이보다 낫다 (차이, 95% 구간)" in section

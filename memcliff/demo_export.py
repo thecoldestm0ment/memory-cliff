@@ -99,7 +99,7 @@ PAGE_KEYS = {
     "fit": ("doc_length", "lo", "hi", "extrapolated", "capped"),
     "reliable": ("scenario", "length", "reliable_lo", "reliable_hi", "censored", "stop_reason"),
     "metrics": ("source", "path", "created", "sections"),
-    "section": ("data", "label", "runs", "groups"),
+    "section": ("data", "label", "runs", "missing", "groups"),
     "metrics_run": ("run_id", "tasks_dir", "status", "n_valid"),
     "group": ("group_by", "group", "n", "n_warn", "warn_rate", "warn_rate_ci", "n_wrong",
               "n_target", "n_caught", "recall", "recall_ci", "n_caught_wrong",
@@ -357,8 +357,15 @@ def _section_groups(groups: Sequence[Mapping]) -> list[dict]:
     return [{k: v for k, v in g.items() if k != "data"} for g in groups if g.get("n")]
 
 
+def _section_missing(data: str, runs: Sequence[Mapping]) -> list[str]:
+    """What the post-hoc section lacks of the plan's test data (verify.missing_parts: the
+    verdicts are provisional when not []); [] for the reference data."""
+    return verify.missing_parts({"runs": list(runs)}) if data == TEST else []
+
+
 def metrics_from_summary(summary: Mapping, path: str) -> dict:
-    """The warning metrics of an analyze-verify summary.json, as written."""
+    """The warning metrics of an analyze-verify summary.json, as written, and per section what
+    it lacks of the plan's test data (from its runs' loaded job folders)."""
     sections = []
     for data in (REFERENCE, TEST):
         sec = summary.get(data) or {}
@@ -366,6 +373,7 @@ def metrics_from_summary(summary: Mapping, path: str) -> dict:
                  "status": r.get("status"), "n_valid": r.get("n_valid")}
                 for r in sec.get("runs") or []]
         sections.append({"data": data, "label": DATA_LABELS[data], "runs": runs,
+                         "missing": _section_missing(data, sec.get("runs") or []),
                          "groups": _section_groups(sec.get("groups") or [])})
     return {"source": "analyze-verify", "path": path, "created": summary.get("created"),
             "sections": sections}
@@ -374,14 +382,18 @@ def metrics_from_summary(summary: Mapping, path: str) -> dict:
 def metrics_computed(checked: Mapping[str, Sequence[pd.DataFrame]],
                      infos: Sequence[Mapping], reps: int, seed: int) -> dict:
     """The warning metrics computed here by verify.group_rows (the functions analyze-verify
-    uses) on the checked trials of the exported runs, per data set."""
+    uses) on the checked trials of the exported runs, per data set, and what the post-hoc
+    section lacks of the plan's test data."""
     sections = []
     for data in (REFERENCE, TEST):
         frames = list(checked.get(data) or [])
         frame = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        mine = [i for i in infos if i["data"] == data]
         runs = [{"run_id": i["run_id"], "tasks_dir": i["tasks_dir"], "status": verify.OK,
-                 "n_valid": i["n_valid"]} for i in infos if i["data"] == data]
+                 "n_valid": i["n_valid"]} for i in mine]
+        loaded = [{"run_id": i["run_id"], "status": verify.OK, "jobs": i["jobs"]} for i in mine]
         sections.append({"data": data, "label": DATA_LABELS[data], "runs": runs,
+                         "missing": _section_missing(data, loaded),
                          "groups": _section_groups(verify.group_rows(frame, data, reps, seed))})
     return {"source": "export-demo", "path": None, "created": None, "sections": sections}
 
