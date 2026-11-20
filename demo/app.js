@@ -167,8 +167,9 @@
     if (r.correct) return badge("ok", "✓ 맞음");
     return badge("bad", "✗ 틀림 · " + (FAILURES[r.failure] || r.failure));
   }
-  function warnBadge(r) {
-    if (r.warn) return badge("warn", "⚠ 경고");
+  /* warn: 시도는 t.check.warn, 설정별 답(results, f16, short)은 r.warn — 객체가 아니라 그 값을 넘긴다 */
+  function warnBadge(warn) {
+    if (warn === true) return badge("warn", "⚠ 경고");
     return badge("neutral", "경고 없음");
   }
   function verdictNode(c) {
@@ -334,7 +335,7 @@
   function trialItem(t) {
     var value = t.check.extracted !== null ? t.check.extracted : t.output.trim();
     return el("button", { type: "button", class: "item", "data-id": t.id }, [
-      el("span", { class: "badges" }, [gradeBadge(t), warnBadge(t), t.data !== "reference" ? badge("src", DATA_LABEL[t.data]) : null]),
+      el("span", { class: "badges" }, [gradeBadge(t), warnBadge(t.check.warn), t.data !== "reference" ? badge("src", DATA_LABEL[t.data]) : null]),
       el("span", { class: "meta", text: modelShort(t.model_id) + " · " + kvShort(t.kv) + " · " + scName(t.scenario) + " · " + tokens(t.length) }),
       el("span", { class: "preview", text: "답: " + (value || "(빈 답)") })
     ]);
@@ -413,7 +414,7 @@
     var value = r.extracted !== null && r.extracted !== undefined ? r.extracted : r.output.trim();
     return [
       el("p", { class: "answer-text", text: value || "(빈 답)" }),
-      el("p", { class: "badges" }, [gradeBadge(r), warnBadge(r)]),
+      el("p", { class: "badges" }, [gradeBadge(r), warnBadge(r.warn)]),
       el("p", { class: "small", text: "확신도 " + conf3(r.confidence) + (r.run_id ? " · " + r.run_id : "") })
     ];
   }
@@ -663,7 +664,7 @@
       var block = el("div", { class: "lblock" }, [el("h3", { text: modelName(row.model_id) + " — " + kvName(row.kv) })]);
       block.appendChild(axis());
       var fit = row.fit;
-      block.appendChild(lrow("들어가는 길이 (" + R.fit_gpu_gib + " GiB GPU)", "fit", fit ? fit.doc_length : null,
+      block.appendChild(lrow("들어가는 길이 (" + R.fit_gpu_gib + " GiB GPU, 계산)", "fit", fit ? fit.doc_length : null,
         fit ? fit.lo : null, fit ? fit.hi : null, fitText(fit),
         fit && fit.lo !== null ? "여유 메모리 " + R.reserve_range_gib[1] + "~" + R.reserve_range_gib[0] + " GiB: " + tokens(fit.lo) + "~" + tokens(fit.hi) : null));
       var gaps = [];
@@ -686,10 +687,11 @@
   }
   function initLengths() {
     $("gib-1").textContent = R.fit_gpu_gib;
+    $("gib-2").textContent = R.fit_gpu_gib;
     var lg = $("lengths-legend");
     clear(lg);
-    lg.appendChild(el("span", {}, [el("span", { class: "lkey fit" }), "들어가는 길이 (여유 메모리 " + R.reserve_gib + " GiB, 가는 선은 " + R.reserve_range_gib[0] + "~" + R.reserve_range_gib[1] + " GiB 범위)"]));
-    lg.appendChild(el("span", {}, [el("span", { class: "lkey rel" }), "믿을 수 있는 길이 (정답률 " + Math.round(R.reliable_threshold * 100) + "% 이상, 가는 선은 95% 구간)"]));
+    lg.appendChild(el("span", {}, [el("span", { class: "lkey fit" }), "들어가는 길이 (계산: 여유 메모리 " + R.reserve_gib + " GiB, 가는 선은 " + R.reserve_range_gib[0] + "~" + R.reserve_range_gib[1] + " GiB 범위)"]));
+    lg.appendChild(el("span", {}, [el("span", { class: "lkey rel" }), "믿을 수 있는 길이 (측정: 정답률 " + Math.round(R.reliable_threshold * 100) + "% 이상, 가는 선은 95% 구간)"]));
     lg.appendChild(el("span", { text: "“끝까지” = 실험한 가장 긴 문서(" + tokens(R.max_length) + ")까지 " + Math.round(R.reliable_threshold * 100) + "% 이상" }));
     var gapRows = D.lengths.filter(function (row) {
       return row.fit && row.reliable.some(function (rel) { return rel.length === null || rel.length < row.fit.doc_length; });

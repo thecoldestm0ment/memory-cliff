@@ -413,6 +413,41 @@ def test_schema_has_what_the_page_reads(world):
                 assert re.search(rf"\.{key}\b", app), f"app.js does not read .{key} ({kind})"
 
 
+def test_list_warning_badge_reads_the_trials_warn(world):
+    """A trial keeps its warning under "check" and a per-setting result (results, f16, short)
+    at the top: warnBadge takes the warning itself, and the list item passes t.check.warn
+    (passing the trial made every list badge read "경고 없음")."""
+    data = export(world)
+    trial = data["trials"][0]
+    assert "warn" not in trial and isinstance(trial["check"]["warn"], bool)
+    assert all("warn" in r and "check" not in r for t in data["trials"]
+               for r in (t["f16"], t["short"]) if r is not None)
+    assert {t["check"]["warn"] for t in data["trials"]} == {True, False}
+    app = (DEMO / "app.js").read_text(encoding="utf-8")
+    fn = re.search(r"function warnBadge\((\w+)\) \{(.*?)\n  \}", app, re.S)
+    assert fn and fn.group(1) == "warn"
+    assert 'if (warn === true) return badge("warn", "⚠ 경고");' in fn.group(2)
+    calls = [c for c in re.findall(r"warnBadge\(([^)]*)\)", app) if c != "warn"]
+    assert calls and all(re.fullmatch(r"\w+(\.check)?\.warn", c) for c in calls), calls
+    item = re.search(r"function trialItem\(t\) \{.*?\n  \}", app, re.S).group(0)
+    assert "warnBadge(t.check.warn)" in item
+    block = re.search(r"function resultBlock\(r, emptyText\) \{.*?\n  \}", app, re.S).group(0)
+    assert "warnBadge(r.warn)" in block
+
+
+def test_lengths_tab_says_the_fit_length_is_computed():
+    html = (DEMO / "index.html").read_text(encoding="utf-8")
+    note = re.search(r'<p class="srcnote" id="lengths-source">(.*?)</p>', html, re.S).group(1)
+    assert "두 길이 모두" not in html
+    assert "믿을 수 있는 길이</b>는 run1에서 잰 값" in note
+    assert "들어가는 길이</b>는 잰 값이 아니라 계산한 값" in note
+    assert "1,024토큰 단위로 내린" in note and "2,048토큰을 뺐습니다" in note
+    app = (DEMO / "app.js").read_text(encoding="utf-8")
+    assert '" GiB GPU, 계산)"' in app                   # the fit bar's label
+    assert '"들어가는 길이 (계산: 여유 메모리 "' in app     # the legend
+    assert '"믿을 수 있는 길이 (측정: 정답률 "' in app
+
+
 def test_page_files_work_offline():
     html = (DEMO / "index.html").read_text(encoding="utf-8")
     assert '<html lang="ko">' in html and 'name="viewport"' in html and 'charset="utf-8"' in html
