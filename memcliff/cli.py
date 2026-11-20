@@ -82,6 +82,14 @@ Commands, in the order docs/runbook.md uses them:
                 (server_command at ctx 131072, --gpus, --port, slot ctx and K/V types checked)
                 and stop it at the end. --split asks again on pieces of at most 30,720 tokens
                 cut at line boundaries, overlapping by at least 512; --json prints JSON
+  export-demo   at home: demo/data.js, the data of the offline demo page demo/index.html
+                (memcliff/demo_export.py) from --run RUN=TASKS (default run1=tasks): per
+                model, KV condition and scenario every wrong answer and 2 correct ones per
+                length with the three checks, evidence lines, a document excerpt and what to do
+                after a warning; the two lengths (run1 fit length at 12 GiB from --summary,
+                reliable length); the warning metrics of --verify-summary (default
+                analysis/verify/summary.json when it exists, else computed by the same
+                functions). Exit 2 if an input is missing or the file would pass 10 MB
 
 GPUs (design 12-A): check, gen-tasks, dry-run, copy-check, run, rerun-subset and
 placement-check (required there) take --gpus 0,1 (GPU numbers as nvidia-smi shows them).
@@ -1879,6 +1887,26 @@ def cmd_analyze_verify(args: argparse.Namespace) -> int:
     return 1 if verify.has_errors(summary) else 0
 
 
+def cmd_export_demo(args: argparse.Namespace) -> int:
+    from memcliff import analysis, demo_export   # pandas/scipy only for this command
+
+    runs = tuple(args.run) if args.run else demo_export.DEFAULT_RUNS
+    summary = Path(args.summary or demo_export.DEFAULT_SUMMARY)
+    vsum = args.verify_summary
+    if vsum is None and Path(demo_export.DEFAULT_VERIFY_SUMMARY).is_file():
+        vsum = demo_export.DEFAULT_VERIFY_SUMMARY
+    out = Path(args.out)
+    try:
+        data = demo_export.export_demo(Path(args.results_dir), out, runs, summary_path=summary,
+                                       verify_summary_path=None if vsum is None else Path(vsum))
+    except (demo_export.DemoExportError, analysis.AnalysisError) as e:
+        _err(f"export-demo: {e}")
+        return 2
+    for line in demo_export.report_lines(data, out):
+        _say(line)
+    return 0
+
+
 def _note(msg: str) -> None:
     """A progress line on stderr (ask --json keeps stdout for the JSON)."""
     print(msg, file=sys.stderr, flush=True)
@@ -2552,6 +2580,22 @@ def _parser() -> argparse.ArgumentParser:
                         "boundaries, overlapping by at least 512) and compare the answers")
     q.add_argument("--json", action="store_true", help="print the result as JSON")
     q.set_defaults(func=cmd_ask)
+
+    x = sub.add_parser("export-demo",
+                       help="the data file of the offline demo page demo/index.html (at home)")
+    x.add_argument("--results-dir", default="results", help="default: results")
+    x.add_argument("--run", type=_run_tasks, action="append", default=None, metavar="RUN=TASKS",
+                   help="a run to show and its task folder (repeatable; default: run1=tasks); "
+                        "run1 is shown as 기준 데이터, any other run as 사후 데이터")
+    x.add_argument("--summary", default=None, metavar="FILE",
+                   help="run1's analyze summary.json, for the fit lengths (default: "
+                        "analysis/run1/summary.json)")
+    x.add_argument("--verify-summary", default=None, metavar="FILE",
+                   help="analyze-verify summary.json whose warning metrics to show (default: "
+                        "analysis/verify/summary.json if it exists, else computed here by the "
+                        "same functions)")
+    x.add_argument("--out", default="demo/data.js", help="default: demo/data.js")
+    x.set_defaults(func=cmd_export_demo)
     return p
 
 
