@@ -191,6 +191,7 @@ def test_trial_content(world):
     # evidence: the line holding the value (line 3) cut around it, the line before it to its end
     (ev,) = t["evidence"]
     assert ev["line"] == 3 and [s["line"] for s in ev["lines"]] == [2, 3, 4]
+    assert t["evidence_total"] == 1               # how many lines hold the value
     before, hit, after = ev["lines"]
     assert OTHER in hit["text"] and len(hit["text"]) <= len(OTHER) + 2 * EVIDENCE_CHARS
     assert hit["cut_right"] and not hit["cut_left"]
@@ -446,6 +447,74 @@ def test_lengths_tab_says_the_fit_length_is_computed():
     assert '" GiB GPU, 계산)"' in app                   # the fit bar's label
     assert '"들어가는 길이 (계산: 여유 메모리 "' in app     # the legend
     assert '"믿을 수 있는 길이 (측정: 정답률 "' in app
+
+
+def _js_function(app: str, name: str) -> str:
+    """The source of `function <name>(...) { ... }` in app.js (two-space indent)."""
+    return re.search(rf"\n  function {name}\(.*?\n  \}}", app, re.S).group(0)
+
+
+def test_verdict_table_marks_reference_and_provisional_verdicts():
+    """Reference (run1) verdicts are titled as a reference; post-hoc verdicts with a run not
+    read are provisional (the rule of verify.missing_runs); "confidence beats length" carries
+    the primary comparison's difference and its interval."""
+    app = (DEMO / "app.js").read_text(encoding="utf-8")
+    assert 'var REFERENCE_VERDICT_CAPTION = "참고 (기준을 정한 데이터 — 판정은 사후 데이터로)";' in app
+    assert 'var PROVISIONAL = "일부 run만 — 잠정";' in app
+    caption = _js_function(app, "verdictCaption")
+    assert 'if (sec.data === "reference") return REFERENCE_VERDICT_CAPTION;' in caption
+    assert "if (missing.length) return VERDICT_CAPTION + \" — \" + PROVISIONAL" in caption
+    section = _js_function(app, "renderSection")
+    assert ('var missing = sec.runs.filter(function (r) { return r.status !== "ok"; })'
+            in section)
+    assert "table(verdictCaption(sec, missing)" in section
+    assert '"미리 정한 판정", ["묶음"' not in section
+    assert "확신도가 길이보다 낫다 (차이, 95% 구간)" in section
+    assert ("pp(c.recall_minus_length) + \" \" + ciText(c.recall_minus_length_ci, true)"
+            in section)
+    assert "yesNo(g.verdicts.helpful, ref)" in section
+    assert 'if (reference) return badge("neutral", v ? "예" : "아니오");' in _js_function(app, "yesNo")
+
+
+def test_lengths_note_is_limited_to_the_measured_kinds():
+    app = (DEMO / "app.js").read_text(encoding="utf-8")
+    assert "✓ 들어가는 길이 안쪽은 모두 믿을 수 있는 길이 안입니다." not in app
+    lengths = _js_function(app, "renderLengths")
+    assert '"✓ 잰 질문 종류(" + measured + ")에서는 들어가는 길이 안쪽이 모두' in lengths
+    assert '" (잰 질문 종류: " + measured + ")"' in lengths
+    assert "row.reliable.map(function (rel) { return scName(rel.scenario); })" in _js_function(
+        app, "measuredText")
+    summary = _js_function(app, "initLengths")
+    assert '"잰 질문 종류에서 보면, 모델·압축 설정 "' in summary
+    assert "재지 않은 질문 종류는 알 수 없습니다." in summary
+
+
+def test_no_evidence_text_follows_check_1():
+    """S3c is compared with punctuation and spacing ignored: in the document (absent false) with
+    no literal line is not "not in the document"."""
+    app = (DEMO / "app.js").read_text(encoding="utf-8")
+    fn = _js_function(app, "noEvidenceText")
+    assert "if (c.absent === true) return \"모델이 답한 값 \"" in fn
+    assert ('return "문장부호·띄어쓰기를 무시하면 문서에 있으나, 그대로 적힌 줄은 찾지 '
+            '못했습니다.";') in fn
+    assert fn.index("c.absent === true") < fn.index("문장부호·띄어쓰기를 무시하면")
+    assert "noEvidenceText(t)" in _js_function(app, "renderTrial")
+
+
+def test_page_shows_the_evidence_count_number_note_and_check_2():
+    app = (DEMO / "app.js").read_text(encoding="utf-8")
+    count = _js_function(app, "evidenceCount")
+    assert '"값이 든 줄 총 " + fmtInt(total) + "개 중 처음 " + shown + "개"' in count
+    assert "evidenceCount(t)" in _js_function(app, "renderTrial")
+    # numbers are compared as bare digits (ask's NUMBER_SCENARIOS), said where check 1 fails
+    assert "var NUMBER_SCENARIOS = { S2: true, S7: true };" in app
+    assert ask.NUMBER_SCENARIOS == ("S2", "S7")
+    assert f'var NUMBER_COMPARE_NOTE = " {ask.NUMBER_COMPARE_NOTE}";' in app
+    assert "numberNote(t.scenario)" in _js_function(app, "stageRows")
+    # the gauge reads check 2's own result, not the rounded confidence against 0.79
+    gauge = _js_function(app, "gauge")
+    assert "var low = lowConfidence === true;" in gauge and "conf <= thr" not in gauge
+    assert "gauge(c.confidence, c.low_confidence)" in app
 
 
 def test_page_files_work_offline():

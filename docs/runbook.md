@@ -668,6 +668,45 @@ PS> Get-FileHash memcliff_run_post.tar.gz -Algorithm SHA256
 
 ---
 
+## 15단계 (집): 확인 도우미 — `analyze-verify`, `export-demo`, `ask` (docs/verifier_plan.md)
+서버가 아니라 **집에서** 한다. 판정 기준(확신도 0.79 이하, 세 단계, 미리 정한 판정)은 `docs/verifier_plan.md`에 사후 데이터를 보기 전에 고정했다. 명령은 run1을 분석한 집의 작업 폴더(`results/run1`, `tasks/`, `analysis/run1/`이 있는 곳)에서, 저장소의 Python 환경으로 실행한다.
+
+1. **사후 데이터를 읽기 전에 이 커밋을 태그로 고정한다** (예: `git tag verifier-frozen`). 집 저장소에서, 묶음을 풀기 전에:
+```bash
+$ git log -1 --oneline
+$ git tag verifier-frozen
+```
+2. **묶음 풀기**: 14단계의 묶음은 `results/run_post`, `results/run_rot`, `results/run_rep2`로 푼다. 묶음 안의 `tasks/*/manifest.json`은 풀지 않는다(집의 과제를 그대로 쓴다). `run_post`는 2차 묶음(`batch2` 폴더, 단계 10·11·15·16이 모두 들어 있다)을 푼다(2차를 하지 않았으면 1차 묶음). 아래 `/mnt/e/memcliff-results`는 묶음을 받은 폴더로 바꾼다.
+```bash
+$ tar xzf /mnt/e/memcliff-results/batch2/memcliff_run_post.tar.gz results/run_post
+$ tar xzf /mnt/e/memcliff-results/memcliff_run_rot.tar.gz results/run_rot
+$ tar xzf /mnt/e/memcliff-results/memcliff_run_rep2.tar.gz results/run_rep2
+```
+3. **`tasks_rep2` 확인**: 묶음에는 없다. 집에서 다시 만든 `tasks_rep2`를 쓰고, sha256 앞 16자리가 14단계 표의 값과 같은지 본다:
+```bash
+$ sha256sum tasks_rep2/gemma3-12b-q4km/S1.jsonl     # 6584267ac372b6b9로 시작해야 한다
+```
+4. **평가** (`analysis/verify/`에 `summary.json`, `metrics.csv`):
+```bash
+$ python -m memcliff analyze-verify
+```
+- 기본으로 `run_post`·`run_rot`(과제 `tasks`), `run_rep2`(과제 `tasks_rep2`)를 시험 데이터로, run1을 기준을 정한 데이터(참고)로 읽는다.
+- `판정 (일부 run만 — 잠정)`이 보이면 읽지 못한 run이 있다(`summary.json`의 `verdicts`에 `"complete": false`, `missing_runs`). 그 판정은 최종 결과로 쓰지 않는다. 종료 코드 1이면 읽다가 오류가 난 run이 있다.
+5. **시연 페이지**: 저장소의 `demo/data.js`(run1만, 커밋된 것)는 그대로 두고, 페이지 폴더를 복사해 그 안에 만든다. `analysis/verify/summary.json`이 있으면 그 값을 경고 성적으로 쓴다.
+```bash
+$ cp -r ~/memory-cliff/demo demo_posthoc
+$ python -m memcliff export-demo --run run1=tasks --run run_post=tasks --run run_rot=tasks --run run_rep2=tasks_rep2 --out demo_posthoc/data.js
+```
+- `demo_posthoc/index.html`을 브라우저로 연다(인터넷 없이 열린다). 10 MB를 넘으면 만들지 않고 종료 코드 2로 멈춘다.
+6. **질문 하나 확인** (`ask`, 아무 때나): 모델과 압축을 주면 llama-server를 직접 띄우고 끝나면 끈다. 이미 떠 있는 서버는 `--url`로 쓴다(이 컴퓨터가 아닌 주소면 문서 전체가 그 주소로 간다는 알림이 나온다).
+```bash
+$ python -m memcliff ask --doc doc.txt --question "What is the access code for the old archive room?" --kind number --model-id llama31-8b-q4km --kv q4_0-q4_0
+$ python -m memcliff ask --doc doc.txt --question "What is the access code for the old archive room?" --kind number --url http://127.0.0.1:8090 --split
+```
+- `--kind`: `number`(5~9자리 숫자), `hash`(8자리 이상 16진수), `ip`(IPv4), `text`(문장). 값을 뽑지 못한 답은 거절이 아니라 `값을 뽑지 못함`으로 나온다. `--split`은 문서를 30,720토큰 이하 조각으로 나눠 다시 묻고, `--json`은 결과를 JSON으로 낸다.
+
+---
+
 ## 중단된 뒤 이어서 하기
 - **같은 명령을 다시 실행하면 된다** (새 창이면 셸 설정 줄부터). 이미 기록된 시도는 건너뛰고, 요청 실패로 기록된 시도는 다시 돌린다. 결과 파일 마지막 줄이 쓰다 만 상태(줄바꿈 없이 끝남)면 그 시도만 다시 한다.
 - 더 할 것이 없는 조건은 `[C1 f16-f16] complete: ...`로 넘어간다. `run --phases`는 다 잰 단계를 `phase N: already complete (...); skipped`로 건너뛰고 멈춘 단계부터 잇는다.

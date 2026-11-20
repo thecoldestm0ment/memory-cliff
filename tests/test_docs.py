@@ -348,6 +348,37 @@ def test_runbook_memcliff_commands_parse():
             pytest.fail(f"the runbook command does not parse: {command}")
 
 
+def test_runbook_home_verifier_step():
+    # the home step of the answer checks (docs/verifier_plan.md): the commit is tagged before
+    # the post-hoc data is read; the bundles go to results/run_post, run_rot, run_rep2 (their
+    # tasks manifests not unpacked); tasks_rep2 is home's, checked by sha256; then the commands
+    step = _section(RUNBOOK, "15단계 (집)")
+    for phrase in ("사후 데이터를 읽기 전에 이 커밋을 태그로 고정한다", "git tag verifier-frozen",
+                   "results/run_post", "results/run_rot", "results/run_rep2", "tasks_rep2",
+                   "sha256sum tasks_rep2/gemma3-12b-q4km/S1.jsonl", "6584267ac372b6b9",
+                   "일부 run만 — 잠정", "missing_runs"):
+        assert phrase in step, phrase
+    assert step.index("git tag verifier-frozen") < step.index("tar xzf")
+    for line in step.splitlines():
+        if line.startswith("$ tar xzf "):
+            run = line.rsplit("memcliff_", 1)[1].split(".tar.gz", 1)[0]
+            assert line.endswith(f".tar.gz results/{run}"), line      # results only
+    commands = [line[len("$ python -m memcliff "):] for line in step.splitlines()
+                if line.startswith("$ python -m memcliff ")]
+    parsed = [cli._parser().parse_args(shlex.split(c)) for c in commands]
+    assert [a.command for a in parsed] == ["analyze-verify", "export-demo", "ask", "ask"]
+    assert parsed[0].run is None and parsed[0].reference is None      # the defaults
+    assert parsed[1].run == [("run1", "tasks"), ("run_post", "tasks"), ("run_rot", "tasks"),
+                             ("run_rep2", "tasks_rep2")]
+    assert parsed[1].out == "demo_posthoc/data.js"          # the committed demo/data.js stays
+    assert (parsed[2].model_id, parsed[2].kv.label, parsed[2].url) == (
+        "llama31-8b-q4km", "q4_0-q4_0", None)
+    assert parsed[3].url == "http://127.0.0.1:8090" and parsed[3].split
+    # the step order of the runbook: after step 14, before the resume notes
+    assert RUNBOOK.index("\n## 14단계") < RUNBOOK.index("\n## 15단계 (집)") < RUNBOOK.index(
+        "\n## 중단된 뒤 이어서 하기")
+
+
 def test_runbook_script_options_exist():
     for command in _runbook_commands():
         words = _words(command)

@@ -60,6 +60,10 @@
   var FAILURES = { partial: "일부만 맞은 값", wrong_value: "다른 값", refusal: "답하지 않음" };
   var DATA_LABEL = { reference: "기준 데이터", test: "사후 데이터" };
   var MONO_SCENARIOS = { S6: true };
+  // 숫자 값은 쉼표·공백을 뺀 숫자만으로 문서와 비교한다 (memcliff/ask.py NUMBER_SCENARIOS)
+  var NUMBER_SCENARIOS = { S2: true, S7: true };
+  var NUMBER_COMPARE_NOTE = " (쉼표·공백 없이 비교)";
+  function numberNote(sc) { return NUMBER_SCENARIOS[sc] ? NUMBER_COMPARE_NOTE : ""; }
 
   function modelName(id) { return MODELS[id] ? MODELS[id].name : id; }
   function modelShort(id) { return MODELS[id] ? MODELS[id].short : id; }
@@ -187,7 +191,7 @@
     var one;
     if (R.literal_scenarios.indexOf(t.scenario) < 0) one = [badge("neutral", "해당 없음"), "문장 질문은 값을 뽑지 않음"];
     else if (c.absent === null) one = [badge("neutral", "뽑은 값 없음"), "답에서 값을 찾지 못함"];
-    else if (c.absent) one = [badge("warn", "⚠ 문서에 없음"), "모델이 답한 값 " + c.extracted + "이(가) 문서에 그대로 없음"];
+    else if (c.absent) one = [badge("warn", "⚠ 문서에 없음"), "모델이 답한 값 " + c.extracted + "이(가) 문서에 그대로 없음" + numberNote(t.scenario)];
     else one = [badge("ok", "✓ 문서에 있음"), "모델이 답한 값이 문서에 있음 (그 줄이 질문에 맞는 줄인지는 따로 확인)"];
     var two;
     if (c.confidence === null) two = [badge("neutral", "판정 못 함"), "확률을 받지 못함"];
@@ -211,12 +215,13 @@
       el("li", {}, [el("span", { class: "name", text: "3단계 길이" }), el("span", { class: "desc" }, three)])
     ]);
   }
-  function gauge(conf) {
+  /* low: 시도의 check.low_confidence (반올림한 conf로 다시 판정하지 않는다) */
+  function gauge(conf, lowConfidence) {
     var thr = R.conf_threshold;
     if (conf === null || conf === undefined) {
       return el("p", { class: "gauge-text", text: "확률을 받지 못해 확신도를 계산하지 못했습니다." });
     }
-    var low = conf <= thr;
+    var low = lowConfidence === true;
     var label = "확신도 " + conf3(conf) + ", 기준 " + thr + (low ? " 이하라 확신 낮음" : "보다 높아 통과");
     var w = Math.max(0, Math.min(1, conf)) * 100;
     return el("div", { class: "gauge-wrap" }, [
@@ -409,6 +414,22 @@
     return el("p", { class: "grading" }, ["정답과 다른 글자 " + n + "개 (" + v.length + "글자 중): ", line]);
   }
 
+  /* "값이 든 줄 N개" 또는 처음 몇 줄만 보일 때 "값이 든 줄 총 N개 중 처음 k개" (ask와 같은 말) */
+  function evidenceCount(t) {
+    var shown = t.evidence.length, total = t.evidence_total;
+    return total > shown ? "값이 든 줄 총 " + fmtInt(total) + "개 중 처음 " + shown + "개"
+      : "값이 든 줄 " + fmtInt(total) + "개";
+  }
+  /* 근거 줄이 없는 까닭: 1단계 결과(c.absent)에 맞춘다. S3c는 문장부호·띄어쓰기를 무시하고 비교하므로
+     문서에 있다(absent === false)고 나와도 그대로 적힌 줄이 없을 수 있다 */
+  function noEvidenceText(t) {
+    var c = t.check;
+    if (R.literal_scenarios.indexOf(t.scenario) < 0) return "문장 질문은 값을 뽑지 않아 근거 줄이 없습니다.";
+    if (c.extracted === null) return "답에서 값을 뽑지 못해 근거 줄이 없습니다.";
+    if (c.absent === true) return "모델이 답한 값 " + c.extracted + "이(가) 문서에 없어" + numberNote(t.scenario) + " 근거 줄이 없습니다.";
+    return "문장부호·띄어쓰기를 무시하면 문서에 있으나, 그대로 적힌 줄은 찾지 못했습니다.";
+  }
+
   function resultBlock(r, emptyText) {
     if (!r) return [el("p", { class: "small", text: emptyText })];
     var value = r.extracted !== null && r.extracted !== undefined ? r.extracted : r.output.trim();
@@ -450,7 +471,7 @@
     if (diff) art.appendChild(diff);
 
     art.appendChild(el("h3", { text: "확신도" }));
-    art.appendChild(gauge(c.confidence));
+    art.appendChild(gauge(c.confidence, c.low_confidence));
 
     art.appendChild(el("h3", { text: "세 단계 확인" }));
     art.appendChild(stageRows(t));
@@ -458,14 +479,11 @@
     art.appendChild(el("h3", { text: "근거 줄" }));
     var mono = !!MONO_SCENARIOS[t.scenario];
     if (t.evidence.length) {
-      art.appendChild(el("p", { class: "small", text: "모델이 답한 값이 들어 있는 줄과 그 앞뒤 줄입니다(▶가 그 줄, 긴 줄은 값 둘레만). 이 줄이 질문에 맞는 줄인지 보세요." }));
+      art.appendChild(el("p", { class: "small", text: evidenceCount(t) + ", 모델이 답한 값이 들어 있는 줄과 그 앞뒤 줄입니다(▶가 그 줄, 긴 줄은 값 둘레만). 이 줄이 질문에 맞는 줄인지 보세요." }));
       art.appendChild(legend());
       t.evidence.forEach(function (e) { art.appendChild(docBlock(e.lines, e.line, task.answer, c.extracted, mono)); });
     } else {
-      var why = R.literal_scenarios.indexOf(t.scenario) < 0 ? "문장 질문은 값을 뽑지 않아 근거 줄이 없습니다."
-        : c.extracted === null ? "답에서 값을 뽑지 못해 근거 줄이 없습니다."
-          : "모델이 답한 값 " + c.extracted + "이(가) 문서에 없어 근거 줄이 없습니다.";
-      art.appendChild(el("p", { class: "guide-none", text: why }));
+      art.appendChild(el("p", { class: "guide-none", text: noEvidenceText(t) }));
     }
 
     art.appendChild(el("h3", { text: "문서 발췌" }));
@@ -642,6 +660,13 @@
     var t = fit.capped ? tokens(fit.doc_length) + " 이상" : tokens(fit.doc_length);
     return fit.extrapolated ? t + " (측정 범위 밖으로 늘려 계산)" : t;
   }
+  /* run1에서 믿을 수 있는 길이를 잰 질문 종류 (이 설정의 reliable 줄) */
+  function measuredText(row) {
+    return row.reliable.map(function (rel) { return scName(rel.scenario); }).join(", ");
+  }
+  function hasGap(row) {
+    return row.reliable.some(function (rel) { return rel.length === null || rel.length < row.fit.doc_length; });
+  }
   function lrow(label, cls, value, lo, hi, text, title) {
     var track = el("div", { class: "ltrack", role: "img", "aria-label": label + ": " + text });
     if (value !== null && value !== undefined) track.appendChild(el("div", { class: "lbar " + cls, style: "width:" + pos(value) }));
@@ -677,10 +702,11 @@
         }
       });
       if (!row.reliable.length) block.appendChild(el("p", { class: "small", text: "이 설정의 믿을 수 있는 길이는 run1에서 재지 않았습니다." }));
+      var measured = measuredText(row);
       if (fit && gaps.length) {
-        block.appendChild(el("p", { class: "lnote", text: "⚠ 들어가지만 믿기 어려운 구간 — " + gaps.join(" / ") }));
+        block.appendChild(el("p", { class: "lnote", text: "⚠ 들어가지만 믿기 어려운 구간 — " + gaps.join(" / ") + " (잰 질문 종류: " + measured + ")" }));
       } else if (fit && row.reliable.length) {
-        block.appendChild(el("p", { class: "lnote fine", text: "✓ 들어가는 길이 안쪽은 모두 믿을 수 있는 길이 안입니다." }));
+        block.appendChild(el("p", { class: "lnote fine", text: "✓ 잰 질문 종류(" + measured + ")에서는 들어가는 길이 안쪽이 모두 믿을 수 있는 길이 안입니다. 재지 않은 질문 종류는 알 수 없습니다." }));
       }
       body.appendChild(block);
     });
@@ -693,12 +719,12 @@
     lg.appendChild(el("span", {}, [el("span", { class: "lkey fit" }), "들어가는 길이 (계산: 여유 메모리 " + R.reserve_gib + " GiB, 가는 선은 " + R.reserve_range_gib[0] + "~" + R.reserve_range_gib[1] + " GiB 범위)"]));
     lg.appendChild(el("span", {}, [el("span", { class: "lkey rel" }), "믿을 수 있는 길이 (측정: 정답률 " + Math.round(R.reliable_threshold * 100) + "% 이상, 가는 선은 95% 구간)"]));
     lg.appendChild(el("span", { text: "“끝까지” = 실험한 가장 긴 문서(" + tokens(R.max_length) + ")까지 " + Math.round(R.reliable_threshold * 100) + "% 이상" }));
-    var gapRows = D.lengths.filter(function (row) {
-      return row.fit && row.reliable.some(function (rel) { return rel.length === null || rel.length < row.fit.doc_length; });
-    });
+    var gapRows = D.lengths.filter(function (row) { return row.fit && hasGap(row); });
     var sum = $("lengths-summary");
-    sum.textContent = "모델·압축 설정 " + D.lengths.length + "개 중 " + gapRows.length + "개는 들어가지만 믿기 어려운 구간이 있습니다" +
-      (gapRows.length ? ": " + gapRows.map(function (r) { return modelShort(r.model_id) + " " + kvShort(r.kv); }).join(", ") + "." : ".");
+    sum.textContent = "잰 질문 종류에서 보면, 모델·압축 설정 " + D.lengths.length + "개 중 " + gapRows.length +
+      "개는 들어가지만 믿기 어려운 구간이 있습니다" +
+      (gapRows.length ? ": " + gapRows.map(function (r) { return modelShort(r.model_id) + " " + kvShort(r.kv); }).join(", ") + "." : ".") +
+      " 설정마다 잰 질문 종류는 아래에 있고, 재지 않은 질문 종류는 알 수 없습니다.";
     var models = uniq(D.lengths.map(function (r) { return r.model_id; }));
     buildFilters($("lengths-filters"), [{ key: "model", label: "모델", options: allOption(models.map(function (m) { return [m, modelName(m)]; })) }],
       lengthsState, renderLengths);
@@ -730,17 +756,30 @@
       el("tbody", {}, rows)
     ])]);
   }
-  function yesNo(v) {
+  /* 기준 데이터(run1)의 판정은 참고용: 색 없는 배지 */
+  function yesNo(v, reference) {
     if (v === null || v === undefined) return badge("neutral", "판정 불가");
+    if (reference) return badge("neutral", v ? "예" : "아니오");
     return v ? badge("ok", "✓ 예") : badge("bad", "✗ 아니오");
+  }
+  var VERDICT_CAPTION = "미리 정한 판정";
+  var PROVISIONAL = "일부 run만 — 잠정";
+  var REFERENCE_VERDICT_CAPTION = "참고 (기준을 정한 데이터 — 판정은 사후 데이터로)";
+  /* 판정 표 제목: 기준 데이터는 참고, 사후 데이터는 읽지 못한 run이 있으면 잠정 (verify.missing_runs와 같은 규칙) */
+  function verdictCaption(sec, missing) {
+    if (sec.data === "reference") return REFERENCE_VERDICT_CAPTION;
+    if (missing.length) return VERDICT_CAPTION + " — " + PROVISIONAL + " (읽지 못한 run: " + missing.join(", ") + ")";
+    return VERDICT_CAPTION;
   }
   function renderSection(sec, body) {
     body.appendChild(el("div", { class: "section-head" }, [el("h2", { text: sec.label }), badge("src", sec.label)]));
     body.appendChild(el("p", { text: SECTION_NOTE[sec.data] || "" }));
+    var missing = sec.runs.filter(function (r) { return r.status !== "ok"; }).map(function (r) { return r.run_id; });
     if (sec.runs.length) {
       body.appendChild(el("p", { class: "small", text: "실행: " + sec.runs.map(function (r) {
         return r.run_id + " (" + r.tasks_dir + ") " + (r.status === "ok" ? "유효 시도 " + fmtInt(r.n_valid) + "개" : r.status === "not run" ? "아직 없음" : "읽지 못함");
-      }).join(", ") }));
+      }).join(", ") + (missing.length && sec.data !== "reference" && missing.length < sec.runs.length
+        ? " — 판정은 " + PROVISIONAL + "입니다." : "") }));
     }
     var groups = sec.groups.filter(function (g) { return g.group_by !== "run" || sec.groups.filter(function (x) { return x.group_by === "run"; }).length > 1; });
     if (!groups.length) {
@@ -792,10 +831,16 @@
         })));
     });
     body.appendChild(sub);
-    body.appendChild(table("미리 정한 판정", ["묶음", "도움이 된다 (재현율 ≥ " + pct(R.helpful_min_recall) + ", 경고 비율 ≤ " + pct(R.helpful_max_warn_rate) + ")", "확신도가 길이보다 낫다"],
+    var ref = sec.data === "reference";
+    body.appendChild(table(verdictCaption(sec, missing), ["묶음", "도움이 된다 (재현율 ≥ " + pct(R.helpful_min_recall) + ", 경고 비율 ≤ " + pct(R.helpful_max_warn_rate) + ")", "확신도가 길이보다 낫다 (차이, 95% 구간)"],
       groups.map(function (g) {
+        var c = g.length_comparisons.filter(function (x) { return x.role === "primary"; })[0];
+        var beats = [yesNo(g.verdicts.confidence_beats_length, ref)];
+        if (c && g.verdicts.confidence_beats_length !== null && g.verdicts.confidence_beats_length !== undefined) {
+          beats.push(el("span", { class: "ci", text: pp(c.recall_minus_length) + " " + ciText(c.recall_minus_length_ci, true) }));
+        }
         return el("tr", {}, [el("th", { scope: "row", text: groupName(g) }),
-          el("td", {}, [yesNo(g.verdicts.helpful)]), el("td", {}, [yesNo(g.verdicts.confidence_beats_length)])]);
+          el("td", {}, [yesNo(g.verdicts.helpful, ref)]), el("td", {}, beats)]);
       })));
     var all = groups.filter(function (g) { return g.group_by === "all"; })[0];
     if (all && all.stages) {

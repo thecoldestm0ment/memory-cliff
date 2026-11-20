@@ -8,11 +8,12 @@ is smallest (deterministic, spread over the slots). For each: the model's output
 result, verify.check's result (the three checks and the warning; the checks of every trial are
 verify.check_trials', as analyze-verify computes them, check 3 left out for a job folder run
 with attention rotation off), the evidence lines (each cut to EVIDENCE_CHARS around the value,
-its context lines to CONTEXT_CHARS), what to do after a warning (ask.guidance with the trial's
-length as the document's tokens: the same sentences as `ask`), the f16-f16 answer of the same
-task (same run first, else the first exported run with the same task folder) and the answer to
-the SHORT_LENGTH (32K) document of the same needle, position and repeat (same run and KV
-condition; "짧은 문서였다면", only for a longer document).
+its context lines to CONTEXT_CHARS) and how many lines hold the value (evidence_total; the page
+says when only the first verify.EVIDENCE_MAX_LINES are shown), what to do after a warning
+(ask.guidance with the trial's length as the document's tokens: the same sentences as `ask`),
+the f16-f16 answer of the same task (same run first, else the first exported run with the same
+task folder) and the answer to the SHORT_LENGTH (32K) document of the same needle, position and
+repeat (same run and KV condition; "짧은 문서였다면", only for a longer document).
 
 Per task (tasks): the question, the answer, a document excerpt (EXCERPT_CHARS before and after
 the needle: the answer's occurrence nearest the task's depth, a log line whole; never the whole
@@ -85,7 +86,7 @@ PAGE_KEYS = {
     "condition": ("run_id", "n_wrong"),
     "trial": ("id", "run_id", "data", "job", "rotation", "model_id", "kv", "scenario", "length",
               "depth", "rep", "task", "output", "correct", "failure", "check", "evidence",
-              "guidance", "f16", "short"),
+              "evidence_total", "guidance", "f16", "short"),
     "check": verify.CHECK_KEYS,
     "evidence": ("line", "lines"),
     "segment": ("line", "text", "cut_left", "cut_right"),
@@ -511,6 +512,7 @@ def build_demo_data(results_dir: Path, runs: Sequence[tuple[str, str]], *,
             "rep": r["rep"], "task": tid, "output": r["output"], "correct": r["correct"],
             "failure": r["failure"], "check": r["check"],
             "evidence": clip_evidence(c["evidence"], c["extracted"] or ""),
+            "evidence_total": c["evidence_total"],
             "guidance": ask.guidance(r["check"], r["kv"], document_tokens=r["length"],
                                      own_server=True),
             "f16": summary_of(f16), "short": summary_of(short)})
