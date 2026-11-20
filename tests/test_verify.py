@@ -119,6 +119,26 @@ def test_evidence_lines():
     edge = evidence_lines(doc, "epsilon", context=2)[0]       # context stops at the last line
     assert [c["line"] for c in edge["context"]] == [3, 4, 5]
     assert evidence_lines(doc, "absent") == [] and evidence_lines(doc, "") == []
+    assert verify.value_line_count(doc, "4817305") == 2
+    assert verify.value_line_count(doc, "code") == 1 and verify.value_line_count(doc, "") == 0
+
+
+def test_check_counts_every_line_holding_the_value():
+    many = "\n".join(f"line {i}: 4817305" for i in range(7))
+    c = run_check(output="4817305", document=many)
+    assert len(c["evidence"]) == verify.EVIDENCE_MAX_LINES == 5 and c["evidence_total"] == 7
+    assert run_check(output="4817305")["evidence_total"] == 1
+    assert run_check(output="9990001")["evidence_total"] == 0          # not in the document
+    # the count does not change the warning
+    assert c["warn"] is False and c["absent"] is False
+
+
+def test_s3c_value_in_the_document_without_a_literal_line():
+    # check 1 compares S3c with punctuation and spacing ignored (as scoring does); the evidence
+    # lines are literal: in the document, but no line holds it as written (the demo says so)
+    doc = "First line.\nThe motto is: the gentle kettle, sleeps.\nLast line."
+    c = run_check("S3c", "The gentle kettle sleeps", document=doc)
+    assert c["absent"] is False and c["evidence"] == [] and c["evidence_total"] == 0
 
 
 def test_check_value_in_the_document():
@@ -483,7 +503,9 @@ def test_analyze_verify_end_to_end(world, tmp_path):
                                                 ("run", "run_rot" if data == "test" else "run1")}
     ref = by_group(summary["reference"])[("all", "all")]["stages"]
     assert (ref["n_over_reliable"], ref["n_over_reliable_target"]) == (25, 5)
-    assert summary["verdicts"] == {"data": "test", "group": "all", "helpful": True,
+    # run_post was asked for but not there: the verdicts are on part of the test data
+    assert summary["verdicts"] == {"data": "test", "group": "all", "complete": False,
+                                   "missing_runs": ["run_post"], "helpful": True,
                                    "confidence_beats_length": False}
     assert summary["reference"]["label"] == "기준을 정한 데이터"
     with open(tmp_path / "out" / "metrics.csv") as f:
@@ -518,6 +540,16 @@ def test_analyze_verify_bad_run_is_an_error(world, tmp_path):
     assert run["status"] == ERROR and "sha256" in run["detail"]
     assert verify.has_errors(summary) and summary["test"]["groups"] == []
     assert summary["verdicts"]["helpful"] is None
+    assert (summary["verdicts"]["complete"], summary["verdicts"]["missing_runs"]) == (
+        False, ["run_post"])
+
+
+def test_analyze_verify_complete_when_every_test_run_is_read(world, tmp_path):
+    summary = analyze_verify(world, tmp_path / "out", [("run_rot", "tasks")], [],
+                             base_dir=tmp_path, table=fake_table(), reps=50)
+    assert (summary["verdicts"]["complete"], summary["verdicts"]["missing_runs"]) == (True, [])
+    saved = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert saved["verdicts"]["complete"] is True and saved["verdicts"]["missing_runs"] == []
 
 
 def test_cli_analyze_verify(world, tmp_path, monkeypatch, capsys):
@@ -529,13 +561,26 @@ def test_cli_analyze_verify(world, tmp_path, monkeypatch, capsys):
     assert "  run_rot (tasks): 유효 시도 50개" in out
     assert re.search(r"전체: 시도 50, 경고 7개 14\.0% \[[\d.]+, [\d.]+\], 거절 아닌 오답 5개 중 "
                      r"5개 잡음 100\.0%", out)
-    assert "판정: 도움이 된다 예, 확신도가 길이보다 낫다 아니오" in out
+    # every test run read: a plain verdict, "confidence beats length" with the primary
+    # comparison's difference and its interval
+    assert re.search(r"\n    판정: 도움이 된다 예, 확신도가 길이보다 낫다 아니오 \(-8\.0%p "
+                     r"\[[-+][\d.]+, [-+][\d.]+\]\)\n", out)
+    assert "잠정" not in out
+    # the reference data: a reference only (the rules were set on it)
+    assert re.search(r"\n    참고 판정 \(기준을 정한 데이터 — 판정은 사후 데이터로\): 도움이 된다 예, "
+                     r"확신도가 길이보다 낫다 아니오 \(-8\.0%p \[", out)
     assert re.search(r"확신도 규칙만 \(2단계\) 대 길이 규칙 \(같은 경고 2개, 긴 문서부터; 거절 "
                      r"아닌 오답\): 재현율 0\.0% \[[\d.]+, [\d.]+\] 대 8\.0% ", out)
     assert "보조 (길이 규칙과의 차이): 경고 전체 (1단계 또는 2단계) +72.0%p" in out
-    # the defaults: run_post, run_rot, run_rep2 and run1; the missing ones are "not run"
+    # the defaults: run_post, run_rot, run_rep2 and run1; the missing ones are "not run", and
+    # the verdicts on run_rot alone are provisional
     assert main(["analyze-verify", "--out", "elsewhere"]) == 0
     out = capsys.readouterr().out
     assert "run_rep2 (tasks_rep2): not run:" in out and "run1 (tasks): 유효 시도 50개" in out
+    assert "  판정은 일부 run만으로 낸 잠정 값입니다 (읽지 못한 run: run_post, run_rep2)" in out
+    assert "    판정 (일부 run만 — 잠정): 도움이 된다 예, 확신도가 길이보다 낫다 아니오 (" in out
+    assert "\n    판정: " not in out
+    saved = json.loads((tmp_path / "elsewhere" / "summary.json").read_text())
+    assert saved["verdicts"]["missing_runs"] == ["run_post", "run_rep2"]
     assert main(["analyze-verify", "--run", "run_post"]) == 2
     assert "RUN=TASKS" in capsys.readouterr().err

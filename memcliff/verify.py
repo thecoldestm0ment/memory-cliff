@@ -16,7 +16,8 @@ check(): three checks of one answer. None of them needs the true answer.
    -> "over_reliable". Shown only, never part of the warning; nothing for a condition run1 did
    not measure (S7, rotation off, ...).
 warn = 1 or 2. A refusal (nothing extracted; S1: scoring's refusal patterns) is reported on its
-own.
+own. The evidence lines are the first EVIDENCE_MAX_LINES lines holding the value;
+evidence_total counts all of them.
 
 analyze_verify(): the metrics of docs/verifier_plan.md, all descriptive (no test):
 - each run's valid trials are read and scored by analysis.load_all (job folders phase<N>), and
@@ -38,7 +39,10 @@ analyze_verify(): the metrics of docs/verifier_plan.md, all descriptive (no test
   over all wrong answers are secondary;
 - the two verdicts fixed in the plan: "helpful" (the warning's recall >= 50 % and warn rate
   <= 20 %) and "confidence beats length" (the primary comparison: the confidence rule catches
-  more than the length rule);
+  more than the length rule); the summary's verdicts say whether every test run was read
+  ("complete", "missing_runs": the runs not run or not readable) and the console marks them
+  provisional (일부 run만 — 잠정) when not; the reference runs' verdicts are shown as a
+  reference only (the rules were set on that data);
 - for the test runs pooled ("all"), per run and per model (model id); the reference runs
   (run1, "the data the rules were set on") the same way, reported apart.
 """
@@ -68,6 +72,7 @@ from memcliff.tasks import ANSWER_INSTRUCTION, read_tasks
 PLAN = "docs/verifier_plan.md"
 CONF_THRESHOLD = 0.79
 LITERAL_SCENARIOS = ("S2", "S3", "S3c", "S6", "S7")
+EVIDENCE_MAX_LINES = 5
 RELIABLE_THRESHOLD = MAIN_THRESHOLD          # run1 reliable lengths at a 90 % success rate
 RELIABLE_TABLE = Path(__file__).resolve().parent / "data" / "reliable_lengths.json"
 HELPFUL_MIN_RECALL = Fraction(1, 2)
@@ -123,7 +128,8 @@ def confidence(top2) -> float | None:
     return None if m is None else m[2]
 
 
-def evidence_lines(document: str, value: str, max_lines: int = 5, context: int = 1) -> list[dict]:
+def evidence_lines(document: str, value: str, max_lines: int = EVIDENCE_MAX_LINES,
+                   context: int = 1) -> list[dict]:
     """The first max_lines lines of the document holding value (case-insensitive), each as
     {"line": number (1-based), "text": the line, "context": the lines from `context` before to
     `context` after it, each {"line", "text"}}."""
@@ -140,6 +146,15 @@ def evidence_lines(document: str, value: str, max_lines: int = 5, context: int =
             found.append({"line": i + 1, "text": line,
                           "context": [{"line": j + 1, "text": lines[j]} for j in range(lo, hi)]})
     return found
+
+
+def value_line_count(document: str, value: str) -> int:
+    """How many lines of the document hold value (case-insensitive): every line evidence_lines
+    would give without its max_lines."""
+    if not value:
+        return 0
+    needle = value.lower()
+    return sum(needle in line.lower() for line in document.splitlines())
 
 
 def in_document(scenario: Scenario | str, value: str, document: str) -> bool:
@@ -172,7 +187,9 @@ def check(*, scenario: str, document: str, output: str, top2, doc_tokens: int,
                  scenario) and doc_tokens > it; both None when the table has no such row
                  (over_reliable is True when that row has no reliable length at all)
     warn         absent or low_confidence (check 3 is never part of it)
-    evidence     evidence_lines of the extracted value ([] without one)"""
+    evidence     evidence_lines of the extracted value ([] without one)
+    evidence_total  how many lines hold the value (value_line_count; evidence shows the first
+                 EVIDENCE_MAX_LINES)"""
     sc = Scenario(scenario)
     output = output if isinstance(output, str) else ""
     extracted = extract_value(sc, output)
@@ -187,10 +204,12 @@ def check(*, scenario: str, document: str, output: str, top2, doc_tokens: int,
     if entry is not None:
         length = entry.get("length")
         over = True if length is None else int(doc_tokens) > int(length)
+    evidence = evidence_lines(document, extracted) if extracted else []
+    total = (len(evidence) if len(evidence) < EVIDENCE_MAX_LINES
+             else value_line_count(document, extracted))
     return {"refusal": refusal, "extracted": extracted, "absent": absent, "confidence": conf,
             "low_confidence": low, "reliable_length": length, "over_reliable": over,
-            "warn": bool(absent) or bool(low),
-            "evidence": evidence_lines(document, extracted) if extracted else []}
+            "warn": bool(absent) or bool(low), "evidence": evidence, "evidence_total": total}
 
 
 # ---------------------------------------------------------------- the reliable-length table
@@ -556,6 +575,7 @@ def analyze_verify(results_dir: Path, out_dir: Path,
         sections[data] = {"label": DATA_LABELS[data], "runs": infos,
                           "groups": group_rows(checked, data, reps, seed)}
     overall = next((g for g in sections[TEST]["groups"] if g["group_by"] == "all"), None)
+    missing = missing_runs(sections[TEST])
     summary = _jsonable({
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "repo": _repo(),
@@ -594,7 +614,8 @@ def analyze_verify(results_dir: Path, out_dir: Path,
                             "(job_meta.json env_vars) and conditions in the table",
             "groups": "all (the runs pooled), run, model (model id)"},
         "parameters": {"bootstrap_reps": reps, "bootstrap_seed": seed},
-        "verdicts": {"data": TEST, "group": "all",
+        "verdicts": {"data": TEST, "group": "all", "complete": not missing,
+                     "missing_runs": missing,
                      **((overall or {}).get("verdicts")
                         or {"helpful": None, "confidence_beats_length": None})},
         TEST: sections[TEST],
@@ -611,6 +632,12 @@ def analyze_verify(results_dir: Path, out_dir: Path,
     return summary
 
 
+def missing_runs(section: Mapping) -> list[str]:
+    """The runs of a data section that were not read (status "not run" or "error"): verdicts
+    on the others are provisional."""
+    return [r["run_id"] for r in section["runs"] if r["status"] != OK]
+
+
 def has_errors(summary: Mapping) -> bool:
     """A test or reference run could not be read ("not run" is none)."""
     return any(r["status"] == ERROR for d in (TEST, REFERENCE) for r in summary[d]["runs"])
@@ -621,18 +648,23 @@ def _pct(x, spec: str = ".1f") -> str:
     return "-" if x is None else f"{100 * x:{spec}}%"
 
 
-def _ci(ci) -> str:
+def _ci(ci, signed: bool = False) -> str:
     lo, hi = ci or (None, None)
     if lo is None:
         return "[-]"
-    return f"[{100 * lo:.1f}, {100 * hi:.1f}]"
+    spec = "+.1f" if signed else ".1f"
+    return f"[{100 * lo:{spec}}, {100 * hi:{spec}}]"
 
 
 _YES_NO = {True: "예", False: "아니오", None: "판정 불가 (거절 아닌 오답 없음)"}
+VERDICT_LABEL = "판정"
+PROVISIONAL_LABEL = "판정 (일부 run만 — 잠정)"
+REFERENCE_VERDICT_LABEL = "참고 판정 (기준을 정한 데이터 — 판정은 사후 데이터로)"
 
 
-def group_lines(g: Mapping, indent: str = "  ") -> list[str]:
-    """Console lines of one group's metrics."""
+def group_lines(g: Mapping, indent: str = "  ", verdict_label: str = VERDICT_LABEL) -> list[str]:
+    """Console lines of one group's metrics; the verdicts under verdict_label, "확신도가
+    길이보다 낫다" with the primary comparison's difference and its interval."""
     name = {"all": "전체", "run": "run", "model": "모델"}[g["group_by"]]
     head = name if g["group_by"] == "all" else f"{name} {g['group']}"
     if not g.get("n"):
@@ -645,6 +677,9 @@ def group_lines(g: Mapping, indent: str = "  ") -> list[str]:
     extra = "; ".join(f"{RULE_LABELS[c['rule']]}"
                       f"{', 오답 전체' if c['targets'] == 'all_wrong' else ''} {diff(c)} "
                       f"{_ci(c['recall_minus_length_ci'])}" for c in secondary)
+    beats = _YES_NO[v["confidence_beats_length"]]
+    if v["confidence_beats_length"] is not None:
+        beats += f" ({diff(primary)} {_ci(primary['recall_minus_length_ci'], signed=True)})"
     return [
         f"{indent}{head}: 시도 {g['n']}, 경고 {g['n_warn']}개 {_pct(g['warn_rate'])} "
         f"{_ci(g['warn_rate_ci'])}, 거절 아닌 오답 {g['n_target']}개 중 {g['n_caught']}개 잡음 "
@@ -659,13 +694,15 @@ def group_lines(g: Mapping, indent: str = "  ") -> list[str]:
         f"{indent}  보조 (길이 규칙과의 차이): {extra}",
         f"{indent}  1단계만 오답 {g['stages']['n_absent_wrong']}개, 3단계 길이 초과 "
         f"{g['stages']['n_over_reliable']}개 (따로 셈)",
-        f"{indent}  판정: 도움이 된다 {_YES_NO[v['helpful']]}, 확신도가 길이보다 낫다 "
-        f"{_YES_NO[v['confidence_beats_length']]}",
+        f"{indent}  {verdict_label}: 도움이 된다 {_YES_NO[v['helpful']]}, 확신도가 길이보다 "
+        f"낫다 {beats}",
     ]
 
 
 def report_lines(summary: Mapping, out_dir: Path) -> list[str]:
-    """What analyze-verify prints: the rule, then per data set its runs and groups."""
+    """What analyze-verify prints: the rule, then per data set its runs and groups. The test
+    data's verdicts are marked provisional when a test run was not read; the reference data's
+    are a reference only."""
     lines = [f"확인 도우미 평가 ({PLAN}; 탐색 분석, 검정 없음; [ ]는 칸 부트스트랩 95% 구간)",
              f"경고 = 1단계 문서에 없는 값 또는 2단계 확신도 {CONF_THRESHOLD} 이하 "
              "(3단계 길이 주의는 따로 셈)"]
@@ -678,10 +715,20 @@ def report_lines(summary: Mapping, out_dir: Path) -> list[str]:
             state = (f"유효 시도 {r['n_valid']}개" if r["status"] == OK
                      else f"{r['status']}: {r['detail']}")
             lines.append(f"  {r['run_id']} ({r['tasks_dir']}): {state}")
+        missing = missing_runs(section)
         n_runs = sum(r["status"] == OK for r in section["runs"])
+        if data == REFERENCE:
+            label = REFERENCE_VERDICT_LABEL
+        elif missing:
+            label = PROVISIONAL_LABEL
+            if n_runs:
+                lines.append(f"  판정은 일부 run만으로 낸 잠정 값입니다 (읽지 못한 run: "
+                             f"{', '.join(missing)})")
+        else:
+            label = VERDICT_LABEL
         for g in section["groups"]:
             if g["group_by"] == "run" and n_runs < 2:
                 continue
-            lines += group_lines(g, "  ")
+            lines += group_lines(g, "  ", label)
     lines.append(f"wrote {Path(out_dir) / 'summary.json'}, metrics.csv")
     return lines

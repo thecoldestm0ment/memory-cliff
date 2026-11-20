@@ -78,8 +78,9 @@ Commands, in the order docs/runbook.md uses them:
                 confidence, the three checks of memcliff/verify.py, evidence lines and, after a
                 warning, what to do in order. --url URL uses a llama-server already running
                 (nothing started; --model-id and --kv then only name its setting for the
-                length check); else --model-id ID --kv K-V start one as a condition does
-                (server_command at ctx 131072, --gpus, --port, slot ctx and K/V types checked)
+                length check; a host other than this machine gets a notice that the whole
+                document is sent there); else --model-id ID --kv K-V start one as a condition
+                does (server_command at ctx 131072, --gpus, --port, slot ctx and K/V types checked)
                 and stop it at the end. --split asks again on pieces of at most 30,720 tokens
                 cut at line boundaries, overlapping by at least 512; --json prints JSON
   export-demo   at home: demo/data.js, the data of the offline demo page demo/index.html
@@ -183,6 +184,7 @@ import argparse
 import fcntl
 import hashlib
 import importlib.metadata
+import ipaddress
 import json
 import os
 import platform
@@ -201,6 +203,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Sequence
+from urllib.parse import urlsplit
 
 import requests
 
@@ -1912,6 +1915,23 @@ def _note(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
+def _remote_url_notice(url: str) -> str | None:
+    """ask --url: a one-line notice that the whole document goes to that host, or None when
+    the host is this machine (localhost, a loopback address)."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if host == "localhost" or host.endswith(".localhost"):
+        return None
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return None
+    except ValueError:
+        pass
+    scheme = (parts.scheme or "http").upper()
+    plain = ", 암호화 없음" if scheme == "HTTP" else ""
+    return f"알림: 문서 전체를 {host or url}의 llama-server로 보냅니다 ({scheme}{plain})"
+
+
 @contextmanager
 def _ask_server(args: argparse.Namespace) -> Iterator[str]:
     """The base URL of the llama-server ask uses: --url as given (nothing started), or one
@@ -1965,6 +1985,9 @@ def cmd_ask(args: argparse.Namespace) -> int:
     except UnicodeDecodeError as e:
         raise SetupError(f"{path} is not UTF-8 text ({e})") from None
     reliable = load_reliable_table()
+    notice = _remote_url_notice(args.url) if args.url else None
+    if notice:
+        _note(notice)
     if not args.url and rotation_of({"env_vars": dict(os.environ)}) == ROTATION_OFF:
         reliable = None     # run1's reliable lengths were measured with rotation on
         _note(f"{ROTATION_OFF_VAR}가 켜져 있어(회전 끔) 3단계 길이는 표시하지 않습니다")
@@ -2565,7 +2588,12 @@ def _parser() -> argparse.ArgumentParser:
     q.add_argument("--doc", required=True, metavar="FILE", help="the document (UTF-8 text)")
     q.add_argument("--question", required=True, metavar="TEXT")
     q.add_argument("--kind", required=True, choices=ASK_KINDS,
-                   help="the answer is a number (graded as S2), hash (S3), ip (S6) or text (S1)")
+                   help="the answer is a number (graded as S2), hash (S3), ip (S6) or text (S1). "
+                        "The value is extracted as scoring does: number 5-9 digits (digit groups "
+                        "joined), hash a run of 8 or more hex digits (one of 32 first), ip an "
+                        "IPv4 address only; an answer without one that is not a refusal "
+                        "(scoring's refusal patterns) is shown as 값을 뽑지 못함 (check it "
+                        "yourself)")
     q.add_argument("--model-id", default=None,
                    choices=sorted({c.model.id for c in COMBOS.values()}),
                    help="the model to start llama-server with (needed without --url)")

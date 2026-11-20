@@ -257,7 +257,8 @@ def test_answer_carries_the_checks_of_verify(llama, no_server, doc, capsys, tok)
     expected = check(scenario="S2", document=DOC, output="The code is 4817305.",
                      top2=extract_top2(resp), doc_tokens=len(tok.tokenize(prompt)), combo="C1",
                      kv="q4_0-q4_0", reliable=load_reliable_table())
-    assert {k: out[k] for k in (*CHECK_KEYS, "evidence")} == expected
+    assert {k: out[k] for k in (*CHECK_KEYS, "evidence", "evidence_total")} == expected
+    assert out["evidence_total"] == 1 and out["unextracted"] is False
     assert out["extracted"] == "4817305" and out["absent"] is False
     assert out["confidence"] == pytest.approx(0.55) and out["low_confidence"] is True
     assert out["warn"] is True and out["reliable_length"] is not None
@@ -279,13 +280,15 @@ def test_warned_answer_prints_checks_evidence_and_guidance(llama, no_server, doc
     assert "1단계 문자열: 문서에 있음" in out and "2단계 확신도: 확신 낮음 (0.550 ≤ 0.79)" in out
     assert "3단계 길이: 신뢰 길이 안" in out
     assert "판정: 경고" in out
+    assert "근거 줄 (값이 든 줄 1개와 앞뒤 한 줄, '>'가 그 줄):" in out
     assert "> 2 | The access code for the old archive room is 4817305." in out
     steps = guidance_lines(out)
     assert [s[:3] for s in steps] == ["(1)", "(2)", "(3)"]
     assert "근거 줄" in steps[0] and "압축을 낮춰" in steps[2]
     # a short document is one piece: --split would send the same request again
     assert "--split" not in steps[1] and "나눌 것이 없습니다" in steps[1]
-    assert REGISTERED_FIX in steps[2] and "Llama 8/33, Gemma 10/31" in steps[2]
+    assert REGISTERED_FIX in steps[2] and "Llama Q4_K_M 8/33, Gemma 10/31" in steps[2]
+    assert "Llama 8/33" not in out          # the Q4_K_M model: Llama Q8_0 is not counted
 
 
 def guidance_lines(out: str) -> list[str]:
@@ -316,15 +319,26 @@ def test_long_document_guidance_suggests_split(llama, no_server, long_doc, capsy
     assert main(ask_args(long_doc, "--url", URL)) == 0
     second = guidance_lines(capsys.readouterr().out)[1]
     assert second.startswith("(2) 문서를 나눠 다시 물어보세요(ask --split)")
+    # its effect is not measured: the registered proxy (32K document of the same needle) only
+    assert second.endswith(f"({ask.SPLIT_EFFECT})")
+    assert "효과는 아직 재지 않음" in second and "오답 81개 중 68개" in second
 
 
 def test_value_not_in_document_warns(llama, no_server, doc, capsys):
     llama(answer("1234567"))
     assert main(ask_args(doc, "--url", URL)) == 0
     out = capsys.readouterr().out
-    assert "1단계 문자열: 문서에 없음" in out and "2단계 확신도: 통과" in out
+    # a number is compared as its bare digits
+    assert "1단계 문자열: 문서에 없음 (쉼표·공백 없이 비교)" in out and "2단계 확신도: 통과" in out
     assert "판정: 경고" in out and "문서에 그대로 없어" in out
     assert "3단계 길이: 모델·압축을 몰라 표시하지 않음" in out    # --url without --model-id
+
+
+def test_hash_not_in_document_has_no_digit_note(llama, no_server, doc, capsys):
+    llama(answer("ffffffffffffffffffffffffffffffff"))
+    assert main(ask_args(doc, "--url", URL, kind="hash")) == 0
+    out = capsys.readouterr().out
+    assert "1단계 문자열: 문서에 없음" in out and "쉼표·공백 없이" not in out
 
 
 def test_confident_answer_in_document_has_no_guidance(llama, no_server, doc, capsys):
@@ -347,6 +361,91 @@ def test_refusal_is_reported_apart(llama, no_server, doc, capsys):
     llama(answer("The document does not mention it."))
     assert main(ask_args(doc, "--url", URL)) == 0
     assert "판정: 거절 (모델이 답하지 않음)" in capsys.readouterr().out
+    llama(answer(""))                                           # an empty answer too
+    assert main(ask_args(doc, "--url", URL)) == 0
+    assert "판정: 거절 (모델이 답하지 않음)" in capsys.readouterr().out
+
+
+def test_unextracted_answer_is_not_a_refusal(llama, no_server, doc, capsys):
+    # an answer the number extraction does not read is not a refusal: a person must look
+    llama(answer("The code is four million eight hundred.", 0.95))
+    assert main(ask_args(doc, "--url", URL)) == 0
+    out = capsys.readouterr().out
+    assert ("판정: 값을 뽑지 못함 (number는 5~9자리 숫자, hash는 8자리 이상 16진수, ip는 "
+            "IPv4만 뽑음) — 답을 직접 확인하세요") in out
+    assert "거절" not in out
+    assert main(ask_args(doc, "--url", URL, "--json")) == 0
+    rep = json.loads(capsys.readouterr().out)
+    # verify.check's keys stay as they are (nothing extracted: "refusal"); ask marks it
+    assert rep["refusal"] is True and rep["extracted"] is None and rep["unextracted"] is True
+    # an unextracted answer with low confidence keeps its warning
+    llama(answer("The code is four million eight hundred.", 0.3))
+    assert main(ask_args(doc, "--url", URL)) == 0
+    assert "답을 직접 확인하세요 · 경고" in capsys.readouterr().out
+
+
+def test_unextracted_needs_a_literal_kind_and_a_non_refusal():
+    assert ask.unextracted(Scenario.S2, "four million", None) is True
+    assert ask.unextracted(Scenario.S2, "4817305", "4817305") is False
+    assert ask.unextracted(Scenario.S2, "Not found in the text.", None) is False
+    assert ask.unextracted(Scenario.S2, "  ", None) is False
+    assert ask.unextracted(Scenario.S6, "the server at home", None) is True
+    assert ask.unextracted(Scenario.S1, "smoked paprika", None) is False     # text: no value
+
+
+def test_kind_help_states_the_extraction_limits(capsys):
+    assert main(["ask", "--help"]) == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    for limit in ("number 5-9 digits", "8 or more hex digits", "IPv4 address only",
+                  "값을 뽑지 못함"):
+        assert limit in help_text, limit
+    assert ask.EXTRACT_LIMITS == "number는 5~9자리 숫자, hash는 8자리 이상 16진수, ip는 IPv4만 뽑음"
+
+
+def test_evidence_count_when_more_lines_hold_the_value(llama, no_server, tmp_path, capsys):
+    path = tmp_path / "many.txt"
+    path.write_text("".join(f"line {i} says 4817305.\n" for i in range(7)), encoding="utf-8")
+    llama(answer("4817305", 0.5))
+    assert main(ask_args(path, "--url", URL)) == 0
+    out = capsys.readouterr().out
+    assert "근거 줄 (값이 든 줄 총 7개 중 처음 5개와 앞뒤 한 줄, '>'가 그 줄):" in out
+    assert main(ask_args(path, "--url", URL, "--json")) == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["evidence_total"] == 7 and len(rep["evidence"]) == 5
+
+
+def test_printed_text_has_no_control_characters_and_long_lines_are_cut(llama, no_server,
+                                                                        tmp_path, capsys):
+    long_line = ("x" * 1000 + " The code is 4817305. " + "y" * 1000)
+    path = tmp_path / "ctl.txt"
+    path.write_text("before \x1b[2J\x1b]0;title\x07line\n" + long_line + "\nafter‮ line\n",
+                    encoding="utf-8")
+    llama(answer("\x1b[31m4817305\x1b[0m\x07 is it\x9b\nreally", 0.5))
+    assert main(ask_args(path, "--url", URL)) == 0
+    out = capsys.readouterr().out
+    assert not any(ch in out for ch in "\x1b\x07\x9b‮")
+    assert "답: 4817305 is it really" in out
+    assert "  1 | before line" in out and "  3 | after line" in out
+    [hit] = [ln for ln in out.splitlines() if ln.startswith("  > 2 | ")]
+    text = hit[len("  > 2 | "):]
+    assert len(text) <= ask.PRINT_MAX_CHARS and text.startswith("…") and text.endswith("…")
+    assert "The code is 4817305." in text                 # cut around the value
+    assert ask.cut("a" * 400) == "a" * 299 + "…"
+    assert ask.cut("a" * 400, tail=True) == "…" + "a" * 299
+    assert ask.cut("short") == "short" and ask.cut("b" * 300) == "b" * 300
+    assert ask.printable("a\tb\r\nc d\x00e") == "a b  c de"
+
+
+def test_url_on_another_host_prints_a_notice(llama, no_server, doc, capsys):
+    llama(answer("4817305"))
+    assert main(ask_args(doc, "--url", "http://192.0.2.10:8090")) == 0
+    err = capsys.readouterr().err
+    assert "알림: 문서 전체를 192.0.2.10의 llama-server로 보냅니다 (HTTP, 암호화 없음)" in err
+    for local in (URL, "http://localhost:8090", "http://[::1]:8090", "http://127.0.0.2:8090"):
+        assert main(ask_args(doc, "--url", local)) == 0
+        assert "알림" not in capsys.readouterr().err, local
+    assert cli._remote_url_notice("https://gpu.example.org/") == (
+        "알림: 문서 전체를 gpu.example.org의 llama-server로 보냅니다 (HTTPS)")
 
 
 def test_guidance_order_and_wording():
@@ -458,19 +557,48 @@ def test_split_refuses_when_the_overlap_leaves_no_room(tok):
 
 
 def piece(i: int, output: str, conf: float | None, refusal: bool = False,
-          extracted: str | None = None) -> dict:
+          extracted: str | None = None, warn: bool = False, unextracted: bool = False) -> dict:
     return {"index": i, "output": output, "confidence": conf, "refusal": refusal,
-            "extracted": extracted}
+            "extracted": extracted, "warn": warn, "unextracted": unextracted}
 
 
 def test_verdict_agree_ignores_refusals_and_normalizes():
     v = split_verdict([piece(1, "not found", 0.9, refusal=True),
                        piece(2, "4,817,305", 0.8, extracted="4817305"),
                        piece(3, "It is 4817305.", 0.95, extracted="4817305")])
-    assert (v["verdict"], v["verdict_text"]) == (AGREE, "일치")
+    # the three-way rule is kept; the text says how many pieces answered
+    assert (v["verdict"], v["verdict_text"]) == (AGREE, "일치 (조각 3개 중 2개가 답함)")
+    assert (v["n_answering"], v["any_warn"]) == (2, False)
     assert v["answers"] == [{"answer": "4817305", "confidence": 0.95, "pieces": [2, 3]}]
     text = split_verdict([piece(1, "The gentle kettle.", 0.9), piece(2, "the gentle kettle", 0.7)])
     assert text["verdict"] == AGREE                       # sentences: scoring.normalize
+
+
+def test_verdict_agree_says_one_answer_and_warnings():
+    # one piece answered and the others refused: still "agree", but the text says so; an
+    # agreeing answer with a warning is named
+    v = split_verdict([piece(1, "", 0.9, refusal=True),
+                       piece(2, "4817305", 0.5, extracted="4817305", warn=True),
+                       piece(3, "unknown", 0.9, refusal=True, warn=True)])
+    assert v["verdict"] == AGREE
+    assert v["verdict_text"] == "일치 (조각 3개 중 1개가 답함, 경고가 붙은 답 포함)"
+    assert (v["n_answering"], v["any_warn"]) == (1, True)
+    # a refusal's warning is not an answer's
+    quiet = split_verdict([piece(1, "4817305", 0.9, extracted="4817305"),
+                           piece(2, "unknown", 0.3, refusal=True, warn=True)])
+    assert quiet["any_warn"] is False and "경고" not in quiet["verdict_text"]
+
+
+def test_verdict_counts_unextracted_answers_as_answers():
+    # nothing extracted but not a refusal: compared by the normalized output
+    v = split_verdict([piece(1, "Four million.", 0.9, refusal=True, unextracted=True),
+                       piece(2, "four million", 0.8, refusal=True, unextracted=True),
+                       piece(3, "", 0.9, refusal=True)])
+    assert (v["verdict"], v["n_answering"]) == (AGREE, 2)
+    assert v["answers"] == [{"answer": "four million", "confidence": 0.9, "pieces": [1, 2]}]
+    mixed = split_verdict([piece(1, "four million", 0.9, refusal=True, unextracted=True),
+                           piece(2, "4817305", 0.8, extracted="4817305")])
+    assert mixed["verdict"] == DIFFER and mixed["n_answering"] == 2
 
 
 def test_verdict_one_piece_is_not_agreement():
@@ -492,7 +620,9 @@ def test_split_on_a_one_piece_document_does_not_report_agreement(llama, no_serve
 
 def test_verdict_no_answer_when_every_piece_refuses():
     v = split_verdict([piece(1, "", 0.9, refusal=True), piece(2, "unknown", None, refusal=True)])
-    assert (v["verdict"], v["verdict_text"], v["answers"]) == (NO_ANSWER, "답 없음", [])
+    assert (v["verdict"], v["verdict_text"], v["answers"]) == (
+        NO_ANSWER, "답 없음 (조각 2개 중 0개가 답함)", [])
+    assert (v["n_answering"], v["any_warn"]) == (0, False)
 
 
 def test_verdict_differ_lists_answers_by_confidence():
@@ -501,7 +631,9 @@ def test_verdict_differ_lists_answers_by_confidence():
                        piece(3, "1111111", 0.7, extracted="1111111"),
                        piece(4, "2222222", None, extracted="2222222"),
                        piece(5, "", 0.99, refusal=True)])
-    assert (v["verdict"], v["verdict_text"]) == (DIFFER, "갈림 — 사람 확인 필요")
+    assert (v["verdict"], v["verdict_text"]) == (
+        DIFFER, "갈림 — 사람 확인 필요 (조각 5개 중 4개가 답함)")
+    assert v["n_answering"] == 4
     assert v["answers"] == [{"answer": "4817305", "confidence": 0.95, "pieces": [2]},
                             {"answer": "1111111", "confidence": 0.7, "pieces": [1, 3]},
                             {"answer": "2222222", "confidence": None, "pieces": [4]}]
@@ -532,8 +664,30 @@ def test_split_asks_every_piece_and_agrees(llama, no_server, long_doc, capsys, t
     assert [p["refusal"] for p in pieces] == [True, False, True]
     assert pieces[1]["first_line"] <= NEEDLE_LINE <= pieces[1]["last_line"]
     assert [e["line"] for e in pieces[1]["evidence"]] == [NEEDLE_LINE]   # lines of the whole doc
-    assert (out["verdict"], out["verdict_text"]) == (AGREE, "일치")
+    assert (out["verdict"], out["verdict_text"]) == (AGREE, "일치 (조각 3개 중 1개가 답함)")
+    assert (out["n_answering"], out["any_warn"]) == (1, False)
     assert out["note"] == SPLIT_NOTE == "답이 없는 조각에서 모델이 지어낸 답을 낼 수 있다(아직 측정 안 함)"
+
+
+def test_split_progress_and_evidence_line_numbers(llama, no_server, long_doc, capsys):
+    llama(lambda p: ("4817305", (0.97,)) if "4817305" in p else ("I cannot find it.", (0.9,)))
+    assert main(ask_args(long_doc, "--url", URL, "--split")) == 0
+    captured = capsys.readouterr()
+    err = captured.err.splitlines()
+    # one line before the line counting (the tokenizer reads the whole document first)
+    assert err[0] == "문서를 나누는 중…" and err[1].startswith("묻는 중: 조각 1/3")
+    [second] = [ln for ln in captured.out.splitlines() if ln.startswith("  조각 2 ")]
+    assert second.endswith(f" · 근거 줄 {NEEDLE_LINE:,} (값이 든 줄 1개)")
+    assert "묶음 판정: 일치 (조각 3개 중 1개가 답함)" in captured.out
+
+
+def test_split_prints_unextracted_pieces_as_answers(llama, no_server, long_doc, capsys):
+    llama(lambda p: ("It is four million.", (0.9,)))
+    assert main(ask_args(long_doc, "--url", URL, "--split")) == 0
+    out = capsys.readouterr().out
+    assert out.count('답 "It is four million." → 값을 뽑지 못함') == 3 and "거절" not in out
+    assert f"값을 뽑지 못한 답: {ask.EXTRACT_LIMITS} — 답을 직접 확인하세요" in out
+    assert "묶음 판정: 일치 (조각 3개 중 3개가 답함)" in out
 
 
 def test_split_differing_answers_print_for_a_person(llama, no_server, long_doc, capsys):
@@ -541,9 +695,10 @@ def test_split_differing_answers_print_for_a_person(llama, no_server, long_doc, 
     assert main(ask_args(long_doc, "--url", URL, "--split")) == 0
     out = capsys.readouterr().out
     assert "나눠 묻기: 조각 3개" in out
-    assert "묶음 판정: 갈림 — 사람 확인 필요" in out
+    verdict = "묶음 판정: 갈림 — 사람 확인 필요 (조각 3개 중 3개가 답함)"
+    assert verdict in out
     lines = out.splitlines()
-    at = lines.index("묶음 판정: 갈림 — 사람 확인 필요")
+    at = lines.index(verdict)
     assert lines[at + 1].strip().startswith("4817305 (확신도 0.970, 조각 2)")
     assert lines[at + 2].strip().startswith("7654321 (확신도 0.450, 조각 1, 3)")
     assert f"주의: {SPLIT_NOTE}" in out
