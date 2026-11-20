@@ -72,6 +72,14 @@ def test_rules_are_the_plan():
     assert "성공률 90% 기준" in plan and verify.RELIABLE_THRESHOLD == 0.9
     assert "10,000회, seed 20261208" in plan
     assert (verify.BOOTSTRAP_REPS, verify.SEED) == (10_000, 20261208)
+    # 명확화: verdict 2 compares the confidence rule alone over non-refusal wrong answers
+    clarified = plan.split("\n## 명확화 (2026-11-20, 사후 데이터를 보기 전)\n", 1)[1]
+    assert "확신도 규칙만(2단계, 확신도 0.79 이하)" in clarified
+    assert "거절이 아닌 오답에 대해 잰다" in clarified
+    assert verify.LENGTH_COMPARISONS[0] == ("confidence", "non_refusal_wrong")
+    assert set(verify.LENGTH_COMPARISONS[1:]) == {("warning", "non_refusal_wrong"),
+                                                  ("confidence", "all_wrong"),
+                                                  ("warning", "all_wrong")}
 
 
 # ---------------------------------------------------------------- the checks
@@ -236,53 +244,94 @@ def test_committed_reliable_table():
 
 # ---------------------------------------------------------------- metrics
 def frame(rows) -> pd.DataFrame:
-    """Checked trials from (length, depth_idx, rep, correct, failure, warn, confidence)."""
+    """Checked trials from (length, depth_idx, rep, correct, failure, absent, confidence), as
+    check() gives them: low_confidence = confidence <= CONF_THRESHOLD, warn = absent or low."""
     out = []
-    for n, d, r, ok, failure, warn, conf in rows:
+    for n, d, r, ok, failure, absent, conf in rows:
+        low = None if conf is None else conf <= CONF_THRESHOLD
         out.append({"run_id": "run1", "job": "phase1", "combo": "C1", "kv": "f16-f16",
                     "model_id": LLAMA, "scenario": "S2", "length": n, "depth_idx": d, "rep": r,
                     "correct": ok, "failure": failure, "refusal": failure == "refusal",
-                    "extracted": None, "absent": None if conf is None else False,
-                    "confidence": conf, "low_confidence": None if conf is None else warn,
-                    "reliable_length": None, "over_reliable": None, "warn": warn})
+                    "extracted": None, "absent": absent, "confidence": conf,
+                    "low_confidence": low, "reliable_length": None, "over_reliable": None,
+                    "warn": bool(absent) or bool(low)})
     return pd.DataFrame(out)
 
 
-# (length, depth_idx, rep, correct, failure, warn, confidence)
+# (length, depth_idx, rep, correct, failure, absent, confidence)
 HAND = [(4096, 0, 0, True, "correct", False, 0.95),
-        (4096, 0, 0, True, "correct", True, 0.90),           # false alarm
-        (4096, 0, 1, False, "wrong_value", True, 0.50),      # caught
+        (4096, 0, 0, True, "correct", False, 0.70),          # low: false alarm
+        (4096, 0, 1, False, "wrong_value", True, 0.85),      # absent: caught by check 1 only
         (4096, 0, 1, True, "correct", False, 0.85),
-        (2048, 0, 0, False, "refusal", True, 0.60),          # refusal, warned
+        (2048, 0, 0, False, "refusal", None, 0.60),          # refusal, low
         (2048, 0, 0, True, "correct", False, 0.99),
-        (2048, 0, 1, False, "partial", False, 0.85),         # missed (ties a correct one)
+        (2048, 0, 1, False, "partial", False, 0.50),         # low: caught by check 2
         (2048, 0, 1, True, "correct", False, 0.97)]
+
+
+def by_rule(m: dict) -> dict:
+    return {(c["rule"], c["targets"]): c for c in m["length_comparisons"]}
 
 
 def test_metrics_by_hand():
     m = group_metrics(frame(HAND))
-    assert (m["n"], m["n_slots"], m["n_warn"]) == (8, 2, 3)
-    assert m["warn_rate"] == 3 / 8
-    assert (m["n_wrong"], m["n_refusal"], m["n_target"], m["n_caught"]) == (3, 1, 2, 1)
-    assert m["recall"] == 1 / 2
-    assert (m["n_caught_wrong"], m["recall_all_wrong"]) == (2, 2 / 3)
-    assert m["precision"] == 2 / 3
+    assert (m["n"], m["n_slots"], m["n_warn"]) == (8, 2, 4)
+    assert m["warn_rate"] == 1 / 2
+    assert (m["n_wrong"], m["n_refusal"], m["n_target"], m["n_caught"]) == (3, 1, 2, 2)
+    assert m["recall"] == 1.0
+    assert (m["n_caught_wrong"], m["recall_all_wrong"]) == (3, 1.0)
+    assert m["precision"] == 3 / 4
     assert (m["n_correct"], m["n_false_alarm"], m["false_alarm_rate"]) == (5, 1, 1 / 5)
-    # target 0.50 < every correct (5); 0.85: 4 above, 1 tie -> 9.5 of 10 pairs
-    assert m["auc"] == pytest.approx(9.5 / 10)
-    assert m["auc_all_wrong"] == pytest.approx(14.5 / 15)          # + the refusal at 0.60
-    # 3 warnings to the 4 trials of 4096, one of them a target: 3/4 of it
-    rule = m["length_rule"]
-    assert (rule["n_warn"], rule["caught"], rule["recall"]) == (3, 0.75, 0.375)
-    assert rule["recall_minus_length"] == pytest.approx(0.125)
-    assert m["verdicts"] == {"helpful": False, "confidence_beats_length": True}
-    # slot bootstrap: the warn rate as analysis.slot_bootstrap_ci over the slot sums
-    # (slot (0,0): 2 of 4 warned, (0,1): 1 of 4)
-    assert m["warn_rate_ci"] == pytest.approx(slot_bootstrap_ci([2, 1], [4, 4]))
-    # recall: only slot (0,1) has targets (1 of 2 caught); resamples without it are skipped
-    assert m["recall_ci"] == (0.5, 0.5)
-    assert m["length_rule"]["recall_ci"][0] <= 0.375 <= m["length_rule"]["recall_ci"][1]
+    # target 0.50 < every correct (5); 0.85: 3 above, 1 tie, 1 below -> 8.5 of 10 pairs
+    assert m["auc"] == pytest.approx(8.5 / 10)
+    assert m["auc_all_wrong"] == pytest.approx(13.5 / 15)          # + the refusal at 0.60
     assert m["stages"]["n_refusal_shown"] == 1
+    assert (m["stages"]["n_absent"], m["stages"]["n_low_confidence"]) == (1, 3)
+    # slot bootstrap: the warn rate as analysis.slot_bootstrap_ci over the slot sums
+    # (slot (0,0): 2 of 4 warned, (0,1): 2 of 4)
+    assert m["warn_rate_ci"] == pytest.approx(slot_bootstrap_ci([2, 2], [4, 4]))
+    # recall: only slot (0,1) has targets (both caught); resamples without it are skipped
+    assert m["recall_ci"] == (1.0, 1.0)
+
+    comparisons = by_rule(m)
+    assert [c["role"] for c in m["length_comparisons"]] == ["primary"] + ["secondary"] * 3
+    # primary: the confidence rule alone warns 3 (rows 2, 5, 7) and catches row 7 of the 2
+    # targets; the length rule's 3 warnings go to the 4 trials of 4096 (one target): 3/4
+    conf = comparisons[("confidence", "non_refusal_wrong")]
+    assert m["length_comparisons"][0] is conf
+    assert conf["comparison"] == "confidence_vs_length"
+    assert (conf["n_warn"], conf["n_targets"], conf["caught"], conf["recall"]) == (3, 2, 1, 0.5)
+    assert (conf["length_caught"], conf["length_recall"]) == (0.75, 0.375)
+    assert conf["recall_minus_length"] == pytest.approx(0.125)
+    assert conf["recall_ci"] == (0.5, 0.5)
+    lo, hi = conf["length_recall_ci"]
+    assert lo <= 0.375 <= hi
+    # secondary: the full warning (4 warnings: all of 4096), and recall over all wrong answers
+    warning = comparisons[("warning", "non_refusal_wrong")]
+    assert (warning["n_warn"], warning["caught"], warning["length_caught"]) == (4, 2, 1.0)
+    assert warning["recall_minus_length"] == pytest.approx(0.5)
+    conf_all = comparisons[("confidence", "all_wrong")]
+    assert (conf_all["n_targets"], conf_all["caught"], conf_all["length_caught"]) == (3, 2, 0.75)
+    assert conf_all["recall_minus_length"] == pytest.approx(2 / 3 - 1 / 4)
+    warn_all = comparisons[("warning", "all_wrong")]
+    assert (warn_all["caught"], warn_all["length_caught"]) == (3, 1.0)
+    assert m["verdicts"] == {"helpful": False, "confidence_beats_length": True}
+
+
+def test_verdict_two_compares_the_confidence_rule_alone():
+    # check 1 catches the only target (at the shorter length); check 2 warns one correct
+    # answer at the longer length. The length rule with check 2's one warning catches nothing:
+    # 0 > 0 is no win. With the full warning it would be (1 > 0): secondary only.
+    m = group_metrics(frame([(4096, 0, 0, True, "correct", False, 0.70),
+                             (4096, 0, 1, True, "correct", False, 0.95),
+                             (2048, 0, 0, False, "wrong_value", True, 0.95),
+                             (2048, 0, 1, True, "correct", False, 0.95)]))
+    comparisons = by_rule(m)
+    assert comparisons[("confidence", "non_refusal_wrong")]["caught"] == 0
+    assert comparisons[("confidence", "non_refusal_wrong")]["length_caught"] == 0
+    assert comparisons[("warning", "non_refusal_wrong")]["caught"] == 1
+    assert comparisons[("warning", "non_refusal_wrong")]["length_caught"] == 0
+    assert m["verdicts"]["confidence_beats_length"] is False
 
 
 def test_metrics_without_wrong_answers_or_confidence():
@@ -291,6 +340,8 @@ def test_metrics_without_wrong_answers_or_confidence():
     assert m["recall"] is None and m["recall_ci"] == (None, None) and m["auc"] is None
     assert m["n_no_confidence"] == 1 and m["false_alarm_rate"] == 0.5
     assert m["verdicts"] == {"helpful": None, "confidence_beats_length": None}
+    assert all(c["recall"] is None and c["recall_minus_length_ci"] == (None, None)
+               for c in m["length_comparisons"])
     assert group_metrics(frame([])) == {"n": 0}
 
 
@@ -317,14 +368,18 @@ def test_length_rule_longest_first_with_ties():
 
 
 def test_verdict_rules():
-    assert verdicts(100, 20, 10, 5, Fraction(4)) == {"helpful": True,
-                                                     "confidence_beats_length": True}
-    assert verdicts(100, 21, 10, 5, Fraction(4))["helpful"] is False       # warn rate 21 %
-    assert verdicts(100, 20, 10, 4, Fraction(4)) == {"helpful": False,
-                                                     "confidence_beats_length": False}
-    assert verdicts(100, 20, 10, 5, Fraction(11, 2))["confidence_beats_length"] is False
-    assert verdicts(100, 20, 0, 0, Fraction(0)) == {"helpful": None,
-                                                    "confidence_beats_length": None}
+    # verdicts(n, n_warn, n_target, n_caught, conf_caught, length_caught)
+    assert verdicts(100, 20, 10, 5, 5, Fraction(4)) == {"helpful": True,
+                                                        "confidence_beats_length": True}
+    assert verdicts(100, 21, 10, 5, 5, Fraction(4))["helpful"] is False    # warn rate 21 %
+    assert verdicts(100, 20, 10, 4, 4, Fraction(4)) == {"helpful": False,
+                                                        "confidence_beats_length": False}
+    assert verdicts(100, 20, 10, 5, 5, Fraction(11, 2))["confidence_beats_length"] is False
+    # verdict 2 counts what the confidence rule alone caught, not the full warning
+    assert verdicts(100, 20, 10, 9, 3, Fraction(4))["confidence_beats_length"] is False
+    assert verdicts(100, 20, 10, 2, 3, Fraction(5, 2))["confidence_beats_length"] is True
+    assert verdicts(100, 20, 0, 0, 0, Fraction(0)) == {"helpful": None,
+                                                       "confidence_beats_length": None}
 
 
 # ---------------------------------------------------------------- analyze-verify
@@ -405,27 +460,49 @@ def test_analyze_verify_end_to_end(world, tmp_path):
                 g["n_target"]) == (50, 7, 6, 1, 5)
         assert (g["n_caught"], g["recall"], g["precision"]) == (5, 1.0, 6 / 7)
         assert g["false_alarm_rate"] == 1 / 44
-        # 7 warnings to the 25 trials of the longer length, 5 targets among them
-        assert g["length_rule"]["caught"] == pytest.approx(7 / 25 * 5)
-        assert g["length_rule"]["recall"] == pytest.approx(7 / 25)
+        comparisons = by_rule(g)
+        # primary: check 2 alone warns 2 (a correct answer and the refusal) and catches none
+        # of the 5 targets; the length rule's 2 warnings go to the 25 trials of the longer
+        # length, 5 targets among them: 2/25 * 5
+        conf = comparisons[("confidence", "non_refusal_wrong")]
+        assert (conf["n_warn"], conf["caught"], conf["recall"]) == (2, 0, 0.0)
+        assert conf["length_caught"] == pytest.approx(2 / 25 * 5)
+        assert conf["recall_minus_length"] == pytest.approx(-2 / 25)
+        # secondary: the full warning, 7 warnings: 7/25 * 5 for the length rule
+        warning = comparisons[("warning", "non_refusal_wrong")]
+        assert (warning["n_warn"], warning["caught"]) == (7, 5)
+        assert warning["length_caught"] == pytest.approx(7 / 25 * 5)
+        assert warning["length_recall"] == pytest.approx(7 / 25)
+        assert comparisons[("warning", "all_wrong")]["caught"] == 6
+        assert comparisons[("confidence", "all_wrong")]["caught"] == 1
         assert g["stages"]["n_absent"] == 5 and g["stages"]["n_absent_wrong"] == 5
         assert g["stages"]["n_low_confidence"] == 2 and g["stages"]["n_refusal_shown"] == 1
         assert g["stages"]["n_length_known"] == length_known       # rotation off: no check 3
-        assert g["verdicts"] == {"helpful": True, "confidence_beats_length": True}
+        assert g["verdicts"] == {"helpful": True, "confidence_beats_length": False}
         assert set(by_group(summary[data])) == {("all", "all"), ("model", LLAMA),
                                                 ("run", "run_rot" if data == "test" else "run1")}
     ref = by_group(summary["reference"])[("all", "all")]["stages"]
     assert (ref["n_over_reliable"], ref["n_over_reliable_target"]) == (25, 5)
     assert summary["verdicts"] == {"data": "test", "group": "all", "helpful": True,
-                                   "confidence_beats_length": True}
+                                   "confidence_beats_length": False}
     assert summary["reference"]["label"] == "기준을 정한 데이터"
     with open(tmp_path / "out" / "metrics.csv") as f:
         rows = list(csv.DictReader(f))
     assert list(rows[0]) == list(verify.METRIC_COLS)
-    assert [(r["data"], r["group_by"]) for r in rows] == [
-        ("test", "all"), ("test", "run"), ("test", "model"),
-        ("reference", "all"), ("reference", "run"), ("reference", "model")]
-    assert rows[0]["n_caught"] == "5" and rows[0]["helpful"] == "True"
+    # per group: the primary row, then the 3 secondary comparisons
+    order = ["confidence_vs_length", "warning_vs_length", "confidence_vs_length_all_wrong",
+             "warning_vs_length_all_wrong"]
+    groups = [(d, by) for d in ("test", "reference") for by in ("all", "run", "model")]
+    assert [(r["data"], r["group_by"], r["role"], r["comparison"]) for r in rows] == [
+        (d, by, "primary" if c == order[0] else "secondary", c) for d, by in groups for c in order]
+    primary, secondary = rows[0], rows[1]
+    assert (primary["n_caught"], primary["helpful"], primary["confidence_beats_length"]) == (
+        "5", "True", "False")
+    assert (primary["rule"], primary["targets"], primary["rule_n_warn"],
+            primary["rule_caught"]) == ("confidence", "non_refusal_wrong", "2", "0")
+    assert (secondary["rule"], secondary["rule_n_warn"], secondary["rule_caught"]) == (
+        "warning", "7", "5")
+    assert secondary["n"] == secondary["helpful"] == ""      # only the comparison columns
     saved = json.loads((tmp_path / "out" / "summary.json").read_text())
     assert saved["rules"]["conf_threshold"] == CONF_THRESHOLD
 
@@ -452,7 +529,10 @@ def test_cli_analyze_verify(world, tmp_path, monkeypatch, capsys):
     assert "  run_rot (tasks): 유효 시도 50개" in out
     assert re.search(r"전체: 시도 50, 경고 7개 14\.0% \[[\d.]+, [\d.]+\], 거절 아닌 오답 5개 중 "
                      r"5개 잡음 100\.0%", out)
-    assert "판정: 도움이 된다 예, 확신도가 길이보다 낫다 예" in out
+    assert "판정: 도움이 된다 예, 확신도가 길이보다 낫다 아니오" in out
+    assert re.search(r"확신도 규칙만 \(2단계\) 대 길이 규칙 \(같은 경고 2개, 긴 문서부터; 거절 "
+                     r"아닌 오답\): 재현율 0\.0% \[[\d.]+, [\d.]+\] 대 8\.0% ", out)
+    assert "보조 (길이 규칙과의 차이): 경고 전체 (1단계 또는 2단계) +72.0%p" in out
     # the defaults: run_post, run_rot, run_rep2 and run1; the missing ones are "not run"
     assert main(["analyze-verify", "--out", "elsewhere"]) == 0
     out = capsys.readouterr().out

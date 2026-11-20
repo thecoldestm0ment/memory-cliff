@@ -30,11 +30,15 @@ analyze_verify(): the metrics of docs/verifier_plan.md, all descriptive (no test
   the denominator is skipped);
 - AUC of the confidence for the wrong answers that are not refusals against the correct ones
   (a lower confidence counts as "wrong"; ties 1/2);
-- the length rule: as many warnings as the warning rule gives, to the longest documents first
-  (trials of one length in random order: the expected count), its recall and the difference
-  (warning rule - length rule), with slot bootstrap intervals;
-- the two verdicts fixed in the plan: "helpful" (recall >= 50 % and warn rate <= 20 %) and
-  "confidence beats length" (recall above the length rule's at the same warn rate);
+- the length rule: as many warnings as a rule gives, to the longest documents first (trials of
+  one length in random order: the expected count), its recall and the difference (rule -
+  length rule), with slot bootstrap intervals (LENGTH_COMPARISONS). The primary comparison
+  (docs/verifier_plan.md, 명확화) is the confidence rule alone (check 2) at its own warn rate,
+  over the wrong answers that are not refusals; the full warning (check 1 or 2) and recall
+  over all wrong answers are secondary;
+- the two verdicts fixed in the plan: "helpful" (the warning's recall >= 50 % and warn rate
+  <= 20 %) and "confidence beats length" (the primary comparison: the confidence rule catches
+  more than the length rule);
 - for the test runs pooled ("all"), per run and per model (model id); the reference runs
   (run1, "the data the rules were set on") the same way, reported apart.
 """
@@ -81,18 +85,32 @@ CHECK_KEYS = ("refusal", "extracted", "absent", "confidence", "low_confidence",
               "reliable_length", "over_reliable", "warn")
 TRIAL_KEYS = ("run_id", "job", "combo", "kv", "model_id", "scenario", "length", "depth_idx",
               "rep", "correct", "failure")
+# Length-rule comparisons (rule, targets): rule "confidence" = check 2 alone, "warning" = check
+# 1 or 2; targets "non_refusal_wrong" or "all_wrong". The first is the primary one (verdict
+# "confidence beats length", docs/verifier_plan.md 명확화), the others are secondary.
+PRIMARY, SECONDARY = "primary", "secondary"
+LENGTH_COMPARISONS = (("confidence", "non_refusal_wrong"), ("warning", "non_refusal_wrong"),
+                      ("confidence", "all_wrong"), ("warning", "all_wrong"))
+RULE_LABELS = {"confidence": "확신도 규칙만 (2단계)", "warning": "경고 전체 (1단계 또는 2단계)"}
+# metrics.csv: per group one primary row (every metric, the primary comparison, verdicts) and
+# one secondary row per secondary comparison (the comparison columns only)
 METRIC_COLS = (
-    "data", "group_by", "group", "n", "n_slots", "n_warn", "warn_rate", "warn_rate_lo",
-    "warn_rate_hi", "n_wrong", "n_refusal", "n_target", "n_caught", "recall", "recall_lo",
-    "recall_hi", "n_caught_wrong", "recall_all_wrong", "recall_all_wrong_lo",
-    "recall_all_wrong_hi", "precision", "precision_lo", "precision_hi", "n_correct",
-    "n_false_alarm", "false_alarm_rate", "false_alarm_rate_lo", "false_alarm_rate_hi", "auc",
-    "auc_all_wrong", "n_no_confidence", "length_rule_caught", "length_rule_recall",
-    "length_rule_recall_lo", "length_rule_recall_hi", "recall_minus_length",
-    "recall_minus_length_lo", "recall_minus_length_hi", "n_string_check", "n_absent",
-    "n_absent_wrong", "n_low_confidence", "n_low_confidence_wrong", "n_refusal_shown",
-    "n_length_known", "n_over_reliable", "n_over_reliable_target", "helpful",
-    "confidence_beats_length")
+    "data", "group_by", "group", "role", "comparison", "rule", "targets",
+    "n", "n_slots", "n_warn", "warn_rate", "warn_rate_lo", "warn_rate_hi", "n_wrong",
+    "n_refusal", "n_target", "n_caught", "recall", "recall_lo", "recall_hi", "n_caught_wrong",
+    "recall_all_wrong", "recall_all_wrong_lo", "recall_all_wrong_hi", "precision",
+    "precision_lo", "precision_hi", "n_correct", "n_false_alarm", "false_alarm_rate",
+    "false_alarm_rate_lo", "false_alarm_rate_hi", "auc", "auc_all_wrong", "n_no_confidence",
+    "rule_n_warn", "rule_warn_rate", "rule_n_targets", "rule_caught", "rule_recall",
+    "rule_recall_lo", "rule_recall_hi", "length_caught", "length_recall", "length_recall_lo",
+    "length_recall_hi", "recall_minus_length", "recall_minus_length_lo",
+    "recall_minus_length_hi", "n_string_check", "n_absent", "n_absent_wrong",
+    "n_low_confidence", "n_low_confidence_wrong", "n_refusal_shown", "n_length_known",
+    "n_over_reliable", "n_over_reliable_target", "helpful", "confidence_beats_length")
+_COMPARISON_CSV = {"rule_n_warn": "n_warn", "rule_warn_rate": "warn_rate",
+                   "rule_n_targets": "n_targets", "rule_caught": "caught",
+                   "rule_recall": "recall", "length_caught": "length_caught",
+                   "length_recall": "length_recall", "recall_minus_length": "recall_minus_length"}
 
 
 # ---------------------------------------------------------------- the three checks
@@ -340,7 +358,9 @@ def group_metrics(t: pd.DataFrame, reps: int = BOOTSTRAP_REPS, seed: int = SEED)
     n_caught_wrong = int((warn & wrong).sum())
     n_correct, n_wrong = int(correct.sum()), int(wrong.sum())
     n_false = int((warn & correct).sum())
-    caught_len = length_rule_caught(lengths, target, n_warn)
+    absent, absent_known = _true(t["absent"]), _known(t["absent"])
+    low = _true(t["low_confidence"])
+    over, over_known = _true(t["over_reliable"]), _known(t["over_reliable"])
 
     # slot bootstrap: per-slot sums, then one matrix product per quantity
     slot_of = list(zip(t["depth_idx"].astype(int), t["rep"].astype(int)))
@@ -359,25 +379,41 @@ def group_metrics(t: pd.DataFrame, reps: int = BOOTSTRAP_REPS, seed: int = SEED)
     cell = s_idx * len(lens_desc) + l_idx
     per_len = lambda x: np.bincount(cell, weights=np.asarray(x, dtype=float),
                                     minlength=S * len(lens_desc)).reshape(S, len(lens_desc))
-    len_star = _length_rule_star(drawn @ per_len(np.ones(n)), drawn @ per_len(target),
-                                 star["warn"])
-    has_target = star["target"] > 0
+    n_len_star = drawn @ per_len(np.ones(n))
     with np.errstate(divide="ignore", invalid="ignore"):
-        recall_star = star["caught"] / star["target"]
-        len_recall_star = len_star / star["target"]
         ratio = lambda a, b: (star[a] / star[b], star[b] > 0)
         cis = {name: _interval(*ratio(a, b)) for name, (a, b) in (
             ("warn_rate", ("warn", "n")), ("recall", ("caught", "target")),
             ("recall_all_wrong", ("caught_wrong", "wrong")),
             ("precision", ("caught_wrong", "warn")), ("false_alarm_rate", ("false", "correct")))}
-    cis["length_rule_recall"] = _interval(len_recall_star, has_target)
-    cis["recall_minus_length"] = _interval(recall_star - len_recall_star, has_target)
+
+    rules = {"confidence": low, "warning": warn}
+    targets = {"non_refusal_wrong": target, "all_wrong": wrong}
+    comparisons, primary_caught = [], None
+    for i, (rule, which) in enumerate(LENGTH_COMPARISONS):
+        flagged, tg = rules[rule], targets[which]
+        k, n_tg, hit = int(flagged.sum()), int(tg.sum()), int((flagged & tg).sum())
+        len_caught = length_rule_caught(lengths, tg, k)
+        if i == 0:
+            primary_caught = (hit, len_caught)
+        tg_star, hit_star = drawn @ per(tg), drawn @ per(flagged & tg)
+        len_star = _length_rule_star(n_len_star, drawn @ per_len(tg), drawn @ per(flagged))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rec_star, len_rec_star = hit_star / tg_star, len_star / tg_star
+        has_tg = tg_star > 0
+        rec = _ratio(hit, n_tg)
+        len_rec = float(len_caught / n_tg) if n_tg else None
+        comparisons.append({
+            "role": PRIMARY if i == 0 else SECONDARY,
+            "comparison": f"{rule}_vs_length" + ("_all_wrong" if which == "all_wrong" else ""),
+            "rule": rule, "targets": which, "n_warn": k, "warn_rate": k / n, "n_targets": n_tg,
+            "caught": hit, "recall": rec, "recall_ci": _interval(rec_star, has_tg),
+            "length_caught": float(len_caught), "length_recall": len_rec,
+            "length_recall_ci": _interval(len_rec_star, has_tg),
+            "recall_minus_length": None if rec is None else rec - len_rec,
+            "recall_minus_length_ci": _interval(rec_star - len_rec_star, has_tg)})
 
     recall = _ratio(n_caught, n_target)
-    len_recall = float(caught_len / n_target) if n_target else None
-    absent, absent_known = _true(t["absent"]), _known(t["absent"])
-    low = _true(t["low_confidence"])
-    over, over_known = _true(t["over_reliable"]), _known(t["over_reliable"])
     m = {
         "n": n, "n_slots": S,
         "n_warn": n_warn, "warn_rate": n_warn / n, "warn_rate_ci": cis["warn_rate"],
@@ -392,11 +428,7 @@ def group_metrics(t: pd.DataFrame, reps: int = BOOTSTRAP_REPS, seed: int = SEED)
         "auc": auc(conf[target & conf_known], conf[correct & conf_known]),
         "auc_all_wrong": auc(conf[wrong & conf_known], conf[correct & conf_known]),
         "n_no_confidence": int((~conf_known).sum()),
-        "length_rule": {"n_warn": n_warn, "caught": float(caught_len), "recall": len_recall,
-                        "recall_ci": cis["length_rule_recall"],
-                        "recall_minus_length": (None if recall is None
-                                                else recall - len_recall),
-                        "recall_minus_length_ci": cis["recall_minus_length"]},
+        "length_comparisons": comparisons,
         "stages": {"n_string_check": int(absent_known.sum()), "n_absent": int(absent.sum()),
                    "n_absent_wrong": int((absent & wrong).sum()),
                    "n_low_confidence": int(low.sum()),
@@ -405,22 +437,25 @@ def group_metrics(t: pd.DataFrame, reps: int = BOOTSTRAP_REPS, seed: int = SEED)
                    "n_length_known": int(over_known.sum()), "n_over_reliable": int(over.sum()),
                    "n_over_reliable_target": int((over & target).sum())},
     }
-    m["verdicts"] = verdicts(n, n_warn, n_target, n_caught, caught_len)
+    m["verdicts"] = verdicts(n, n_warn, n_target, n_caught, *primary_caught)
     return m
 
 
-def verdicts(n: int, n_warn: int, n_target: int, n_caught: int,
+def verdicts(n: int, n_warn: int, n_target: int, n_caught: int, conf_caught: int,
              length_caught: Fraction) -> dict:
-    """The two verdicts fixed in docs/verifier_plan.md, exact on the counts; None without a
-    wrong answer that is not a refusal.
-    helpful: recall >= HELPFUL_MIN_RECALL and warn rate <= HELPFUL_MAX_WARN_RATE;
-    confidence_beats_length: the warning rule catches more than the length rule with the same
-    number of warnings (its interval is reported with the length rule)."""
+    """The two verdicts fixed in docs/verifier_plan.md (with its 명확화), exact on the counts;
+    None without a wrong answer that is not a refusal (n_target).
+    helpful: the warning (check 1 or 2) catches n_caught of the n_target wrong answers that
+    are not refusals, recall >= HELPFUL_MIN_RECALL, with n_warn warnings of n trials, warn rate
+    <= HELPFUL_MAX_WARN_RATE;
+    confidence_beats_length: the confidence rule alone (check 2) catches conf_caught of them,
+    more than the length rule given as many warnings (length_caught; the primary comparison of
+    LENGTH_COMPARISONS, reported with its interval)."""
     if not n or not n_target:
         return {"helpful": None, "confidence_beats_length": None}
     return {"helpful": (Fraction(n_caught, n_target) >= HELPFUL_MIN_RECALL
                         and Fraction(n_warn, n) <= HELPFUL_MAX_WARN_RATE),
-            "confidence_beats_length": Fraction(n_caught) > Fraction(length_caught)}
+            "confidence_beats_length": Fraction(conf_caught) > Fraction(length_caught)}
 
 
 # ---------------------------------------------------------------- groups and runs
@@ -469,22 +504,28 @@ def _read_run(results_dir: Path, base_dir: Path, run_id: str, tasks_dir: str,
     return info, checked
 
 
-def _csv_row(row: dict) -> dict:
+def _comparison_cols(c: Mapping) -> dict:
+    flat = {"role": c["role"], "comparison": c["comparison"], "rule": c["rule"],
+            "targets": c["targets"], **{col: c[key] for col, key in _COMPARISON_CSV.items()}}
+    for col, key in (("rule_recall", "recall_ci"), ("length_recall", "length_recall_ci"),
+                     ("recall_minus_length", "recall_minus_length_ci")):
+        flat[f"{col}_lo"], flat[f"{col}_hi"] = c.get(key) or (None, None)
+    return flat
+
+
+def _csv_rows(row: dict) -> list[dict]:
+    """metrics.csv rows of one group: the primary row (every metric, the primary length
+    comparison, the verdicts), then one secondary row per secondary comparison."""
+    keys = {k: row[k] for k in ("data", "group_by", "group")}
+    comparisons = row.get("length_comparisons") or []
     flat = {k: row.get(k) for k in METRIC_COLS}
     for key in ("warn_rate", "recall", "recall_all_wrong", "precision", "false_alarm_rate"):
-        lo, hi = row.get(f"{key}_ci") or (None, None)
-        flat[f"{key}_lo"], flat[f"{key}_hi"] = lo, hi
-    rule = row.get("length_rule") or {}
-    flat["length_rule_caught"] = rule.get("caught")
-    flat["length_rule_recall"] = rule.get("recall")
-    flat["length_rule_recall_lo"], flat["length_rule_recall_hi"] = (rule.get("recall_ci")
-                                                                    or (None, None))
-    flat["recall_minus_length"] = rule.get("recall_minus_length")
-    flat["recall_minus_length_lo"], flat["recall_minus_length_hi"] = (
-        rule.get("recall_minus_length_ci") or (None, None))
+        flat[f"{key}_lo"], flat[f"{key}_hi"] = row.get(f"{key}_ci") or (None, None)
     flat.update({k: v for k, v in (row.get("stages") or {}).items() if k in METRIC_COLS})
     flat.update(row.get("verdicts") or {})
-    return flat
+    rows = [{**flat, **(_comparison_cols(comparisons[0]) if comparisons else {})}]
+    rows += [{**keys, **_comparison_cols(c)} for c in comparisons[1:]]
+    return rows
 
 
 def _repo() -> dict:
@@ -541,9 +582,14 @@ def analyze_verify(results_dir: Path, out_dir: Path,
             "auc": "P(confidence of a wrong answer that is not a refusal < confidence of a "
                    "correct one), ties 1/2; auc_all_wrong: all wrong answers; trials without "
                    "probabilities left out (n_no_confidence)",
-            "length_rule": "as many warnings as the warning rule, to the longest documents "
-                           "first; trials of the length where they run out in random order "
-                           "(expected count); recall_minus_length = recall - its recall",
+            "length_comparisons": "the length rule gives as many warnings as the rule compared, "
+                                  "to the longest documents first; trials of the length where "
+                                  "they run out in random order (expected count); "
+                                  "recall_minus_length = the rule's recall - the length rule's. "
+                                  "primary (verdict confidence_beats_length, "
+                                  f"{PLAN} 명확화): the confidence rule alone (check 2) over "
+                                  "the wrong answers that are not refusals; secondary: the full "
+                                  "warning (check 1 or 2), and recall over all wrong answers",
             "length_check": "check 3 only for job folders run with attention rotation on "
                             "(job_meta.json env_vars) and conditions in the table",
             "groups": "all (the runs pooled), run, model (model id)"},
@@ -556,8 +602,10 @@ def analyze_verify(results_dir: Path, out_dir: Path,
         "tables": {"metrics": "metrics.csv"},
     })
     out_dir.mkdir(parents=True, exist_ok=True)
-    rows = [_csv_row(g) for d in (TEST, REFERENCE) for g in summary[d]["groups"]]
-    pd.DataFrame(rows, columns=list(METRIC_COLS)).to_csv(out_dir / "metrics.csv", index=False)
+    rows = [r for d in (TEST, REFERENCE) for g in summary[d]["groups"] for r in _csv_rows(g)]
+    # object columns: counts stay integers next to the empty cells of the secondary rows
+    pd.DataFrame(rows, columns=list(METRIC_COLS), dtype=object).to_csv(out_dir / "metrics.csv",
+                                                                       index=False)
     (out_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
     return summary
@@ -589,19 +637,27 @@ def group_lines(g: Mapping, indent: str = "  ") -> list[str]:
     head = name if g["group_by"] == "all" else f"{name} {g['group']}"
     if not g.get("n"):
         return [f"{indent}{head}: 시도 없음"]
-    rule, v = g["length_rule"], g["verdicts"]
+    primary, *secondary = g["length_comparisons"]
+    v = g["verdicts"]
     auc_text = "-" if g["auc"] is None else f"{g['auc']:.3f}"
-    diff = rule["recall_minus_length"]
-    diff_text = "-" if diff is None else f"{100 * diff:+.1f}%p"
+    diff = lambda c: ("-" if c["recall_minus_length"] is None
+                      else f"{100 * c['recall_minus_length']:+.1f}%p")
+    extra = "; ".join(f"{RULE_LABELS[c['rule']]}"
+                      f"{', 오답 전체' if c['targets'] == 'all_wrong' else ''} {diff(c)} "
+                      f"{_ci(c['recall_minus_length_ci'])}" for c in secondary)
     return [
         f"{indent}{head}: 시도 {g['n']}, 경고 {g['n_warn']}개 {_pct(g['warn_rate'])} "
         f"{_ci(g['warn_rate_ci'])}, 거절 아닌 오답 {g['n_target']}개 중 {g['n_caught']}개 잡음 "
         f"{_pct(g['recall'])} {_ci(g['recall_ci'])} (오답 전체 {g['n_wrong']}개 중 "
         f"{g['n_caught_wrong']}개), 정밀도 {_pct(g['precision'])} {_ci(g['precision_ci'])}, "
         f"오탐률 {_pct(g['false_alarm_rate'])} {_ci(g['false_alarm_rate_ci'])}, AUC {auc_text}",
-        f"{indent}  길이 규칙 (같은 경고 수, 긴 문서부터): 재현율 {_pct(rule['recall'])} "
-        f"{_ci(rule['recall_ci'])}, 차이 {diff_text} {_ci(rule['recall_minus_length_ci'])}; "
-        f"1단계만 오답 {g['stages']['n_absent_wrong']}개, 3단계 길이 초과 "
+        f"{indent}  {RULE_LABELS[primary['rule']]} 대 길이 규칙 (같은 경고 {primary['n_warn']}개, "
+        f"긴 문서부터; 거절 아닌 오답): 재현율 {_pct(primary['recall'])} "
+        f"{_ci(primary['recall_ci'])} 대 {_pct(primary['length_recall'])} "
+        f"{_ci(primary['length_recall_ci'])}, 차이 {diff(primary)} "
+        f"{_ci(primary['recall_minus_length_ci'])}",
+        f"{indent}  보조 (길이 규칙과의 차이): {extra}",
+        f"{indent}  1단계만 오답 {g['stages']['n_absent_wrong']}개, 3단계 길이 초과 "
         f"{g['stages']['n_over_reliable']}개 (따로 셈)",
         f"{indent}  판정: 도움이 된다 {_YES_NO[v['helpful']]}, 확신도가 길이보다 낫다 "
         f"{_YES_NO[v['confidence_beats_length']]}",
