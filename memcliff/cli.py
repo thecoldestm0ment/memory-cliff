@@ -72,6 +72,16 @@ Commands, in the order docs/runbook.md uses them:
                 run_rep2=tasks_rep2) and, reported apart as the data the rules were set on,
                 --reference RUN=TASKS (default run1=tasks) into analysis/verify/; exit 1 if a
                 run cannot be read ("not run" is no error)
+  ask           one question about one document (memcliff/ask.py, 확인 도우미): --doc FILE
+                --question TEXT --kind number|hash|ip|text, asked as the experiment asks a
+                task (same prompt and payload); prints the answer, the extracted value, the
+                confidence, the three checks of memcliff/verify.py, evidence lines and, after a
+                warning, what to do in order. --url URL uses a llama-server already running
+                (nothing started; --model-id and --kv then only name its setting for the
+                length check); else --model-id ID --kv K-V start one as a condition does
+                (server_command at ctx 131072, --gpus, --port, slot ctx and K/V types checked)
+                and stop it at the end. --split asks again on pieces of at most 30,720 tokens
+                cut at line boundaries, overlapping by at least 512; --json prints JSON
 
 GPUs (design 12-A): check, gen-tasks, dry-run, copy-check, run, rerun-subset and
 placement-check (required there) take --gpus 0,1 (GPU numbers as nvidia-smi shows them).
@@ -175,6 +185,7 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -182,6 +193,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Sequence
+
+import requests
 
 from memcliff import memory
 from memcliff.config import (
@@ -262,6 +275,7 @@ PHASE_COMPLETE = "already complete"    # run --phases: a phase with every trial 
 GEN_TASKS_CTX = 4096                   # gen-tasks only tokenizes; ctx does not limit /tokenize
 DEFAULT_LOG_LINES = 20_000             # S6 rep r: consecutive lines from line r * 20000 // 5
 PROGRESS_EVERY = 10
+ASK_KINDS = ("number", "hash", "ip", "text")   # ask --kind: the keys of ask.KIND_SCENARIOS
 PACKAGES = ("requests", "numpy", "pandas", "scipy", "matplotlib", "pytest", "requests-mock")
 BUILD_OPTIONS = ("GGML_CUDA", "GGML_CUDA_FA", "GGML_CUDA_FA_ALL_QUANTS", "GGML_CUDA_FA_QUANTS",
                  "CMAKE_BUILD_TYPE", "CMAKE_CUDA_ARCHITECTURES", "CMAKE_CUDA_COMPILER",
@@ -607,8 +621,11 @@ def _resolve_gpus(args: argparse.Namespace) -> None:
     numbers the command uses (_select_gpus), and set args.gpu_uuids to their uuids for
     llama-server (design 12-B; () without nvidia-smi). SetupError when GPUs are selected
     while the shell sets CUDA_VISIBLE_DEVICES: the server gets its own value, but the shell's
-    would be recorded in job_meta's env_vars and refuse a resume on the other pair."""
+    would be recorded in job_meta's env_vars and refuse a resume on the other pair.
+    Nothing for ask --url: it starts no llama-server."""
     given = vars(args)
+    if given.get("url"):
+        return
     if "gpus" in given:
         option, what = "--gpus", "GPUs"
         chosen = args.gpus = _select_gpus(args.gpus, "--gpus", "0,1")
@@ -1862,6 +1879,92 @@ def cmd_analyze_verify(args: argparse.Namespace) -> int:
     return 1 if verify.has_errors(summary) else 0
 
 
+def _note(msg: str) -> None:
+    """A progress line on stderr (ask --json keeps stdout for the JSON)."""
+    print(msg, file=sys.stderr, flush=True)
+
+
+@contextmanager
+def _ask_server(args: argparse.Namespace) -> Iterator[str]:
+    """The base URL of the llama-server ask uses: --url as given (nothing started), or one
+    started as a condition starts it (server_command at CTX_SIZE with --kv, --gpus, --port;
+    slot context and K/V types checked after the start, the K/V types again at the end since
+    llama.cpp logs a CUDA fallback at the first kernel call) and stopped at the end. Its log
+    goes to a temporary file (the start error shows its tail)."""
+    if args.url:
+        yield args.url.rstrip("/")
+        return
+    combo = next(c for c in COMBOS.values() if c.model.id == args.model_id)
+    binary = Path(args.binary).expanduser()
+    _require_binary(binary)
+    model = _model_path(args, combo)
+    _require_file(model, "model file")
+    feats = _probe(binary)
+    if not _port_free(args.port):
+        raise SetupError(_port_busy_message(args.port))
+    fd, log = tempfile.mkstemp(prefix="memcliff_ask_", suffix=".log")
+    os.close(fd)
+    gpus = tuple(args.gpus or ())
+    cmd = server_command(binary, model, args.kv, CTX_SIZE, args.port, feats, gpus=gpus)
+    with LlamaServer(cmd, Path(log), args.port,
+                     env=server_env(gpus=gpus, uuids=getattr(args, "gpu_uuids", ()))) as srv:
+        _note(f"llama-server 시작: {model.name}, KV {args.kv.label}, ctx {CTX_SIZE} "
+              f"(로그 {log})")
+        info = srv.start()
+        check_ctx(info, CTX_SIZE)
+        check_kv(info, args.kv)
+        yield f"http://127.0.0.1:{args.port}"
+        check_kv(parse_server_log(srv.read_log()), args.kv)
+
+
+def cmd_ask(args: argparse.Namespace) -> int:
+    from memcliff import ask   # pandas/scipy (memcliff.verify) only for this command
+    from memcliff.posthoc import ROTATION_OFF, rotation_of
+    from memcliff.verify import load_reliable_table
+
+    if args.url and args.gpus is not None:
+        _err("--url uses a llama-server already running: leave --gpus out")
+        return 2
+    if not args.url and (args.model_id is None or args.kv is None):
+        _err("ask starts llama-server with --model-id ID --kv K-V (or give --url URL of one "
+             "already running)")
+        return 2
+    path = Path(args.doc)
+    if not path.is_file():
+        raise SetupError(f"document not found: {path}")
+    try:
+        document = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise SetupError(f"{path} is not UTF-8 text ({e})") from None
+    reliable = load_reliable_table()
+    if not args.url and rotation_of({"env_vars": dict(os.environ)}) == ROTATION_OFF:
+        reliable = None     # run1's reliable lengths were measured with rotation on
+        _note(f"{ROTATION_OFF_VAR}가 켜져 있어(회전 끔) 3단계 길이는 표시하지 않습니다")
+    run = ask.ask_split if args.split else ask.ask
+    try:
+        with _ask_server(args) as base_url:
+            report = run(document, args.question, args.kind, tok=ServerTokenizer(base_url),
+                         post=LOCAL_HTTP.post, base_url=base_url, model_id=args.model_id,
+                         kv=args.kv.label if args.kv else None, reliable=reliable,
+                         progress=_note)
+    except ask.AskError as e:
+        _err(str(e))
+        return 2
+    except KVMismatch as e:
+        _err(f"the K/V cache is not the requested {args.kv.label}, so the answer is not of that "
+             f"setting: {e}")
+        return 2
+    except requests.RequestException as e:
+        _err(f"llama-server did not answer ({args.url or f'port {args.port}'}): {e}")
+        return 2
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+    else:
+        for line in ask.report_lines(report):
+            _say(line)
+    return 0
+
+
 def _refuse_relabelling(model_dir: Path, todo: Sequence[Scenario], model_id: str) -> None:
     """SetupError if gen-tasks would keep task files (the *.jsonl it does not rebuild) whose
     manifest names an older generator: the manifest it writes would call them current. A
@@ -2427,6 +2530,28 @@ def _parser() -> argparse.ArgumentParser:
     v.add_argument("--out", default="analysis/verify",
                    help="output folder (default: analysis/verify)")
     v.set_defaults(func=cmd_analyze_verify)
+
+    q = sub.add_parser("ask", parents=[server, gpus],
+                       help="one question about one document: answer, three checks, evidence "
+                            "lines (확인 도우미)")
+    q.add_argument("--doc", required=True, metavar="FILE", help="the document (UTF-8 text)")
+    q.add_argument("--question", required=True, metavar="TEXT")
+    q.add_argument("--kind", required=True, choices=ASK_KINDS,
+                   help="the answer is a number (graded as S2), hash (S3), ip (S6) or text (S1)")
+    q.add_argument("--model-id", default=None,
+                   choices=sorted({c.model.id for c in COMBOS.values()}),
+                   help="the model to start llama-server with (needed without --url)")
+    q.add_argument("--kv", type=_parse_kv, default=None,
+                   help="K-V cache types, e.g. q4_0-q4_0 (needed without --url)")
+    q.add_argument("--url", default=None,
+                   help="a llama-server already running, e.g. http://127.0.0.1:8090: nothing is "
+                        "started; --model-id and --kv then only name its setting for the "
+                        "length check")
+    q.add_argument("--split", action="store_true",
+                   help="ask on pieces of the document (at most 30,720 tokens each, cut at line "
+                        "boundaries, overlapping by at least 512) and compare the answers")
+    q.add_argument("--json", action="store_true", help="print the result as JSON")
+    q.set_defaults(func=cmd_ask)
     return p
 
 
