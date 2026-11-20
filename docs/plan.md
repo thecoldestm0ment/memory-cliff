@@ -1242,3 +1242,70 @@ def test_h4_grouping_and_char_match_histogram(): ...
 4. 테스트: 열·합계, 실행 순서서 2차 절의 명령이 실제 옵션으로 파싱되는지(기존 `test_runbook_step_14` 방식)
 
 **커밋:** `feat: analyze-posthoc distractor counts; runbook step 14 batch 2 (S7)`
+
+
+---
+
+## 확인 도우미 (2026-11-20, `docs/verifier_plan.md`)
+
+긴 문서 + 작은 GPU + KV 압축에서 의심스러운 답을 알려 주고, 경고 뒤 할 일을 안내하는 도구와 그 평가·시연. 판정 기준(확신도 0.79 이하, 세 단계, 미리 정한 판정)은 `docs/verifier_plan.md`에 사후 데이터를 보기 전에 고정했다(커밋 `83fd2c8`). 이 기준을 바꾸지 않는다.
+
+**확인 도우미 공통 제약 (Task 29~31):**
+- "사후 탐색 공통 제약"(Task 24 위)이 그대로 적용된다: 등록 실험·`analyze` 출력 불변, `docs/preregistration.md`·`docs/posthoc_plan.md`·`docs/verifier_plan.md`의 기준 불변, 커밋은 사용자 이름으로만(`Co-Authored-By`·Claude 줄 없음), 전체 테스트 `.venv/bin/python -m pytest -q -W error` 통과, 문서·화면 글은 한국어로 짧고 평이하게
+- 확신도 = 생성된 모든 토큰의 (1위 확률 − 2위 확률) 평균 (`analysis._margins`의 세 번째 값). 기준 `CONF_THRESHOLD = 0.79`
+- 경고 = 1단계(문자열 확인: 글자 그대로 답하는 질문에서 채점과 같은 방식으로 뽑은 값이 문서에 없음) 또는 2단계(확신도 ≤ 0.79). 3단계(run1에서 잰 믿을 수 있는 길이 초과)는 표시만, 경고에 넣지 않음. 거절은 따로
+- 경고 뒤 안내 순서: (1) 근거 줄 보기 (2) 문서를 나눠 다시 묻기 (3) 메모리가 되면 압축을 낮춰 다시 묻기 (효과가 작다는 등록 데이터 수치와 함께) — "같은 설정으로 다시 묻기"는 안내하지 않음 (출력이 같음)
+
+### Task 29: 확인 모듈 `memcliff/verify.py`와 `analyze-verify`
+
+**Files:** `memcliff/verify.py`(새로), `memcliff/data/reliable_lengths.json`(새로), `memcliff/cli.py`, `tests/test_verify.py`(새로)
+
+**내용:**
+1. `verify.py`
+   - `CONF_THRESHOLD = 0.79`, `confidence(top2) -> float | None` (`analysis._margins`의 세 번째 값을 그대로 쓴다)
+   - `evidence_lines(document: str, value: str, max_lines: int = 5, context: int = 1) -> list[dict]`: 값이 들어 있는 줄(대소문자 무시)을 줄 번호와 앞뒤 `context`줄과 함께, 최대 `max_lines`개
+   - `check(*, scenario: str, document: str, output: str, top2, doc_tokens: int, combo: str | None, kv: str | None, reliable: dict | None) -> dict`: 채점 모듈의 추출로 값을 뽑고, `refusal`, `extracted`, `absent`(1단계, 글자 그대로 답하는 시나리오 S2·S3·S3c·S6·S7에서만), `confidence`, `low_confidence`(2단계), `reliable_length`·`over_reliable`(3단계, 표에 있을 때만), `warn`(1 또는 2단계), `evidence`(값이 있을 때 `evidence_lines`)을 돌려준다
+   - `memcliff/data/reliable_lengths.json`: run1 `summary.json`의 `reliable_lengths`(성공률 90%)에서 (combo, kv, scenario) → 길이·구간. 집 사본 `/root/memcliff-server/work3/analysis/run1/summary.json`에서 만드는 함수 `build_reliable_table(summary: dict) -> dict`와 그 출력 파일을 함께 커밋
+2. `analyze-verify` 명령: `python -m memcliff analyze-verify [--results-dir results] [--run run_post=tasks --run run_rot=tasks --run run_rep2=tasks_rep2] [--reference run1=tasks] [--out analysis/verify]`
+   - 각 run의 유효 시도를 `analysis`의 기존 로더(채점 포함)로 읽고 `check`를 적용
+   - `docs/verifier_plan.md`의 지표를 그대로: 경고 비율, 거절이 아닌 오답의 재현율, 정밀도, 오탐률 (칸 단위 부트스트랩 95% 구간, 10,000회, seed 20261208), 확신도 AUC(동점 1/2), 같은 경고 비율의 길이 규칙(가장 긴 문서부터) 재현율, 미리 정한 두 판정. 전체·run별·모델별
+   - `--reference`(run1)는 "기준을 정한 데이터"로 따로 표시해 함께 낸다
+   - 출력: `summary.json`, `metrics.csv`, 콘솔 요약
+3. 테스트: `confidence`가 `_margins`와 같음, `evidence_lines`, `check`의 단계별 판정(문서에 없는 값, 낮은 확신도, 거절, 문장 질문은 1단계 없음, 표에 없는 조합은 3단계 없음), 지표 계산(작은 가짜 데이터로 손계산과 일치), 판정 규칙, 길이 규칙 비교
+
+**커밋:** `feat: verify module (three checks) and analyze-verify`
+
+### Task 30: `ask` 명령 — 질문 하나에 답·확인·안내, 나눠 다시 묻기
+
+**Files:** `memcliff/ask.py`(새로), `memcliff/cli.py`, `tests/test_ask.py`(새로)
+
+**내용:**
+1. `python -m memcliff ask --doc FILE --question TEXT --kind number|hash|ip|text [--model-id ID --kv K-V --gpus ... --port N | --url URL] [--split] [--json]`
+   - 서버: `--url`이 있으면 떠 있는 llama-server를 쓰고, 없으면 실험 명령과 같은 방식(`LlamaServer`, ctx 131,072, 같은 KV 설정)으로 띄우고 끝나면 끈다
+   - 프롬프트와 요청은 실험과 같은 형식(문서 + 질문 감싸기, `n_probs = 2`, 같은 생성 설정)을 재사용한다. `--kind`는 채점 추출에 쓸 시나리오로 대응(number→S2, hash→S3, ip→S6, text→S1)
+   - 출력: 답, 뽑은 값, 확신도(0~1과 막대), 세 단계 결과, 근거 줄. 경고면 안내 순서 (1)~(3)을 문장으로. (3)에는 "등록 실험에서 압축을 끄면 오답의 24~32%만 고쳐졌다"를 덧붙인다
+2. `--split`: 문서를 줄 경계로 나눠 조각마다 토큰 수 ≤ 30,720(질문 포함 32K 안), 앞 조각과 512토큰 이상 겹치게 만든다(토큰 수는 서버 `/tokenize`). 조각마다 같은 질문 → 조각별 답과 확신도. 묶음 판정: 거절이 아닌 답이 하나 이상이고 정규화 후 모두 같으면 "일치", 모두 거절이면 "답 없음", 다르면 "갈림 — 사람 확인 필요"(답을 확신도 순으로). 출력에 "답이 없는 조각에서 모델이 지어낸 답을 낼 수 있다(아직 측정 안 함)"를 한 줄 표시
+3. `--json`: 위 내용을 JSON으로
+4. 테스트: 기존 테스트의 가짜 서버 방식으로 — 요청 형식, 확인 결과 연결, 안내 문구, 조각 나누기(토큰 상한, 겹침, 줄 경계), 묶음 판정 세 경우, `--url` 사용 시 서버를 띄우지 않음
+
+**커밋:** `feat: ask command with checks, evidence lines and split re-ask`
+
+### Task 31: 시연 페이지 (인터넷 없이 열림)
+
+**Files:** `memcliff/demo_export.py`(새로), `memcliff/cli.py`, `demo/index.html`, `demo/app.js`, `demo/style.css`(새로), `tests/test_demo_export.py`(새로)
+
+**내용:**
+1. `python -m memcliff export-demo [--results-dir results] [--run run1=tasks ...] [--out demo/data.js]`
+   - 시도 고르기: 각 (combo, kv, scenario)에서 오답 전부 + 맞은 답 길이별 2개(결정적으로 고름)
+   - 시도마다: 질문, 정답, 모델 출력, 뽑은 값, 정오, 확신도, `check` 결과(세 단계·경고), 근거 줄, 문서 발췌(바늘 문장 앞뒤 약 600자와 근거 줄 앞뒤 — 문서 전체는 넣지 않음), 같은 과제의 f16 결과, 같은 바늘·위치·반복의 32K 문서 결과("짧은 문서였다면"으로 표시)
+   - 모델·압축별 두 길이(들어가는 길이: run1 `fit_lengths` 12 GiB / 믿을 수 있는 길이: `reliable_lengths`)와 경고 지표 요약(`analyze-verify` 결과가 있으면 그 값, 없으면 run1 기준 값으로 "기준 데이터" 표시)
+   - `window.DEMO_DATA = {...}` 형태의 JS 파일 하나(브라우저가 파일로 열어도 읽히게), 10 MB 이하, 같은 입력이면 같은 출력
+2. `demo/index.html`·`app.js`·`style.css`: 외부 라이브러리·CDN 없이 순수 HTML/CSS/JS, 한국어 화면
+   - **둘러보기**: 모델·압축·질문 종류·길이·정오·경고 여부로 거르기 → 목록 → 고르면: 질문, 답, 정답 여부, 확신도 게이지(0.79 선 표시), 세 단계 배지, 근거 줄, 문서 발췌, 경고 뒤 안내 순서
+   - **같은 질문, 다른 설정**: 같은 과제의 압축 조건별 답과 f16, "짧은 문서였다면" 답을 나란히
+   - **두 길이**: 모델·압축별 들어가는 길이와 믿을 수 있는 길이(구간) 막대
+   - **경고 성적**: 재현율·경고 비율·길이 규칙 비교 표 (데이터 출처 표시: 기준 데이터 / 사후 데이터)
+   - 화면 폭 360px에서도 읽히게, 색만으로 구분하지 않게(배지에 글자)
+3. 테스트: 내보내기 결정성, 크기 상한, 스키마(페이지가 쓰는 키가 다 있음), 고르기 규칙
+
+**커밋:** `feat: offline demo page and export-demo`
