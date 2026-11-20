@@ -12,8 +12,8 @@ import requests
 
 from memcliff import ask, cli, memory
 from memcliff.ask import (
-    AGREE, DIFFER, NO_ANSWER, REGISTERED_FIX, SPLIT_MAX_TOKENS, SPLIT_NOTE, SPLIT_OVERLAP_TOKENS,
-    AskError, guidance, split_document, split_verdict,
+    AGREE, DIFFER, NO_ANSWER, ONE_PIECE, REGISTERED_FIX, SPLIT_MAX_TOKENS, SPLIT_NOTE,
+    SPLIT_OVERLAP_TOKENS, AskError, guidance, splittable, split_document, split_verdict,
 )
 from memcliff.cli import main
 from memcliff.config import COMBOS, CTX_SIZE, ROTATION_OFF_VAR, Scenario
@@ -263,7 +263,9 @@ def test_answer_carries_the_checks_of_verify(llama, no_server, doc, capsys, tok)
     assert out["warn"] is True and out["reliable_length"] is not None
     assert out["over_reliable"] is False
     assert [e["line"] for e in out["evidence"]] == [2]
-    assert out["guidance"] == guidance(expected, "q4_0-q4_0")
+    assert out["document_tokens"] == len(tok.tokenize(DOC)) and out["own_server"] is False
+    assert out["guidance"] == guidance(expected, "q4_0-q4_0",
+                                       document_tokens=len(tok.tokenize(DOC)), own_server=False)
     assert (out["mode"], out["kind"], out["scenario"], out["combo"]) == ("single", "number",
                                                                         "S2", "C1")
 
@@ -278,11 +280,42 @@ def test_warned_answer_prints_checks_evidence_and_guidance(llama, no_server, doc
     assert "3단계 길이: 신뢰 길이 안" in out
     assert "판정: 경고" in out
     assert "> 2 | The access code for the old archive room is 4817305." in out
-    lines = out.splitlines()
-    steps = [ln.strip() for ln in lines[lines.index("경고 뒤 할 일 (순서대로):") + 1:]]
+    steps = guidance_lines(out)
     assert [s[:3] for s in steps] == ["(1)", "(2)", "(3)"]
-    assert "근거 줄" in steps[0] and "--split" in steps[1] and "압축을 낮춰" in steps[2]
+    assert "근거 줄" in steps[0] and "압축을 낮춰" in steps[2]
+    # a short document is one piece: --split would send the same request again
+    assert "--split" not in steps[1] and "나눌 것이 없습니다" in steps[1]
     assert REGISTERED_FIX in steps[2] and "Llama 8/33, Gemma 10/31" in steps[2]
+
+
+def guidance_lines(out: str) -> list[str]:
+    lines = out.splitlines()
+    return [ln.strip() for ln in lines[lines.index("경고 뒤 할 일 (순서대로):") + 1:]]
+
+
+def test_url_guidance_says_how_to_restart_that_server(llama, no_server, doc, capsys):
+    # with --url, --kv only names the running server: pointing at --kv would change nothing
+    llama(answer("The code is 4817305.", 0.5))
+    assert main(ask_args(doc, "--url", URL, "--model-id", LLAMA.id, "--kv", "q4_0-q4_0")) == 0
+    third = guidance_lines(capsys.readouterr().out)[2]
+    assert "-ctk f16 -ctv f16" in third and "--url 없이 --kv f16-f16" in third
+    assert REGISTERED_FIX in third
+
+
+def test_own_server_guidance_points_to_kv(llama, servers, doc, capsys):
+    _, _, opts = servers
+    llama(answer("The code is 4817305.", 0.5))
+    assert main(ask_args(doc, "--model-id", LLAMA.id, "--kv", "q4_0-q4_0", *opts)) == 0
+    third = guidance_lines(capsys.readouterr().out)[2]
+    assert "(--kv f16-f16)" in third and "-ctk" not in third and "--url" not in third
+    assert REGISTERED_FIX in third
+
+
+def test_long_document_guidance_suggests_split(llama, no_server, long_doc, capsys):
+    llama(answer("The code is 4817305.", 0.5))
+    assert main(ask_args(long_doc, "--url", URL)) == 0
+    second = guidance_lines(capsys.readouterr().out)[1]
+    assert second.startswith("(2) 문서를 나눠 다시 물어보세요(ask --split)")
 
 
 def test_value_not_in_document_warns(llama, no_server, doc, capsys):
@@ -318,19 +351,36 @@ def test_refusal_is_reported_apart(llama, no_server, doc, capsys):
 
 def test_guidance_order_and_wording():
     base = {"warn": True, "absent": False, "extracted": "4817305"}
-    assert guidance({**base, "warn": False}) == []
-    steps = guidance(base, "q4_0-q4_0")
+    long = SPLIT_MAX_TOKENS + 1
+    assert guidance({**base, "warn": False}, document_tokens=long) == []
+    steps = guidance(base, "q4_0-q4_0", document_tokens=long)
     assert [s[:3] for s in steps] == ["(1)", "(2)", "(3)"]
-    assert "근거 줄" in steps[0] and "나눠" in steps[1] and "압축을 낮춰" in steps[2]
+    assert "근거 줄" in steps[0] and "ask --split" in steps[1] and "압축을 낮춰" in steps[2]
+    assert "(--kv f16-f16)" in steps[2]
     assert REGISTERED_FIX == "등록 실험에서 압축을 끄면 오답의 24~32%만 고쳐졌다"
     assert REGISTERED_FIX in steps[2]
-    assert guidance(base) == steps                              # KV not known: same wording
-    assert "문서에 그대로 없어" in guidance({**base, "absent": True})[0]
-    assert "뽑은 값이 없어" in guidance({**base, "extracted": None})[0]
-    f16 = guidance(base, "f16-f16")
+    assert guidance(base, document_tokens=long) == steps        # KV not known: same wording
+    assert "문서에 그대로 없어" in guidance({**base, "absent": True}, document_tokens=long)[0]
+    assert "뽑은 값이 없어" in guidance({**base, "extracted": None}, document_tokens=long)[0]
+    f16 = guidance(base, "f16-f16", document_tokens=long)
     assert f16[:2] == steps[:2] and "더 낮출 수 없습니다" in f16[2] and REGISTERED_FIX not in f16[2]
+    url = guidance(base, "q4_0-q4_0", document_tokens=long, own_server=False)
+    assert url[:2] == steps[:2]
+    assert "-ctk f16 -ctv f16" in url[2] and "--url 없이 --kv f16-f16" in url[2]
+    assert REGISTERED_FIX in url[2]
+    short = guidance(base, "q4_0-q4_0", document_tokens=SPLIT_MAX_TOKENS)
+    assert [s[:3] for s in short] == ["(1)", "(2)", "(3)"]          # numbering kept
+    assert short[0] == steps[0] and short[2] == steps[2]
+    assert "--split" not in short[1] and "30,720토큰" in short[1] and "같은 질문" in short[1]
     # never "ask again with the same setting": greedy decoding answers the same
-    assert not any("같은 설정" in s for s in steps + f16)
+    assert not any("같은 설정" in s for s in steps + f16 + url + short)
+
+
+def test_splittable_is_where_split_document_cuts(tok):
+    exact = lines_doc([40] * 768)                                  # 30,720 tokens
+    assert not splittable(len(tok.tokenize(exact))) and len(split_document(exact, tok)) == 1
+    over = exact + "one\n"                                         # 30,721 tokens
+    assert splittable(len(tok.tokenize(over))) and len(split_document(over, tok)) == 2
 
 
 # ---------------------------------------------------------------- split
@@ -421,6 +471,23 @@ def test_verdict_agree_ignores_refusals_and_normalizes():
     assert v["answers"] == [{"answer": "4817305", "confidence": 0.95, "pieces": [2, 3]}]
     text = split_verdict([piece(1, "The gentle kettle.", 0.9), piece(2, "the gentle kettle", 0.7)])
     assert text["verdict"] == AGREE                       # sentences: scoring.normalize
+
+
+def test_verdict_one_piece_is_not_agreement():
+    for p in (piece(1, "4817305", 0.9, extracted="4817305"), piece(1, "", 0.9, refusal=True)):
+        v = split_verdict([p])
+        assert v["verdict"] == ONE_PIECE and "일치" not in v["verdict_text"]
+        assert v["verdict_text"].startswith("조각이 1개라 전체 질문과 같음")
+
+
+def test_split_on_a_one_piece_document_does_not_report_agreement(llama, no_server, doc, capsys):
+    fake = llama(answer("The code is 4817305.", 0.5))
+    assert main(ask_args(doc, "--url", URL, "--split")) == 0
+    out = capsys.readouterr().out
+    assert len(fake.calls) == 1 and "나눠 묻기: 조각 1개" in out
+    assert "묶음 판정: 조각이 1개라 전체 질문과 같음" in out and "일치" not in out
+    assert main(ask_args(doc, "--url", URL, "--split", "--json")) == 0
+    assert json.loads(capsys.readouterr().out)["verdict"] == ONE_PIECE
 
 
 def test_verdict_no_answer_when_every_piece_refuses():

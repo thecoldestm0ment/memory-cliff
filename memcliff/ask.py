@@ -17,17 +17,21 @@ at the evidence lines, (2) ask again on pieces of the document, (3) if memory al
 with less KV compression, with the registered effect: turning compression off fixed only
 24-32 % of the wrong answers (non-refusal compressed-KV wrong answers fixed by f16 on the same
 task: Llama 8/33, Gemma 10/31). Asking again with the same setting is never suggested: greedy
-decoding gives the same answer.
+decoding gives the same answer. So (2) is "nothing to split" for a document of at most
+SPLIT_MAX_TOKENS tokens (its one piece is the whole question again), and (3) is "already
+uncompressed" for f16-f16; for a server ask did not start (--url, where --kv only names the
+running server) (3) says to restart that server with f16 K/V or to run ask without --url.
 
 Split (split_document): the document cut at line boundaries into pieces of at most
 SPLIT_MAX_TOKENS tokens (30,720: with the question the prompt stays within 32K), each
 overlapping the previous piece by at least SPLIT_OVERLAP_TOKENS (512), counted by the
 tokenizer (the server's /tokenize); the same question on every piece, each answer checked
-against its piece (evidence line numbers are those of the whole document). split_verdict:
-"agree" when at least one piece answers (not a refusal) and all answers are the same after
-normalization (answer_key), "no_answer" when every piece refuses, else "differ" (a person
-must check; answers by confidence, highest first). A piece without the answer may get a
-made-up answer: not measured yet (SPLIT_NOTE).
+against its piece (evidence line numbers are those of the whole document). A document of at
+most SPLIT_MAX_TOKENS tokens is one piece, the whole question: split_verdict says so
+("one_piece") and never "agree". Else split_verdict: "agree" when at least one piece answers
+(not a refusal) and all answers are the same after normalization (answer_key), "no_answer"
+when every piece refuses, else "differ" (a person must check; answers by confidence, highest
+first). A piece without the answer may get a made-up answer: not measured yet (SPLIT_NOTE).
 """
 from __future__ import annotations
 
@@ -55,8 +59,9 @@ NO_COMPRESSION = "f16-f16"
 REGISTERED_FIX = "등록 실험에서 압축을 끄면 오답의 24~32%만 고쳐졌다"
 REGISTERED_FIX_COUNTS = "Llama 8/33, Gemma 10/31"
 SPLIT_NOTE = "답이 없는 조각에서 모델이 지어낸 답을 낼 수 있다(아직 측정 안 함)"
-AGREE, NO_ANSWER, DIFFER = "agree", "no_answer", "differ"
-VERDICT_TEXT = {AGREE: "일치", NO_ANSWER: "답 없음", DIFFER: "갈림 — 사람 확인 필요"}
+AGREE, NO_ANSWER, DIFFER, ONE_PIECE = "agree", "no_answer", "differ", "one_piece"
+VERDICT_TEXT = {AGREE: "일치", NO_ANSWER: "답 없음", DIFFER: "갈림 — 사람 확인 필요",
+                ONE_PIECE: "조각이 1개라 전체 질문과 같음 — 나눠서 확인한 것이 아님"}
 
 Post = Callable[..., object]          # requests-style post(url, json=, timeout=)
 Progress = Callable[[str], None]
@@ -76,10 +81,20 @@ def combo_of(model_id: str | None) -> str | None:
 
 
 # ---------------------------------------------------------------- guidance
-def guidance(result: Mapping, kv: str | None = None) -> list[str]:
+def splittable(document_tokens: int) -> bool:
+    """Does split_document cut a document of this many tokens into more than one piece?"""
+    return document_tokens > SPLIT_MAX_TOKENS
+
+
+def guidance(result: Mapping, kv: str | None = None, *, document_tokens: int,
+             own_server: bool = True) -> list[str]:
     """What to do after a warning, in the fixed order (1)-(3), one sentence each; [] without a
-    warning. `result`: verify.check's keys (absent, extracted, warn). `kv`: the K-V condition
-    asked with; for f16-f16 (no compression) step (3) says there is nothing to lower."""
+    warning. None of them repeats the same request. `result`: verify.check's keys (absent,
+    extracted, warn). `kv`: the K-V condition asked with; for f16-f16 (no compression) step (3)
+    says there is nothing to lower. `document_tokens`: the document's tokens (its text alone);
+    when it is one piece (splittable() false), step (2) says there is nothing to split.
+    `own_server`: ask started llama-server with --kv; False (--url): step (3) says to restart
+    that server with f16 K/V or to run ask without --url."""
     if not result.get("warn"):
         return []
     if result.get("absent"):
@@ -90,12 +105,22 @@ def guidance(result: Mapping, kv: str | None = None) -> list[str]:
     else:
         first = ("(1) 근거 줄을 보세요: 뽑은 값이 없어 근거 줄을 보여 주지 못합니다. "
                  "답의 낱말로 문서를 직접 찾아 확인하세요.")
-    second = "(2) 문서를 나눠 다시 물어보세요(ask --split): 조각마다 받은 답이 서로 같은지 봅니다."
+    if splittable(document_tokens):
+        second = ("(2) 문서를 나눠 다시 물어보세요(ask --split): 조각마다 받은 답이 서로 같은지 "
+                  "봅니다.")
+    else:
+        second = (f"(2) 나눌 것이 없습니다: 문서가 {document_tokens:,}토큰이라 한 조각"
+                  f"({SPLIT_MAX_TOKENS:,}토큰 이하)에 다 들어가, 나눠 물어도 같은 질문이 됩니다.")
+    effect = f"효과는 작습니다: {REGISTERED_FIX}({REGISTERED_FIX_COUNTS})."
     if kv == NO_COMPRESSION:
         third = f"(3) 이미 압축하지 않은 설정({NO_COMPRESSION})이라 압축을 더 낮출 수 없습니다."
+    elif own_server:
+        third = f"(3) 메모리가 되면 압축을 낮춰 다시 물어보세요(--kv {NO_COMPRESSION}). {effect}"
     else:
-        third = (f"(3) 메모리가 되면 압축을 낮춰 다시 물어보세요(예: --kv {NO_COMPRESSION}). "
-                 f"효과는 작습니다: {REGISTERED_FIX}({REGISTERED_FIX_COUNTS}).")
+        third = ("(3) 메모리가 되면 압축을 낮춰 다시 물어보세요: 지금 llama-server를 f16 K/V"
+                 "(-ctk f16 -ctv f16)로 다시 띄우거나, --url 없이 "
+                 f"--kv {NO_COMPRESSION}으로 ask를 실행하세요(--url에서 --kv는 서버를 바꾸지 "
+                 f"않습니다). {effect}")
     return [first, second, third]
 
 
@@ -147,23 +172,28 @@ def ask_text(document: str, question: str, scenario: Scenario, *, tok: Tokenizer
     return {"prompt_tokens": n, "output": output, **result}
 
 
-def _header(question: str, kind: str, model_id: str | None, kv: str | None) -> dict:
+def _header(question: str, kind: str, model_id: str | None, kv: str | None,
+            own_server: bool) -> dict:
     return {"question": question, "kind": kind, "scenario": scenario_of(kind).value,
             "model_id": model_id, "combo": combo_of(model_id), "kv": kv,
-            "conf_threshold": CONF_THRESHOLD}
+            "own_server": own_server, "conf_threshold": CONF_THRESHOLD}
 
 
 def ask(document: str, question: str, kind: str, *, tok: Tokenizer, post: Post, base_url: str,
         model_id: str | None, kv: str | None, reliable: Mapping | None,
-        progress: Progress | None = None) -> dict:
+        own_server: bool = True, progress: Progress | None = None) -> dict:
     """The report of one question about the whole document: the header (question, kind,
-    scenario, model_id, combo, kv, conf_threshold), ask_text's keys and "guidance"."""
-    head = _header(question, kind, model_id, kv)
+    scenario, model_id, combo, kv, own_server: ask started the server, conf_threshold),
+    "document_tokens" (the document's text tokenized whole, as split_document counts it),
+    ask_text's keys and "guidance"."""
+    head = _header(question, kind, model_id, kv, own_server)
     if progress:
         progress("묻는 중: 문서 전체")
+    n_doc = len(tok.tokenize(document))
     result = ask_text(document, question, scenario_of(kind), tok=tok, post=post,
                       base_url=base_url, combo=head["combo"], kv=kv, reliable=reliable)
-    return {"mode": "single", **head, **result, "guidance": guidance(result, kv)}
+    return {"mode": "single", **head, "document_tokens": n_doc, **result,
+            "guidance": guidance(result, kv, document_tokens=n_doc, own_server=own_server)}
 
 
 # ---------------------------------------------------------------- split
@@ -174,10 +204,16 @@ def split_document(document: str, tok: Tokenizer, max_tokens: int = SPLIT_MAX_TO
     after the first, starting where its last lines overlap the previous piece by at least
     `overlap` tokens; together they cover every line. Each piece: {"index" (1-based),
     "first_line", "last_line" (1-based, inclusive), "tokens", "overlap_tokens" (0 for the
-    first), "text"}. AskError for an empty document or a line too long to cut this way."""
+    first), "text"}. A document of at most `max_tokens` tokens (tokenized whole) is one piece,
+    the whole document, and only then (splittable). AskError for an empty document or a line
+    too long to cut this way."""
     lines = document.splitlines(keepends=True)
     if not lines:
         raise AskError("문서가 비어 있습니다")
+    whole = len(tok.tokenize(document))
+    if whole <= max_tokens:
+        return [{"index": 1, "first_line": 1, "last_line": len(lines), "tokens": whole,
+                 "overlap_tokens": 0, "text": document}]
     sizes = [len(tok.tokenize(line)) for line in lines]
 
     def count(a: int, b: int) -> int:
@@ -233,9 +269,10 @@ def answer_key(result: Mapping) -> str:
 
 
 def split_verdict(pieces: Sequence[Mapping]) -> dict:
-    """{"verdict": AGREE | NO_ANSWER | DIFFER, "verdict_text", "answers"}: answers are the
-    distinct answer_key of the pieces that did not refuse, each {"answer", "confidence" (the
-    highest of its pieces; None without probabilities), "pieces"}, highest confidence first."""
+    """{"verdict": AGREE | NO_ANSWER | DIFFER | ONE_PIECE, "verdict_text", "answers"}: answers
+    are the distinct answer_key of the pieces that did not refuse, each {"answer", "confidence"
+    (the highest of its pieces; None without probabilities), "pieces"}, highest confidence
+    first. One piece is the whole question asked once: ONE_PIECE, never AGREE."""
     groups: dict[str, dict] = {}
     for p in pieces:
         if p["refusal"]:
@@ -248,17 +285,20 @@ def split_verdict(pieces: Sequence[Mapping]) -> dict:
             g["confidence"] = conf
     answers = sorted(groups.values(),
                      key=lambda g: (g["confidence"] is None, -(g["confidence"] or 0.0)))
-    verdict = NO_ANSWER if not answers else AGREE if len(answers) == 1 else DIFFER
+    if len(pieces) == 1:
+        verdict = ONE_PIECE
+    else:
+        verdict = NO_ANSWER if not answers else AGREE if len(answers) == 1 else DIFFER
     return {"verdict": verdict, "verdict_text": VERDICT_TEXT[verdict], "answers": answers}
 
 
 def ask_split(document: str, question: str, kind: str, *, tok: Tokenizer, post: Post,
               base_url: str, model_id: str | None, kv: str | None, reliable: Mapping | None,
-              progress: Progress | None = None) -> dict:
+              own_server: bool = True, progress: Progress | None = None) -> dict:
     """The report of the question asked on every piece (split_document): the header,
     "max_piece_tokens", "min_overlap_tokens", "pieces" (the piece without its text, ask_text's
     keys, evidence renumbered for the whole document), split_verdict's keys and "note"."""
-    head = _header(question, kind, model_id, kv)
+    head = _header(question, kind, model_id, kv, own_server)
     pieces = split_document(document, tok)
     out = []
     for p in pieces:

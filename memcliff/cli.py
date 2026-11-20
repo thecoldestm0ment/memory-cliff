@@ -1946,7 +1946,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
             report = run(document, args.question, args.kind, tok=ServerTokenizer(base_url),
                          post=LOCAL_HTTP.post, base_url=base_url, model_id=args.model_id,
                          kv=args.kv.label if args.kv else None, reliable=reliable,
-                         progress=_note)
+                         own_server=not args.url, progress=_note)
     except ask.AskError as e:
         _err(str(e))
         return 2
