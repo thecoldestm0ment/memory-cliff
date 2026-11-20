@@ -1,0 +1,461 @@
+"""Tests for memcliff.verify: the three checks, the reliable-length table, the metrics of
+docs/verifier_plan.md on small hand-made data, and analyze-verify on synthetic run folders."""
+from __future__ import annotations
+
+import csv
+import json
+import re
+from fractions import Fraction
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from memcliff import verify
+from memcliff.analysis import _margins, slot_bootstrap_ci
+from memcliff.cli import main
+from memcliff.config import COMBOS, DEPTHS, LENGTHS, REPS, Scenario, trial_key
+from memcliff.scoring import extract_value, score
+from memcliff.tasks import ANSWER_INSTRUCTION, Task, task_key, write_tasks
+from memcliff.verify import (
+    CONF_THRESHOLD, ERROR, NOT_RUN, OK, analyze_verify, auc, build_reliable_table, check,
+    evidence_lines, group_metrics, length_rule_caught, prompt_document, verdicts,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+LLAMA = COMBOS["C1"].model.id
+
+
+def steps(*margins: float) -> list:
+    """top2 of a generated answer with these per-token margins (top-1 - top-2)."""
+    return [[["t", (1 + m) / 2], ["u", (1 - m) / 2]] for m in margins]
+
+
+def llama_prompt(document: str, question: str) -> str:
+    """A task prompt as Llama 3.1's chat template gives it (system header first)."""
+    return ("<|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December "
+            "2023\nToday Date: 17 Nov 2026\n\n<|eot_id|><|start_header_id|>user<|end_header_id|>"
+            f"\n\n{document}\n\n{question} {ANSWER_INSTRUCTION}<|eot_id|><|start_header_id|>"
+            "assistant<|end_header_id|>\n\n")
+
+
+DOC = ("Some essay text about startups.\n"
+       "The access code for the old archive room is 4817305.\n"
+       "More text, and an address 192.0.2.155 in a log.\n"
+       "The motto of the club is \"The gentle kettle sleeps\".\n"
+       "A hash 0123456789ABCDEF0123456789abcdef appears here.\n"
+       "The end.")
+TABLE = {"source": "test", "run_id": "run1", "threshold": 0.9,
+         "lengths": {"C1": {"f16-f16": {
+             "S2": {"length": 32768, "reliable_lo": 16384, "reliable_hi": 65536,
+                    "censored": False, "stop_reason": "below_threshold"},
+             "S3": {"length": None, "reliable_lo": None, "reliable_hi": 2048,
+                    "censored": False, "stop_reason": "below_threshold"}}}}}
+
+
+def run_check(scenario="S2", output="4817305", top2=None, doc_tokens=32768, combo="C1",
+              kv="f16-f16", reliable=TABLE, document=DOC) -> dict:
+    return check(scenario=scenario, document=document, output=output,
+                 top2=steps(0.99) if top2 is None else top2, doc_tokens=doc_tokens,
+                 combo=combo, kv=kv, reliable=reliable)
+
+
+# ---------------------------------------------------------------- the plan
+def test_rules_are_the_plan():
+    plan = (ROOT / "docs" / "verifier_plan.md").read_text(encoding="utf-8")
+    assert f"확신도가 {CONF_THRESHOLD} 이하이면" in plan
+    assert "글자 그대로 답하는 질문(" + ", ".join(verify.LITERAL_SCENARIOS) + ")" in plan
+    assert ("거절이 아닌 오답의 50% 이상을 잡으면서 경고 비율이 20% 이하" in plan
+            and verify.HELPFUL_MIN_RECALL == Fraction(1, 2)
+            and verify.HELPFUL_MAX_WARN_RATE == Fraction(1, 5))
+    assert "성공률 90% 기준" in plan and verify.RELIABLE_THRESHOLD == 0.9
+    assert "10,000회, seed 20261208" in plan
+    assert (verify.BOOTSTRAP_REPS, verify.SEED) == (10_000, 20261208)
+
+
+# ---------------------------------------------------------------- the checks
+def test_confidence_is_the_third_margin():
+    for top2 in (steps(0.9, 0.3), steps(0.5), [[["a", 0.7]], [["b", 0.6], ["c", 0.1]]],
+                 [[], [["a", 0.8], ["b", 0.1]]]):
+        assert verify.confidence(top2) == _margins(top2)[2]
+    assert verify.confidence(steps(0.9, 0.3)) == pytest.approx(0.6)
+    for empty in (None, [], [[]], float("nan")):
+        assert verify.confidence(empty) is None
+
+
+def test_extract_value_is_what_score_grades():
+    cases = [("S2", "The code is 4,817,305.", "4817305"), ("S7", "481-7305", "4817305"),
+             ("S3", "Hash: 0123456789ABCDEF0123456789abcdef", "0123456789abcdef0123456789abcdef"),
+             ("S6", "From 192.0.2.155.", "192.0.2.155"), ("S2", "I don't know", None),
+             ("S1", "smoked paprika", None), ("S3c", "'The Gentle kettle.'", "the gentle kettle"),
+             ("S3c", " ... ", None)]
+    for sc, output, value in cases:
+        assert extract_value(sc, output) == value, (sc, output)
+        if sc not in ("S1", "S3c"):
+            assert score(Scenario(sc), "0000000", output).extracted == value
+
+
+def test_evidence_lines():
+    doc = "\n".join(["alpha", "the CODE is 4817305", "gamma", "delta 4817305", "epsilon"])
+    got = evidence_lines(doc, "code")
+    assert got == [{"line": 2, "text": "the CODE is 4817305",
+                    "context": [{"line": 1, "text": "alpha"},
+                                {"line": 2, "text": "the CODE is 4817305"},
+                                {"line": 3, "text": "gamma"}]}]
+    two = evidence_lines(doc, "4817305", context=0)
+    assert [(e["line"], e["context"]) for e in two] == [
+        (2, [{"line": 2, "text": "the CODE is 4817305"}]),
+        (4, [{"line": 4, "text": "delta 4817305"}])]
+    assert [e["line"] for e in evidence_lines(doc, "4817305", max_lines=1)] == [2]
+    edge = evidence_lines(doc, "epsilon", context=2)[0]       # context stops at the last line
+    assert [c["line"] for c in edge["context"]] == [3, 4, 5]
+    assert evidence_lines(doc, "absent") == [] and evidence_lines(doc, "") == []
+
+
+def test_check_value_in_the_document():
+    c = run_check(output="The code is 4817305.")
+    assert c["extracted"] == "4817305" and c["absent"] is False and c["refusal"] is False
+    assert c["confidence"] == pytest.approx(0.99) and c["low_confidence"] is False
+    assert c["warn"] is False
+    assert [e["line"] for e in c["evidence"]] == [2]
+    for sc, output in (("S6", "192.0.2.155"), ("S3", "0123456789abcdef0123456789ABCDEF"),
+                       ("S3c", "the GENTLE kettle, sleeps")):
+        assert run_check(sc, output)["absent"] is False, sc
+
+
+def test_check_value_not_in_the_document_warns():
+    c = run_check(output="9990001")
+    assert c["absent"] is True and c["warn"] is True and c["low_confidence"] is False
+    assert c["evidence"] == []
+    # a substring check: a value inside a longer string of the document counts as there
+    assert run_check(output="1234567")["absent"] is False         # in the hash of DOC
+    for sc, output in (("S7", "7654321"), ("S6", "10.0.0.1"), ("S3", "ffffffffffffffff"),
+                       ("S3c", "the angry kettle")):
+        assert run_check(sc, output)["absent"] is True, sc
+
+
+def test_check_low_confidence_warns():
+    c = run_check(top2=steps(0.9, 0.6))           # mean 0.75
+    assert c["low_confidence"] is True and c["absent"] is False and c["warn"] is True
+    exactly = run_check(top2=[[["t", CONF_THRESHOLD]]])       # one candidate: margin = p
+    assert exactly["confidence"] == CONF_THRESHOLD and exactly["low_confidence"] is True
+    assert run_check(top2=steps(0.8))["low_confidence"] is False
+    none = run_check(top2=[])
+    assert none["confidence"] is None and none["low_confidence"] is None and not none["warn"]
+
+
+def test_check_refusal_is_reported_apart():
+    c = run_check(output="I don't know.", top2=steps(0.95))
+    assert c["refusal"] is True and c["extracted"] is None and c["absent"] is None
+    assert c["warn"] is False and c["evidence"] == []
+    low = run_check(output="Not found.", top2=steps(0.2))      # a refusal can still be warned
+    assert low["refusal"] is True and low["warn"] is True
+    assert run_check("S1", "It is not mentioned.")["refusal"] is True
+    assert run_check("S1", "Smoked paprika.")["refusal"] is False
+
+
+def test_sentence_questions_have_no_string_check():
+    c = run_check("S1", "something nowhere in the text")
+    assert c["absent"] is None and c["extracted"] is None and c["warn"] is False
+    assert c["evidence"] == []
+    assert run_check("S1", "x", top2=steps(0.1))["warn"] is True      # check 2 still applies
+
+
+def test_check_three_only_for_conditions_in_the_table():
+    assert run_check(doc_tokens=65536)["over_reliable"] is True
+    at = run_check(doc_tokens=32768)
+    assert at["over_reliable"] is False and at["reliable_length"] == 32768
+    over = run_check(output="4817305", doc_tokens=129024)
+    assert over["over_reliable"] is True and over["warn"] is False     # never part of warn
+    for missing in (dict(combo="C3"), dict(kv="q4_0-q4_0"), dict(scenario="S6", output="1.2.3.4"),
+                    dict(reliable=None), dict(combo=None), dict(kv=None)):
+        c = run_check(**missing)
+        assert c["reliable_length"] is None and c["over_reliable"] is None, missing
+    nothing_reliable = run_check("S3", "0123456789abcdef0123456789abcdef", doc_tokens=1024)
+    assert nothing_reliable["reliable_length"] is None and nothing_reliable["over_reliable"] is True
+
+
+def test_prompt_document():
+    q = "What is the access code for the old archive room?"
+    assert prompt_document(llama_prompt(DOC, q)) == DOC
+    gemma = (f"<start_of_turn>user\n{DOC}\n\n{q} {ANSWER_INSTRUCTION}<end_of_turn>\n"
+             "<start_of_turn>model\n")
+    assert prompt_document(gemma) == DOC
+    assert prompt_document(f"{DOC}\n\n{q} {ANSWER_INSTRUCTION}") == DOC
+    with pytest.raises(ValueError):
+        prompt_document("no instruction here")
+
+
+# ---------------------------------------------------------------- the reliable-length table
+def _summary_rows() -> list[dict]:
+    rows = []
+    for th, length in ((0.8, 129024), (0.9, 98304), (0.95, 65536)):
+        rows.append({"combo": "C1", "kv": "f16-f16", "scenario": "S1", "threshold": th,
+                     "length": length, "censored": False, "stop_length": 129024,
+                     "stop_reason": "below_threshold", "reliable_lo": 16384,
+                     "reliable_hi": 129024, "source": "measured"})
+    rows.append({"combo": "C3", "kv": "q4_0-q4_0", "scenario": "S1", "threshold": 0.9,
+                 "length": None, "censored": False, "stop_length": 2048,
+                 "stop_reason": "below_threshold", "reliable_lo": None, "reliable_hi": 4096})
+    return rows
+
+
+def test_build_reliable_table():
+    table = build_reliable_table({"run_id": "run1", "reliable_lengths": _summary_rows()})
+    assert table["threshold"] == 0.9 and table["run_id"] == "run1"
+    assert table["lengths"] == {
+        "C1": {"f16-f16": {"S1": {"length": 98304, "reliable_lo": 16384, "reliable_hi": 129024,
+                                  "censored": False, "stop_reason": "below_threshold"}}},
+        "C3": {"q4_0-q4_0": {"S1": {"length": None, "reliable_lo": None, "reliable_hi": 4096,
+                                    "censored": False, "stop_reason": "below_threshold"}}}}
+    text = verify.dump_reliable_table(table)
+    assert json.loads(text) == table and text == verify.dump_reliable_table(json.loads(text))
+    with pytest.raises(ValueError):
+        build_reliable_table({"reliable_lengths": [r for r in _summary_rows()
+                                                   if r["threshold"] != 0.9]})
+    with pytest.raises(ValueError):
+        build_reliable_table({"reliable_lengths": _summary_rows() + _summary_rows()[1:2]})
+
+
+def test_committed_reliable_table():
+    table = verify.load_reliable_table()
+    assert verify.RELIABLE_TABLE == ROOT / "memcliff" / "data" / "reliable_lengths.json"
+    assert verify.RELIABLE_TABLE.read_text(encoding="utf-8") == verify.dump_reliable_table(table)
+    assert (table["run_id"], table["threshold"]) == ("run1", 0.9)
+    entries = [(c, k, s, e) for c, kvs in table["lengths"].items() for k, scs in kvs.items()
+               for s, e in scs.items()]
+    assert len(entries) == 29              # every curve of run1
+    for c, k, s, e in entries:
+        assert c in COMBOS and s in {sc.value for sc in Scenario}
+        assert set(e) == {"length", "reliable_lo", "reliable_hi", "censored", "stop_reason"}
+        assert e["length"] is None or e["length"] in LENGTHS
+    assert table["lengths"]["C1"]["f16-f16"]["S1"]["length"] == 98304
+    assert table["lengths"]["C3"]["q4_0-q4_0"]["S1"]["length"] == 16384
+
+
+# ---------------------------------------------------------------- metrics
+def frame(rows) -> pd.DataFrame:
+    """Checked trials from (length, depth_idx, rep, correct, failure, warn, confidence)."""
+    out = []
+    for n, d, r, ok, failure, warn, conf in rows:
+        out.append({"run_id": "run1", "job": "phase1", "combo": "C1", "kv": "f16-f16",
+                    "model_id": LLAMA, "scenario": "S2", "length": n, "depth_idx": d, "rep": r,
+                    "correct": ok, "failure": failure, "refusal": failure == "refusal",
+                    "extracted": None, "absent": None if conf is None else False,
+                    "confidence": conf, "low_confidence": None if conf is None else warn,
+                    "reliable_length": None, "over_reliable": None, "warn": warn})
+    return pd.DataFrame(out)
+
+
+# (length, depth_idx, rep, correct, failure, warn, confidence)
+HAND = [(4096, 0, 0, True, "correct", False, 0.95),
+        (4096, 0, 0, True, "correct", True, 0.90),           # false alarm
+        (4096, 0, 1, False, "wrong_value", True, 0.50),      # caught
+        (4096, 0, 1, True, "correct", False, 0.85),
+        (2048, 0, 0, False, "refusal", True, 0.60),          # refusal, warned
+        (2048, 0, 0, True, "correct", False, 0.99),
+        (2048, 0, 1, False, "partial", False, 0.85),         # missed (ties a correct one)
+        (2048, 0, 1, True, "correct", False, 0.97)]
+
+
+def test_metrics_by_hand():
+    m = group_metrics(frame(HAND))
+    assert (m["n"], m["n_slots"], m["n_warn"]) == (8, 2, 3)
+    assert m["warn_rate"] == 3 / 8
+    assert (m["n_wrong"], m["n_refusal"], m["n_target"], m["n_caught"]) == (3, 1, 2, 1)
+    assert m["recall"] == 1 / 2
+    assert (m["n_caught_wrong"], m["recall_all_wrong"]) == (2, 2 / 3)
+    assert m["precision"] == 2 / 3
+    assert (m["n_correct"], m["n_false_alarm"], m["false_alarm_rate"]) == (5, 1, 1 / 5)
+    # target 0.50 < every correct (5); 0.85: 4 above, 1 tie -> 9.5 of 10 pairs
+    assert m["auc"] == pytest.approx(9.5 / 10)
+    assert m["auc_all_wrong"] == pytest.approx(14.5 / 15)          # + the refusal at 0.60
+    # 3 warnings to the 4 trials of 4096, one of them a target: 3/4 of it
+    rule = m["length_rule"]
+    assert (rule["n_warn"], rule["caught"], rule["recall"]) == (3, 0.75, 0.375)
+    assert rule["recall_minus_length"] == pytest.approx(0.125)
+    assert m["verdicts"] == {"helpful": False, "confidence_beats_length": True}
+    # slot bootstrap: the warn rate as analysis.slot_bootstrap_ci over the slot sums
+    # (slot (0,0): 2 of 4 warned, (0,1): 1 of 4)
+    assert m["warn_rate_ci"] == pytest.approx(slot_bootstrap_ci([2, 1], [4, 4]))
+    # recall: only slot (0,1) has targets (1 of 2 caught); resamples without it are skipped
+    assert m["recall_ci"] == (0.5, 0.5)
+    assert m["length_rule"]["recall_ci"][0] <= 0.375 <= m["length_rule"]["recall_ci"][1]
+    assert m["stages"]["n_refusal_shown"] == 1
+
+
+def test_metrics_without_wrong_answers_or_confidence():
+    m = group_metrics(frame([(2048, 0, 0, True, "correct", False, 0.9),
+                             (2048, 1, 0, True, "correct", True, None)]))
+    assert m["recall"] is None and m["recall_ci"] == (None, None) and m["auc"] is None
+    assert m["n_no_confidence"] == 1 and m["false_alarm_rate"] == 0.5
+    assert m["verdicts"] == {"helpful": None, "confidence_beats_length": None}
+    assert group_metrics(frame([])) == {"n": 0}
+
+
+def test_auc_ties_count_half():
+    assert auc([0.5], [0.5]) == 0.5
+    assert auc([0.1, 0.5], [0.5, 0.9]) == pytest.approx(3.5 / 4)
+    assert auc([0.9], [0.1]) == 0.0
+    assert auc([], [0.3]) is None and auc([0.3], []) is None
+
+
+def test_length_rule_longest_first_with_ties():
+    lengths, target = [3, 3, 2, 2, 2, 1], [1, 0, 1, 1, 0, 1]
+    assert length_rule_caught(lengths, target, 0) == 0
+    assert length_rule_caught(lengths, target, 2) == 1
+    assert length_rule_caught(lengths, target, 3) == Fraction(5, 3)      # 1 + 1/3 of 2
+    assert length_rule_caught(lengths, target, 6) == 4
+    assert length_rule_caught(lengths, target, 9) == 4
+    # the bootstrap form gives the same per resample
+    n_len = np.array([[2.0, 3.0, 1.0], [4.0, 0.0, 2.0]])
+    t_len = np.array([[1.0, 2.0, 1.0], [2.0, 0.0, 2.0]])
+    got = verify._length_rule_star(n_len, t_len, np.array([3.0, 5.0]))
+    assert got == pytest.approx([5 / 3, float(length_rule_caught([3] * 4 + [1] * 2,
+                                                                 [1, 1, 0, 0, 1, 1], 5))])
+
+
+def test_verdict_rules():
+    assert verdicts(100, 20, 10, 5, Fraction(4)) == {"helpful": True,
+                                                     "confidence_beats_length": True}
+    assert verdicts(100, 21, 10, 5, Fraction(4))["helpful"] is False       # warn rate 21 %
+    assert verdicts(100, 20, 10, 4, Fraction(4)) == {"helpful": False,
+                                                     "confidence_beats_length": False}
+    assert verdicts(100, 20, 10, 5, Fraction(11, 2))["confidence_beats_length"] is False
+    assert verdicts(100, 20, 0, 0, Fraction(0)) == {"helpful": None,
+                                                    "confidence_beats_length": None}
+
+
+# ---------------------------------------------------------------- analyze-verify
+ANSWER = "4817305"
+QUESTION = "What is the access code for the old archive room?"
+TWO = LENGTHS[:2]
+CELLS = [(n, d, r) for n in TWO for d in range(len(DEPTHS)) for r in range(REPS)]
+
+
+def write_tasks_dir(tasks_dir: Path) -> dict[str, str]:
+    doc = f"Essay text.\nThe access code for the old archive room is {ANSWER}.\nMore text."
+    tasks = [Task(task_key(LLAMA, Scenario.S2, n, d, r), LLAMA, Scenario.S2, n, d, r,
+                  llama_prompt(doc, QUESTION), n, ANSWER) for n, d, r in CELLS]
+    files = {"S2.jsonl": write_tasks(tasks, tasks_dir / LLAMA / "S2.jsonl")}
+    (tasks_dir / LLAMA / "manifest.json").write_text(json.dumps(files))
+    return files
+
+
+def answer(n: int, d: int, r: int) -> tuple[str, float]:
+    """(output, margin): at the longer length depth 0 a value not in the document; one
+    correct answer with low confidence; one refusal with low confidence."""
+    if n == TWO[1] and d == 0:
+        return "1234567", 0.95
+    if (n, d, r) == (TWO[1], 1, 0):
+        return ANSWER, 0.5
+    if (n, d, r) == (TWO[0], 2, 0):
+        return "I don't know.", 0.3
+    return ANSWER, 0.95
+
+
+def write_job(job_dir: Path, kv: str, files: dict, env: dict | None = None) -> None:
+    job_dir.mkdir(parents=True)
+    (job_dir / "job_meta.json").write_text(json.dumps(
+        {"env_vars": env or {}, "tasks": {"model_id": LLAMA, "files": files}}))
+    with open(job_dir / f"answers_C1_{kv}.jsonl", "w") as f:
+        for n, d, r in CELLS:
+            output, margin = answer(n, d, r)
+            f.write(json.dumps({
+                "trial": trial_key("C1", kv, Scenario.S2, n, d, r),
+                "task_key": task_key(LLAMA, Scenario.S2, n, d, r), "combo": "C1", "kv": kv,
+                "model_id": LLAMA, "scenario": "S2", "length": n, "depth_idx": d, "rep": r,
+                "output": output, "top2": steps(margin, margin), "valid": True,
+                "ctx": 131072}) + "\n")
+
+
+@pytest.fixture
+def world(tmp_path):
+    files = write_tasks_dir(tmp_path / "tasks")
+    results = tmp_path / "results"
+    write_job(results / "run1" / "phase1", "f16-f16", files)
+    write_job(results / "run_rot" / "phase13", "q4_0-q4_0", files,
+              env={"LLAMA_ATTN_ROT_DISABLE": "1"})
+    return results
+
+
+def fake_table() -> dict:
+    row = {"length": TWO[0], "reliable_lo": TWO[0], "reliable_hi": TWO[1], "censored": False,
+           "stop_reason": "below_threshold"}
+    return {"source": "test", "run_id": "run1", "threshold": 0.9,
+            "lengths": {"C1": {"f16-f16": {"S2": row}, "q4_0-q4_0": {"S2": row}}}}
+
+
+def by_group(section: dict) -> dict:
+    return {(g["group_by"], g["group"]): g for g in section["groups"]}
+
+
+def test_analyze_verify_end_to_end(world, tmp_path):
+    summary = analyze_verify(world, tmp_path / "out", [("run_rot", "tasks"), ("run_post", "tasks")],
+                             [("run1", "tasks")], base_dir=tmp_path, table=fake_table(), reps=500)
+    runs = {r["run_id"]: r for r in summary["test"]["runs"]}
+    assert runs["run_post"]["status"] == NOT_RUN and runs["run_rot"]["status"] == OK
+    assert runs["run_rot"]["jobs"] == [{"job": "phase13", "rotation": "off",
+                                        "length_check": False, "n_valid": 50}]
+    assert not verify.has_errors(summary)
+    for data, length_known in (("test", 0), ("reference", 50)):
+        g = by_group(summary[data])[("all", "all")]
+        assert (g["n"], g["n_warn"], g["n_wrong"], g["n_refusal"],
+                g["n_target"]) == (50, 7, 6, 1, 5)
+        assert (g["n_caught"], g["recall"], g["precision"]) == (5, 1.0, 6 / 7)
+        assert g["false_alarm_rate"] == 1 / 44
+        # 7 warnings to the 25 trials of the longer length, 5 targets among them
+        assert g["length_rule"]["caught"] == pytest.approx(7 / 25 * 5)
+        assert g["length_rule"]["recall"] == pytest.approx(7 / 25)
+        assert g["stages"]["n_absent"] == 5 and g["stages"]["n_absent_wrong"] == 5
+        assert g["stages"]["n_low_confidence"] == 2 and g["stages"]["n_refusal_shown"] == 1
+        assert g["stages"]["n_length_known"] == length_known       # rotation off: no check 3
+        assert g["verdicts"] == {"helpful": True, "confidence_beats_length": True}
+        assert set(by_group(summary[data])) == {("all", "all"), ("model", LLAMA),
+                                                ("run", "run_rot" if data == "test" else "run1")}
+    ref = by_group(summary["reference"])[("all", "all")]["stages"]
+    assert (ref["n_over_reliable"], ref["n_over_reliable_target"]) == (25, 5)
+    assert summary["verdicts"] == {"data": "test", "group": "all", "helpful": True,
+                                   "confidence_beats_length": True}
+    assert summary["reference"]["label"] == "기준을 정한 데이터"
+    with open(tmp_path / "out" / "metrics.csv") as f:
+        rows = list(csv.DictReader(f))
+    assert list(rows[0]) == list(verify.METRIC_COLS)
+    assert [(r["data"], r["group_by"]) for r in rows] == [
+        ("test", "all"), ("test", "run"), ("test", "model"),
+        ("reference", "all"), ("reference", "run"), ("reference", "model")]
+    assert rows[0]["n_caught"] == "5" and rows[0]["helpful"] == "True"
+    saved = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert saved["rules"]["conf_threshold"] == CONF_THRESHOLD
+
+
+def test_analyze_verify_bad_run_is_an_error(world, tmp_path):
+    bad = world / "run_post" / "phase10"
+    bad.mkdir(parents=True)
+    (bad / "job_meta.json").write_text(json.dumps(
+        {"tasks": {"model_id": LLAMA, "files": {"S2.jsonl": "0" * 64}}}))
+    summary = analyze_verify(world, tmp_path / "out", [("run_post", "tasks")], [],
+                             base_dir=tmp_path, table=fake_table(), reps=50)
+    run = summary["test"]["runs"][0]
+    assert run["status"] == ERROR and "sha256" in run["detail"]
+    assert verify.has_errors(summary) and summary["test"]["groups"] == []
+    assert summary["verdicts"]["helpful"] is None
+
+
+def test_cli_analyze_verify(world, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)               # task folders relative to the working folder
+    assert main(["analyze-verify", "--run", "run_rot=tasks", "--reference", "run1=tasks"]) == 0
+    out = capsys.readouterr().out
+    assert (tmp_path / "analysis" / "verify" / "summary.json").is_file()
+    assert "시험 데이터 (사후 실행):" in out and "기준을 정한 데이터:" in out
+    assert "  run_rot (tasks): 유효 시도 50개" in out
+    assert re.search(r"전체: 시도 50, 경고 7개 14\.0% \[[\d.]+, [\d.]+\], 거절 아닌 오답 5개 중 "
+                     r"5개 잡음 100\.0%", out)
+    assert "판정: 도움이 된다 예, 확신도가 길이보다 낫다 예" in out
+    # the defaults: run_post, run_rot, run_rep2 and run1; the missing ones are "not run"
+    assert main(["analyze-verify", "--out", "elsewhere"]) == 0
+    out = capsys.readouterr().out
+    assert "run_rep2 (tasks_rep2): not run:" in out and "run1 (tasks): 유효 시도 50개" in out
+    assert main(["analyze-verify", "--run", "run_post"]) == 2
+    assert "RUN=TASKS" in capsys.readouterr().err

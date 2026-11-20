@@ -192,6 +192,21 @@ def _extract(scenario: Scenario, output: str) -> str | None:
     raise ValueError(f"no extractor for {scenario}")
 
 
+def extract_value(scenario: Scenario | str, output: str) -> str | None:
+    """The value score() grades, read from the output alone (no answer needed): S2, S4, S7
+    number, S3 hex, S6 IPv4 address, lowercased as score() compares them; None if there is
+    none (score(): "refusal"). S3c: normalize_s3c(output), None if empty (score() counts it as
+    extracted only when an answer word is in it, which needs the answer). S1: None (no value
+    is extracted)."""
+    scenario = Scenario(scenario)
+    if scenario is Scenario.S1:
+        return None
+    if scenario is Scenario.S3C:
+        return normalize_s3c(output) or None
+    value = _extract(scenario, output)
+    return None if value is None else value.lower()
+
+
 def _shape(char_match: float) -> Failure:
     return "partial" if char_match >= PARTIAL_THRESHOLD else "wrong_value"
 
@@ -225,10 +240,9 @@ def score(scenario: Scenario, answer: str, output: str,
     if scenario is Scenario.S3C:
         return _score_s3c(answer, output)
 
-    extracted = _extract(scenario, output)
+    extracted = extract_value(scenario, output)
     if extracted is None:
         return Score(False, "refusal", None, None, False)
-    extracted = extracted.lower()
     ans = answer.strip().lower()
     if extracted == ans:
         return Score(True, "correct", extracted, 1.0, False)

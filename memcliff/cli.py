@@ -67,6 +67,11 @@ Commands, in the order docs/runbook.md uses them:
   analyze-posthoc  at home: the post-hoc comparisons of docs/posthoc_plan.md across run1,
                 run_post, run_rot and run_rep2 (memcliff/posthoc.py) into analysis/posthoc/;
                 one line per comparison; exit 1 if any has status "error" ("not run" is none)
+  analyze-verify  at home: the answer checks of docs/verifier_plan.md (memcliff/verify.py) on
+                the valid trials of --run RUN=TASKS (default run_post=tasks run_rot=tasks
+                run_rep2=tasks_rep2) and, reported apart as the data the rules were set on,
+                --reference RUN=TASKS (default run1=tasks) into analysis/verify/; exit 1 if a
+                run cannot be read ("not run" is no error)
 
 GPUs (design 12-A): check, gen-tasks, dry-run, copy-check, run, rerun-subset and
 placement-check (required there) take --gpus 0,1 (GPU numbers as nvidia-smi shows them).
@@ -1837,6 +1842,26 @@ def cmd_analyze_posthoc(args: argparse.Namespace) -> int:
     return 1 if posthoc.has_errors(summary) else 0
 
 
+def _run_tasks(text: str) -> tuple[str, str]:
+    """RUN=TASKS: a run id under --results-dir and its task folder."""
+    run_id, sep, tasks_dir = text.partition("=")
+    if not sep or not run_id.strip() or not tasks_dir.strip():
+        raise argparse.ArgumentTypeError(f"expected RUN=TASKS (e.g. run_post=tasks), got {text!r}")
+    return run_id.strip(), tasks_dir.strip()
+
+
+def cmd_analyze_verify(args: argparse.Namespace) -> int:
+    from memcliff import verify   # pandas/scipy only for this command
+
+    out = Path(args.out)
+    runs = tuple(args.run) if args.run else verify.DEFAULT_RUNS
+    reference = tuple(args.reference) if args.reference else verify.DEFAULT_REFERENCE
+    summary = verify.analyze_verify(Path(args.results_dir), out, runs, reference)
+    for line in verify.report_lines(summary, out):
+        _say(line)
+    return 1 if verify.has_errors(summary) else 0
+
+
 def _refuse_relabelling(model_dir: Path, todo: Sequence[Scenario], model_id: str) -> None:
     """SetupError if gen-tasks would keep task files (the *.jsonl it does not rebuild) whose
     manifest names an older generator: the manifest it writes would call them current. A
@@ -2388,6 +2413,20 @@ def _parser() -> argparse.ArgumentParser:
     ph.add_argument("--out", default="analysis/posthoc",
                     help="output folder (default: analysis/posthoc)")
     ph.set_defaults(func=cmd_analyze_posthoc)
+
+    v = sub.add_parser("analyze-verify",
+                       help="the answer checks of docs/verifier_plan.md on the runs (at home)")
+    v.add_argument("--results-dir", default="results", help="default: results")
+    v.add_argument("--run", type=_run_tasks, action="append", default=None, metavar="RUN=TASKS",
+                   help="a run to test and its task folder (repeatable; default: "
+                        "run_post=tasks run_rot=tasks run_rep2=tasks_rep2)")
+    v.add_argument("--reference", type=_run_tasks, action="append", default=None,
+                   metavar="RUN=TASKS",
+                   help="the data the rules were set on, reported apart (repeatable; default: "
+                        "run1=tasks)")
+    v.add_argument("--out", default="analysis/verify",
+                   help="output folder (default: analysis/verify)")
+    v.set_defaults(func=cmd_analyze_verify)
     return p
 
 
