@@ -711,7 +711,9 @@ $ python -m memcliff check --gpus 0,1 --run-id run_post3
 **과제 만들기** (두 창을 시작하기 전에, 어떤 `run`도 돌거나 이어지고 있지 않을 때):
 ```bash
 $ python -m memcliff gen-tasks --model-id gemma3-4b-q4km --scenarios S1,S7 --gpus 0,1
+$ date
 $ python -m memcliff gen-tasks --model-id llama32-3b-q4km --scenarios S1,S7 --gpus 0,1
+$ date
 $ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261210 --doc-shift 2 --tasks-dir tasks_rep3 --gpus 0,1
 $ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261211 --doc-shift 3 --tasks-dir tasks_rep4 --gpus 0,1
 ```
@@ -728,7 +730,7 @@ $ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 
   | `gemma3-12b-q4km` | `tasks_rep3` | S1 | `43120e24f7af93ca` |
   | `gemma3-12b-q4km` | `tasks_rep4` | S1 | `b190cde58e159c53` |
 
-- `llama32-3b-q4km`의 두 값은 만든 날짜에 따라 달라지므로 비교하지 않는다. Llama 3.2의 채팅 틀이 프롬프트에 만든 날짜(`Today Date: ...`)를 넣기 때문이다 (Llama 3.1의 S7도 같았다). 두 `sha256` 값과 만든 날짜(`date` 출력)를 적어 집으로 보내고 계속한다. 집에서 같은 날짜로 다시 만들어 맞춰 본다.
+- `llama32-3b-q4km`의 두 값은 만든 날짜에 따라 달라지므로 비교하지 않는다. Llama 3.2의 채팅 틀이 프롬프트에 만든 날짜(`Today Date: ...`)를 넣기 때문이다 (Llama 3.1의 S7도 같았다). `gen-tasks --model-id llama32-3b-q4km` 줄 앞뒤의 `date` 출력 두 개와 두 `sha256` 값을 적어 집으로 보내고 계속한다. 집에서 같은 날짜로 다시 만들어 맞춰 본다.
 
 **두 창 동시에** (tmux 창 둘, 창마다 셸 설정 줄부터). 두 창 모두 `echo`로 회전 변수가 없는지 먼저 본다. `rot=unset`이 아니면 `unset LLAMA_ATTN_ROT_DISABLE`를 치고 다시 본다.
 
@@ -779,23 +781,32 @@ $ python -m memcliff bundle --run-id run_rep4
 - `--tasks-dir`는 붙이지 않는다 (14단계와 같은 이유). `tasks_rep3`·`tasks_rep4`는 집에 있고, 같은 과제인지는 sha256으로 본다.
 - 콘솔 로그(`results/console_*.log`)는 결과 폴더 밖이라 묶음에 들어가지 않는다. 문제가 있었으면 따로 가져간다.
 
-집 Windows PowerShell에서 (새 폴더 `E:\memcliff-results\batch3`를 만들어 그 안에 받는다):
+집 Windows PowerShell에서 (새 폴더 `E:\memcliff-results\batch3`를 만들어 그 안에 묶음 셋과 서버의 Llama 3.2 과제 폴더를 받는다):
 ```powershell
 PS> mkdir E:\memcliff-results\batch3 -Force
 PS> cd E:\memcliff-results\batch3
 PS> scp cpsgpu:~/memory-cliff/memcliff_run_post3.tar.gz .
 PS> scp cpsgpu:~/memory-cliff/memcliff_run_rep3.tar.gz .
 PS> scp cpsgpu:~/memory-cliff/memcliff_run_rep4.tar.gz .
+PS> scp -r cpsgpu:~/memory-cliff/tasks/llama32-3b-q4km .
 PS> Get-FileHash memcliff_run_*.tar.gz -Algorithm SHA256
 ```
-서버에서 나온 sha256과 같은지 본다. 집에서는 `python -m memcliff analyze-posthoc`로 비교한다.
+서버에서 나온 sha256과 같은지 본다. Llama 3.2 과제의 sha256은 만든 날짜에 따라 달라지므로, 분석할 때 집의 `tasks/llama32-3b-q4km`은 이 서버 사본(또는 서버에서 만든 날짜로 집에서 다시 만든 것)이어야 한다.
+
+**묶음 풀기** (16단계처럼 집의 작업 폴더에서): 세 묶음은 `results/run_post3`, `results/run_rep3`, `results/run_rep4`로 푼다. 묶음 안의 `tasks/*/manifest.json`은 풀지 않는다(집의 과제를 그대로 쓴다). `/mnt/e/memcliff-results/batch3`는 위에서 받은 `E:\memcliff-results\batch3`다.
+```bash
+$ tar xzf /mnt/e/memcliff-results/batch3/memcliff_run_post3.tar.gz results/run_post3
+$ tar xzf /mnt/e/memcliff-results/batch3/memcliff_run_rep3.tar.gz results/run_rep3
+$ tar xzf /mnt/e/memcliff-results/batch3/memcliff_run_rep4.tar.gz results/run_rep4
+```
+집에서는 `python -m memcliff analyze-posthoc`로 비교한다.
 
 ---
 
 ## 16단계 (집): 확인 도우미 — `analyze-verify`, `export-demo`, `ask` (docs/verifier_plan.md)
 서버가 아니라 **집에서** 한다. 판정 기준(확신도 0.79 이하, 세 단계, 미리 정한 판정)은 `docs/verifier_plan.md`에 사후 데이터를 보기 전에 고정했다. 명령은 run1을 분석한 집의 작업 폴더(`results/run1`, `tasks/`, `analysis/run1/`이 있는 곳)에서, 저장소의 Python 환경으로 실행한다.
 
-1. **사후 데이터를 읽기 전에 이 커밋을 태그로 고정한다** (예: `git tag verifier-frozen`). 집 저장소에서, 묶음을 풀기 전에:
+1. **사후 데이터를 읽기 전에 이 커밋을 태그로 고정한다** (예: `git tag verifier-frozen`). 이 태그는 이미 `e3eacec`에 있고, 3차 사후 탐색(`run_post3`, `run_rep3`, `run_rep4`)은 확인 도우미의 시험 데이터가 아니다. 집 저장소에서, 묶음을 풀기 전에:
 ```bash
 $ git log -1 --oneline
 $ git tag verifier-frozen

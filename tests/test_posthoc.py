@@ -1267,11 +1267,19 @@ def test_runbook_step_15_text():
         assert needed in step, needed
     assert COMBOS["C4"].model.gguf_file in step and COMBOS["C5"].model.gguf_file in step
     marks = ("$ git pull", "$ python -m pytest -q", "$ git log -1 --oneline", "$ curl", "check --",
-             "gen-tasks --model-id gemma3-4b", "gen-tasks --model-id llama32",
+             "gen-tasks --model-id gemma3-4b", "$ date", "gen-tasks --model-id llama32",
              "--tasks-dir tasks_rep3 --gpus", "--tasks-dir tasks_rep4 --gpus", "**창 A**",
              "**창 B**", "dry-run --combo C4", "dry-run --combo C5", "run --phases 17,18",
-             "memory-curve --combo C4", "memory-curve --combo C5", "bundle --run-id run_post3")
+             "memory-curve --combo C4", "memory-curve --combo C5", "bundle --run-id run_post3",
+             "PS> scp -r cpsgpu:", "$ tar xzf ", "analyze-posthoc")
     assert [step.index(m) for m in marks] == sorted(step.index(m) for m in marks)
+    # the build date of the Llama 3.2 tasks: a `date` line just before and after its gen-tasks
+    lines = step.splitlines()
+    i = lines.index("$ python -m memcliff gen-tasks --model-id llama32-3b-q4km --scenarios S1,S7 "
+                    "--gpus 0,1")
+    assert lines[i - 1] == lines[i + 1] == "$ date" and lines.count("$ date") == 2
+    assert ("`gen-tasks --model-id llama32-3b-q4km` 줄 앞뒤의 `date` 출력 두 개와 두 `sha256` 값을 "
+            "적어 집으로 보내고 계속한다") in step
     # the home values: four hashes, no placeholder; the Llama 3.2 rows are not compared
     for row in ("| `gemma3-4b-q4km` | `tasks` | S1 | `729b04e7db880e3c` |",
                 "| `gemma3-4b-q4km` | `tasks` | S7 | `3ad1a101788f0681` |",
@@ -1302,7 +1310,8 @@ def test_runbook_step_15_text():
     assert "**명령은 한 줄씩 붙여 넣는다**" in step
     assert "어떤 `run`도 시작하거나 이어서 돌고 있지 않을 때만" in step
     assert "--tasks-dir" not in "".join(ln for ln in step.splitlines() if "bundle" in ln)
-    # the batch-3 bundles go to their own home folder
+    # the batch-3 bundles go to their own home folder, with the server's Llama 3.2 task folder
+    # (its sha256 follows the build date: the one analysed at home)
     home = step.split("집 Windows PowerShell에서", 1)[1]
     assert [ln for ln in home.splitlines() if ln.startswith("PS> ")] == [
         r"PS> mkdir E:\memcliff-results\batch3 -Force",
@@ -1310,7 +1319,15 @@ def test_runbook_step_15_text():
         "PS> scp cpsgpu:~/memory-cliff/memcliff_run_post3.tar.gz .",
         "PS> scp cpsgpu:~/memory-cliff/memcliff_run_rep3.tar.gz .",
         "PS> scp cpsgpu:~/memory-cliff/memcliff_run_rep4.tar.gz .",
+        "PS> scp -r cpsgpu:~/memory-cliff/tasks/llama32-3b-q4km .",
         "PS> Get-FileHash memcliff_run_*.tar.gz -Algorithm SHA256"]
+    assert ("분석할 때 집의 `tasks/llama32-3b-q4km`은 이 서버 사본(또는 서버에서 만든 날짜로 집에서 "
+            "다시 만든 것)이어야 한다") in home
+    # unpacked as in step 16: the results folders only, not the bundles' task manifests
+    assert [ln for ln in home.splitlines() if ln.startswith("$ ")] == [
+        f"$ tar xzf /mnt/e/memcliff-results/batch3/memcliff_{r}.tar.gz results/{r}"
+        for r in ("run_post3", "run_rep3", "run_rep4")]
+    assert "묶음 안의 `tasks/*/manifest.json`은 풀지 않는다(집의 과제를 그대로 쓴다)" in home
 
 
 # ---------------------------------------------------------------- distractor counts

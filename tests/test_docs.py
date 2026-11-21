@@ -350,10 +350,13 @@ def test_runbook_memcliff_commands_parse():
 
 def test_runbook_home_verifier_step():
     # the home step of the answer checks (docs/verifier_plan.md): the commit is tagged before
-    # the post-hoc data is read; the bundles go to results/run_post, run_rot, run_rep2 (their
+    # the post-hoc data is read (the tag exists; batch 3 is not test data of the answer
+    # checks); the bundles go to results/run_post, run_rot, run_rep2 (their
     # tasks manifests not unpacked); tasks_rep2 is home's, checked by sha256; then the commands
     step = _section(RUNBOOK, "16단계 (집)")
     for phrase in ("사후 데이터를 읽기 전에 이 커밋을 태그로 고정한다", "git tag verifier-frozen",
+                   "이 태그는 이미 `e3eacec`에 있고", "3차 사후 탐색(`run_post3`, `run_rep3`, "
+                   "`run_rep4`)은 확인 도우미의 시험 데이터가 아니다",
                    "results/run_post", "results/run_rot", "results/run_rep2", "tasks_rep2",
                    "sha256sum tasks_rep2/gemma3-12b-q4km/S1.jsonl", "6584267ac372b6b9",
                    "일부 run만 — 잠정", "`missing`", "run_post/phase15",
