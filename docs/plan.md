@@ -1309,3 +1309,69 @@ def test_h4_grouping_and_char_match_histogram(): ...
 3. 테스트: 내보내기 결정성, 크기 상한, 스키마(페이지가 쓰는 키가 다 있음), 고르기 규칙
 
 **커밋:** `feat: offline demo page and export-demo`
+
+
+---
+
+## 3차 사후 탐색 (2026-11-21, 사후 탐색 1·2차 결과를 본 뒤)
+
+1·2차 결과(`docs/posthoc_plan.md`)를 본 뒤 정한 **탐색 실험**이다. 목적: (1) Gemma 3 12B의 4비트 문장 손해가 독립 과제 세트에서 재현되는지 한 번에 판정, (2) 모델을 늘려 "계열 × 크기" 2×2(Llama 8B/3B, Gemma 12B/4B)로 압축 효과와 방해 바늘 하락을 본다. "사후 탐색 공통 제약"(Task 24 위)이 그대로 적용되고, 다음이 더해진다:
+- 확인 도우미(`memcliff/verify.py`, `docs/verifier_plan.md`, 태그 `verifier-frozen`)의 시험 데이터 목록과 판정은 **바뀌면 안 된다** (단계 10~16, run_post·run_rot·run_rep2)
+- 1·2차 사후 비교 11개(`POSTHOC_COMPARISONS`)와 그 Holm 무리(9개)는 그대로 둔다. 3차는 **별도 무리**
+- 새 모델: C4 = Gemma 3 4B IT Q4_K_M (`gemma3-4b-q4km`, 파일 `gemma-3-4b-it-Q4_K_M.gguf`, 2,489,757,856 B, https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf), C5 = Llama 3.2 3B Instruct Q4_K_M (`llama32-3b-q4km`, 파일 `Llama-3.2-3B-Instruct-Q4_K_M.gguf`, 2,019,377,696 B, https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf)
+- 재확인 과제 세트: `tasks_rep3` (seed 20261210, doc_shift 2), `tasks_rep4` (seed 20261211, doc_shift 3). 기존 `tasks_rep2` (20261209, 1)는 그대로
+- run-id: 새 모델 `run_post3`, 재확인 `run_rep3`, `run_rep4`
+
+### Task 32: 3차 사후 단계 17~20, 새 모델 C4·C5, 재확인 세트 일반화
+
+**Files:** `memcliff/config.py`, `memcliff/cli.py`, `memcliff/verify.py`(값은 그대로, 필요하면 참조만 바꿈), `docs/posthoc_plan.md`, 테스트
+
+**내용:**
+1. `COMBOS`에 C4, C5 (위 값, 계열 문자열은 기존과 같은 방식: `"gemma"`, `"llama"`)
+2. `PHASES`에 추가 (모두 회전 켬):
+   - `Phase(17, "C4", F16_Q4_KVS, (Scenario.S1, Scenario.S7))` — 3차, `run_post3`
+   - `Phase(18, "C5", F16_Q4_KVS, (Scenario.S1, Scenario.S7))` — 3차, `run_post3`
+   - `Phase(19, "C3", F16_Q4_KVS, (Scenario.S1,))` — 3차 재확인, `tasks_rep3`, `run_rep3`
+   - `Phase(20, "C3", F16_Q4_KVS, (Scenario.S1,))` — 3차 재확인, `tasks_rep4`, `run_rep4`
+   `POSTHOC_PHASES`에 17~20을 더한다 (run1 거부·회전 확인이 그대로 적용)
+3. 재확인 세트를 단계별로: 단계 → (과제 폴더, seed, doc_shift) 대응표 `REPLICATION_SETS = {12: ("tasks_rep2", 20261209, 1), 19: ("tasks_rep3", 20261210, 2), 20: ("tasks_rep4", 20261211, 3)}`. `run`의 과제 세트 확인(`_task_set_problem`)은 그 단계의 seed·doc_shift와 manifest가 정확히 같아야 시작하고, 거부 문구는 맞는 `--tasks-dir`를 말한다. 그 밖의 단계는 지금처럼 기본 과제만
+4. **확인 도우미 불변**: `verify.PLANNED_JOBS`가 지금과 똑같은 값(run_post: phase10·11·15·16, run_rot: phase13·14, run_rep2: phase12)이어야 한다. 1·2차 단계를 따로 묶는 상수(예: `POSTHOC_BATCH12_PHASES = (10, …, 16)`)를 두고 verify가 그것을 쓰게 하는 정도만 허용. `REPLICATION_PHASES`·`REPLICATION_TASKS_DIR` 등 기존 이름을 verify나 테스트가 쓰면 값과 의미를 지킨다. 테스트로 `PLANNED_JOBS`를 고정
+5. `_combo_kvs`: 등록 단계가 없는 조합(C4, C5)은 그 조합의 사후 단계 KV를 쓴다 → `dry-run --combo C4|C5`, `memory-curve --combo C4|C5`가 f16-f16, q4_0-q4_0 두 조건. C1~C3은 지금과 같음
+6. dry-run: 등록 단계가 없는 조합은 그 조합 단계의 시나리오(S1, S7) × 길이 2K·8K × 깊이 0.5 × 반복 0으로 돈다 (S2·S3 과제가 없으므로). C1~C3 dry-run은 그대로
+7. `docs/posthoc_plan.md`에 "3차 사후 탐색 (2026-11-21)" 절 (한국어): 목적, 실험 표(단계, 모델, 과제 폴더, run-id), 비교 목록(아래 ID 그대로, Task 33이 사용), 검정(등록과 같은 방법, 3차 주 비교 5개에 별도 Holm α 0.05), 읽기 규칙, 메모리 곡선(C4·C5, GPU 한 장)
+   - 주 비교 (A − B):
+
+     | ID | A | B |
+     | --- | --- | --- |
+     | `gemma_q4_vs_f16_S1_rep_pooled` | C3 q4_0-q4_0 S1, 세 재확인 세트 (run_rep2/phase12 tasks_rep2, run_rep3/phase19 tasks_rep3, run_rep4/phase20 tasks_rep4) | 같은 세 세트의 C3 f16-f16 S1 |
+     | `gemma4b_q4_vs_f16_S1` | run_post3/phase17 C4 q4_0-q4_0 S1 | 같은 단계 C4 f16-f16 S1 |
+     | `gemma4b_q4_vs_f16_S7` | run_post3/phase17 C4 q4_0-q4_0 S7 | 같은 단계 C4 f16-f16 S7 |
+     | `llama3b_q4_vs_f16_S1` | run_post3/phase18 C5 q4_0-q4_0 S1 | 같은 단계 C5 f16-f16 S1 |
+     | `llama3b_q4_vs_f16_S7` | run_post3/phase18 C5 q4_0-q4_0 S7 | 같은 단계 C5 f16-f16 S7 |
+
+   - 합친 비교의 칸: 세트 × 깊이 × 반복 = 75칸, 칸 안에서 세트별로 짝지은 차이의 합. 원래 과제(가설을 만든 세트)는 넣지 않는다. tasks_rep2 결과(−3.0%p)는 이미 본 것임을 문서에 밝힌다
+   - 보조 (기술, 보정 없음): `gemma_q4_vs_f16_S1_rep3`, `gemma_q4_vs_f16_S1_rep4` (세트별)
+   - 읽기 규칙: (1) 합친 비교가 4비트 < f16이고 3차 Holm p < 0.05이면 "Gemma 12B의 4비트 문장 손해가 독립 세트에서 재현됨(사후)", 아니면 "재현되지 않음 / 작음"으로 구간과 함께. (2) 새 모델은 모델별 비교만, 하위 분석을 덧붙이지 않음. (3) 압축과 무관한 길이 하락(S7 f16 곡선)은 기술 통계로만
+8. 테스트: 단계 표(20행, 사후 시도 수 17: 800, 18: 800, 19: 400, 20: 400), C4·C5, 재확인 대응표와 거부(19를 tasks_rep2로, 20을 tasks로 등), `PLANNED_JOBS` 고정, `_combo_kvs("C4")`, C4 dry-run 조건·시나리오, 기본 과제 바이트 고정 테스트 통과
+
+**커밋:** `feat: post-hoc batch 3 (phases 17-20, combos C4/C5, replication sets rep3/rep4)`
+
+### Task 33: 합친 재확인 비교와 3차 무리, 사후 메모리 곡선의 들어가는 길이
+
+**Files:** `memcliff/posthoc.py`, `memcliff/cli.py`(필요하면), `tests/test_posthoc.py`
+
+**내용:**
+1. 3차 비교 목록 `POSTHOC_BATCH3_COMPARISONS` (Task 32 문서의 ID·쪽 그대로, 주 5 + 보조 2). 여러 세트를 합치는 쪽을 표현할 수 있게 (예: 한 비교가 (A쪽, B쪽) 짝 여러 개를 가짐). 짝마다 지금처럼 과제·회전·빌드 확인을 하고, 칸 키에 세트를 넣어 75칸으로 `analysis`의 같은 검정 함수(부호 뒤집기, 칸 부트스트랩)를 쓴다
+2. `analyze-posthoc`가 1·2차 무리(지금 그대로, 출력 불변)와 3차 무리를 함께 낸다: `summary.json`에 무리별 Holm·interim, 콘솔에 무리별 표. 1·2차 출력의 기존 키와 값은 바뀌지 않는다 (테스트로 확인)
+3. 사후 run의 메모리 곡선(`results/<run-id>/memory/<조합>.jsonl`, 예: run_post3의 C4·C5)이 있으면, 등록 분석과 같은 함수로 8·12·16 GiB에 들어가는 문서 길이(여유 1 GiB, 외삽 표시)를 계산해 `summary.json`과 콘솔에 낸다
+4. 테스트: 75칸 합산이 세트별 칸 합과 맞는지, 세트 하나가 없으면 그 비교는 not run, 무리별 Holm, 1·2차 출력 불변, 메모리 곡선 들어가는 길이
+
+**커밋:** `feat: analyze-posthoc batch 3 (pooled replication, model comparisons, fit lengths)`
+
+### Task 34: 실행 순서서 15단계 (3차 사후 탐색)
+
+**Files:** `docs/runbook.md`, `tests/test_posthoc.py`(또는 실행 순서서 테스트가 있는 곳)
+
+**내용:** 15단계 절 (한국어, 한 줄씩 붙여 넣으라는 문장 포함): 준비(`git pull`, `git log`, `pytest`), 모델 받기(위 URL 두 개, `curl -fL --retry 3 -O`, 크기 확인), 과제 만들기 4줄 — `gen-tasks --model-id gemma3-4b-q4km --scenarios S1,S7 --gpus 0,1`, `gen-tasks --model-id llama32-3b-q4km --scenarios S1,S7 --gpus 0,1`, `gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261210 --doc-shift 2 --tasks-dir tasks_rep3 --gpus 0,1`, `gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261211 --doc-shift 3 --tasks-dir tasks_rep4 --gpus 0,1` (sha256 자리표시 `<집 값 …>` — 집 확인 뒤 채움. Llama 3.2 프롬프트에 생성 날짜가 들어가므로 집도 같은 날 만든다는 주의), 짧은 시험(`dry-run --combo C4 --gpus 2,3 --port 8091 --run-id run_post3`, `--combo C5` 같게, `ok`·`fallback no` 확인), 두 쌍 동시에 (창 A, 차례로: `run --phases 19 --gpus 0,1 --port 8090 --run-id run_rep3 --tasks-dir tasks_rep3` 끝나면 `run --phases 20 --gpus 0,1 --port 8090 --run-id run_rep4 --tasks-dir tasks_rep4`; 창 B: `run --phases 17,18 --gpus 2,3 --port 8091 --run-id run_post3`), 회전 변수 `echo` 확인, 창 B가 끝나면 GPU 2·3에서 메모리 곡선 `memory-curve --combo C4 --gpu 2 --port 8092 --run-id run_post3`, `--combo C5 --gpu 3 --port 8093 --run-id run_post3`, 끝나면 `bundle --run-id run_post3|run_rep3|run_rep4` → 집 새 폴더(`E:\memcliff-results\batch3`). 어림 시간. 명령마다 실제 옵션으로 파싱되는지 테스트
+
+**커밋:** `docs: runbook step 15 (post-hoc batch 3)`
