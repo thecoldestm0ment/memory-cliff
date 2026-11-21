@@ -73,7 +73,8 @@ Commands, in the order docs/runbook.md uses them:
                 run_post, run_rot and run_rep2, then batch 3 (its own Holm family: run_rep2-4
                 pooled, run_post3) and the fit lengths of the post-hoc memory curves
                 (memcliff/posthoc.py) into analysis/posthoc/; one line per comparison; exit 1
-                if any has status "error" ("not run" is none)
+                if a comparison or the f16 rotation check has status "error" ("not run" is
+                none) or a post-hoc memory curve cannot be read
   analyze-verify  at home: the answer checks of docs/verifier_plan.md (memcliff/verify.py) on
                 the valid trials of --run RUN=TASKS (default run_post=tasks run_rot=tasks
                 run_rep2=tasks_rep2) and, reported apart as the data the rules were set on,
@@ -2586,7 +2587,9 @@ def _parser() -> argparse.ArgumentParser:
     a.set_defaults(func=cmd_analyze)
 
     ph = sub.add_parser("analyze-posthoc",
-                        help="the post-hoc comparisons of docs/posthoc_plan.md (at home)")
+                        help="the post-hoc comparisons of docs/posthoc_plan.md (at home); exit "
+                             "1 if a comparison or the f16 rotation check has status error or a "
+                             "post-hoc memory curve cannot be read")
     ph.add_argument("--results-dir", default="results", help="default: results")
     ph.add_argument("--out", default="analysis/posthoc",
                     help="output folder (default: analysis/posthoc)")

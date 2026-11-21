@@ -413,10 +413,11 @@ def write_rep_sets(base: Path) -> dict[str, dict]:
                                    manifest_keys=rep_keys(folder)) for folder in REP_RUNS}
 
 
-def write_rep_job(results: Path, folder: str, files: dict, q4_wrong, f16_wrong) -> None:
+def write_rep_job(results: Path, folder: str, files: dict, q4_wrong, f16_wrong,
+                  **more_meta) -> None:
     run_id, job = REP_RUNS[folder]
     write_job(results / run_id / job, grid("C3", F16, ["S1"], wrong=f16_wrong)
-              + grid("C3", Q4, ["S1"], wrong=q4_wrong), files)
+              + grid("C3", Q4, ["S1"], wrong=q4_wrong), files, **more_meta)
 
 
 def slot_sums(wrong_a, wrong_b) -> list[int]:
@@ -573,6 +574,58 @@ def test_pooled_comparison_not_run_while_a_set_is_missing(world, tmp_path):
     assert r["status"] == OK and (r["n_pairs"], r["n_expected"]) == (595, 600)
     assert r["n_slots"] == 75 and r["dropped_invalid_or_missing"] == 5
     assert "gemma_q4_vs_f16_S1_rep_pooled pairs 595/600" in s["batch3"]["interim_reasons"]
+
+
+def test_pooled_comparison_needs_one_server_build_and_model_across_sets(world, tmp_path):
+    # both sides of a part share one job folder, so a part checks no llama-server, build or
+    # model; the pooled comparison checks them across the parts
+    results, _ = world
+    sets = write_rep_sets(tmp_path)
+    same = {"llama_server_version": "version: 12342 (abc)",
+            "build_options": {"GGML_CUDA": "ON"}, "model": {"file": "gemma.gguf", "bytes": 7}}
+    for folder, (q4_wrong, f16_wrong) in REP_WRONG.items():
+        write_rep_job(results, folder, sets[folder], q4_wrong, f16_wrong, **same)
+    r = BY_ID(run(tmp_path)["batch3"])["gemma_q4_vs_f16_S1_rep_pooled"]
+    assert (r["status"], r["detail"], r["n_slots"]) == (OK, None, 75)
+
+    def change(folder: str, **meta) -> None:
+        path = results / Path(*REP_RUNS[folder]) / "job_meta.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), **meta}))
+
+    # tasks_rep4 built with other options: each part is ok, the pooled comparison is an error
+    change("tasks_rep4", build_options={"GGML_CUDA": "OFF"})
+    s = run(tmp_path)
+    rows = BY_ID(s["batch3"])
+    r = rows["gemma_q4_vs_f16_S1_rep_pooled"]
+    assert r["status"] == ERROR
+    assert r["detail"] == (
+        'the task sets ran with a different build_options (build_options: tasks_rep2 '
+        '(run_rep2/phase12) {"GGML_CUDA": "ON"} vs tasks_rep4 (run_rep4/phase20) '
+        '{"GGML_CUDA": "OFF"}; job_meta.json; a pooled comparison needs one llama-server, '
+        'build and model)')
+    assert [p["status"] for p in r["parts"]] == [OK, OK, OK]
+    assert rows["gemma_q4_vs_f16_S1_rep4"]["status"] == OK       # one set: nothing to compare
+    # the parts' sides stay recorded, with what each ran with
+    assert [p["side_a"]["build_options"] for p in r["parts"]] == [
+        {"GGML_CUDA": "ON"}, {"GGML_CUDA": "ON"}, {"GGML_CUDA": "OFF"}]
+    assert r["parts"][2]["p"] is not None and r["parts"][2]["side_b"]["model"] == same["model"]
+    assert (r["p"], r["holm_p"], r["n_slots"]) == (None, None, None)
+    assert "gemma_q4_vs_f16_S1_rep_pooled" in s["batch3"]["holm"]["ids_p_one"]
+    assert posthoc.has_errors(s)
+    # another model in tasks_rep3 as well: every key and set named
+    change("tasks_rep3", model={"file": "other.gguf", "bytes": 8})
+    r = BY_ID(run(tmp_path)["batch3"])["gemma_q4_vs_f16_S1_rep_pooled"]
+    assert r["status"] == ERROR and r["detail"].startswith(
+        'the task sets ran with a different model, build_options (model: tasks_rep2 '
+        '(run_rep2/phase12) {"bytes": 7, "file": "gemma.gguf"} vs tasks_rep3 (run_rep3/phase19) '
+        '{"bytes": 8, "file": "other.gguf"}; build_options: tasks_rep2 (run_rep2/phase12) '
+        '{"GGML_CUDA": "ON"} vs tasks_rep4 (run_rep4/phase20) {"GGML_CUDA": "OFF"}; ')
+    # all equal again: ok
+    change("tasks_rep3", model=same["model"])
+    change("tasks_rep4", build_options=same["build_options"])
+    s = run(tmp_path)
+    assert BY_ID(s["batch3"])["gemma_q4_vs_f16_S1_rep_pooled"]["status"] == OK
+    assert not posthoc.has_errors(s)
 
 
 def write_model_tasks(tasks_dir: Path, combo: str, scenarios=("S1", "S7")) -> dict:

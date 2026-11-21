@@ -48,14 +48,21 @@ Batch 3 (docs/posthoc_plan.md, "3차 사후 탐색 (2026-11-21)"): POSTHOC_BATCH
 Holm family of its own (its 5 primary comparisons, under the rules above: one not "ok" counts
 as p = 1, "interim" while one is not "ok" or short of pairs). Its pooled comparison
 (PooledComparison, gemma_q4_vs_f16_S1_rep_pooled) has one (A, B) pair of sides per
-replication task set; each pair is read, checked and paired as a comparison of its own (its
-"parts", each with run_comparison's own 25-slot test, descriptive), and the pooled test runs
-over the slots (task set, depth_idx, rep), 75: a slot's value is the sum of the paired
-differences of that set's slot (analysis._slot_sums of each part, in task-set order), p is
-sign_flip_p and the interval slot_bootstrap_ci over those 75 slot sums. A pooled comparison is
-"error" when a part is, else "not run" when a part is. Batch 3 is written apart, so the batch
-1-2 outputs stay as they were (summary.json keys, comparisons.csv, success_by_length.csv):
-summary.json "batch3", comparisons_batch3.csv and success_by_length_batch3.csv.
+replication task set, both sides of a pair conditions of one job folder (run_rep2/phase12,
+run_rep3/phase19, run_rep4/phase20); each pair is read and paired as a comparison of its own
+(its "parts", each with run_comparison's own 25-slot test, descriptive). Checked per part: each
+side's rotation, kv_mismatch and task set (as above); its task files are those load_all
+checked against the manifest of the home task folder (one run and task folder per part, so no
+sha256 is compared between its sides, nor llama-server, build or model: one job folder).
+Checked across parts: every part's llama-server, build and model (IDENTITY_KEYS of
+job_meta.json) must equal the first part's. The pooled test runs over the slots (task set,
+depth_idx, rep), 75: a slot's value is the sum of the paired differences of that set's slot
+(analysis._slot_sums of each part, in task-set order), p is sign_flip_p and the interval
+slot_bootstrap_ci over those 75 slot sums. A pooled comparison is "error" when a part is, else
+"not run" when a part is, else "error" when the parts ran with a different llama-server, build
+or model. Batch 3 is written apart, so the batch 1-2 outputs stay as they were (summary.json
+keys, comparisons.csv, success_by_length.csv): summary.json "batch3", comparisons_batch3.csv
+and success_by_length_batch3.csv.
 
 memory_curves: the memory curves of the post-hoc runs (results/<run-id>/memory/<combo>.jsonl,
 e.g. run_post3 C4 and C5), their points chosen by analysis.load_memory_points' rule
@@ -619,11 +626,31 @@ def _pooled_side(infos: Sequence[dict]) -> dict:
             "source": MEASURED}
 
 
+def _parts_identity_differ(parts: Sequence[dict]) -> str | None:
+    """Which of IDENTITY_KEYS (llama-server, build, model) of a pooled comparison's parts
+    differ from its first part's, or None. Each part's side A as recorded (_side_info, from
+    its job_meta.json): an "ok" part's side B ran with the same (one job folder, else
+    _identity_differs checked the two)."""
+    first = parts[0]
+    differ = [(k, p) for p in parts[1:] for k in IDENTITY_KEYS
+              if p["side_a"][k] != first["side_a"][k]]
+    if not differ:
+        return None
+    where = lambda p: f"{p['task_set']} ({p['side_a']['run_id']}/{p['side_a']['job']})"
+    return ("the task sets ran with a different "
+            f"{', '.join(dict.fromkeys(k for k, _ in differ))} ("
+            + "; ".join(f"{k}: {where(first)} {_short(first['side_a'][k])} vs {where(p)} "
+                        f"{_short(p['side_a'][k])}" for k, p in differ)
+            + "; job_meta.json; a pooled comparison needs one llama-server, build and model)")
+
+
 def _compare_pooled(reader: _Reader, cmp: PooledComparison) -> dict:
     """A comparison pooled over task sets. Each part (task set) is read, checked and paired
     as a comparison of its own (_compare_tested; "parts"). The pooled status is "error" if a
-    part has one, else "not run" if a part is not run. The test: the pairs of every part; the
-    slots (task set, depth_idx, rep), each slot's value the sum of that set's slot
+    part has one, else "not run" if a part is not run, else "error" if a part ran with
+    another llama-server, build or model than the first part (_parts_identity_differ; the
+    parts stay recorded). The test: the pairs of every part; the slots (task set,
+    depth_idx, rep), each slot's value the sum of that set's slot
     (analysis._slot_sums of the part, the sets in the order of cmp.parts); p = sign_flip_p
     and the interval slot_bootstrap_ci over those slot sums (75 for 3 sets); b, c, the rates,
     diff and p_pairs_mcnemar over all pairs (analysis._paired_result); the accounting summed
@@ -648,6 +675,9 @@ def _compare_pooled(reader: _Reader, cmp: PooledComparison) -> dict:
         if found:
             return {**row, "status": status,
                     "detail": "; ".join(f"{p['task_set']}: {p['detail']}" for p in found)}
+    problem = _parts_identity_differ(parts)
+    if problem:
+        return {**row, "status": ERROR, "detail": problem}
     d, n, frames = [], [], []
     for both, test in tested:        # the pairs run_comparison tested (same lengths)
         m = _pairs(both, test.a, test.b, LENGTHS)[1]
@@ -905,17 +935,21 @@ def _batch3_method() -> dict:
                        "test and slot bootstrap; a comparison of one task set has the 25 slots "
                        "(depth_idx, rep)",
         "pooled": "a pooled comparison (task_sets, parts) has one (A, B) pair of sides per task "
-                  "set; each part is read, checked (rotation, kv_mismatch, task set, "
-                  "llama-server/build/model, task files) and paired as a comparison of its own "
-                  "(parts: with its own 25-slot test, descriptive); pairs never cross task "
-                  "sets. Its slots are (task set, depth_idx, rep) (slot_key; 3 sets: 75), a "
-                  "slot's value the sum of the paired differences of that set's slot; p = exact "
-                  "two-sided sign-flip test over these slot sums, diff_ci = slot bootstrap 95 % "
-                  "percentile interval over them in (task set, depth_idx, rep) order "
-                  "(bootstrap_reps resamples, seed bootstrap_seed); b, c, rates, diff and "
+                  "set, both sides of a part conditions of one job folder; each part is read "
+                  "and paired as a comparison of its own (parts: with its own 25-slot test, "
+                  "descriptive); pairs never cross task sets. Checked per part: each side's "
+                  "rotation, kv_mismatch and task set; its task files are checked by load_all "
+                  "against the manifest of the home task folder (the sha256 in job_meta.json "
+                  "and of each task file read). Checked across parts: every part's "
+                  f"{', '.join(IDENTITY_KEYS)} (job_meta.json) must equal the first part's, "
+                  "else error. Its slots are (task set, depth_idx, rep) (slot_key; 3 sets: "
+                  "75), a slot's value the sum of the paired differences of that set's slot; p "
+                  "= exact two-sided sign-flip test over these slot sums, diff_ci = slot "
+                  "bootstrap 95 % percentile interval over them in (task set, depth_idx, rep) "
+                  "order (bootstrap_reps resamples, seed bootstrap_seed); b, c, rates, diff and "
                   "p_pairs_mcnemar over all pairs; n_expected and the dropped counts summed over "
                   "the parts. Status error if a part has an error, else not run if a part is "
-                  "not run",
+                  "not run, else error if the parts differ in llama-server, build or model",
         "holm": "over every primary comparison of batch 3 (holm.ids, n_tests of them); one "
                 "whose status is not ok counts as p = 1 (holm.ids_p_one) and has no holm_p, so "
                 "the family never shrinks; secondary comparisons are not corrected",
