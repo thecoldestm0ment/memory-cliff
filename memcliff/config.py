@@ -75,6 +75,9 @@ COMBOS: dict[str, Combo] = {
     "C1": Combo("C1", ModelSpec("llama31-8b-q4km", "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf", "llama")),
     "C2": Combo("C2", ModelSpec("llama31-8b-q8", "Meta-Llama-3.1-8B-Instruct-Q8_0.gguf", "llama")),
     "C3": Combo("C3", ModelSpec("gemma3-12b-q4km", "gemma-3-12b-it-Q4_K_M.gguf", "gemma")),
+    # post-hoc batch 3 only (no registered phase): Gemma 3 4B IT, Llama 3.2 3B Instruct
+    "C4": Combo("C4", ModelSpec("gemma3-4b-q4km", "gemma-3-4b-it-Q4_K_M.gguf", "gemma")),
+    "C5": Combo("C5", ModelSpec("llama32-3b-q4km", "Llama-3.2-3B-Instruct-Q4_K_M.gguf", "llama")),
 }
 
 _S1_S2 = (Scenario.S1, Scenario.S2)
@@ -107,18 +110,33 @@ PHASES: tuple[Phase, ...] = (
     Phase(14, "C3", Q4_KVS, (Scenario.S1,)),           # post-hoc 3, run_rot (rotation off)
     Phase(15, "C1", F16_Q4_KVS, (Scenario.S7,)),       # post-hoc 5, run_post
     Phase(16, "C3", F16_Q4_KVS, (Scenario.S7,)),       # post-hoc 5, run_post
+    # Post-hoc batch 3 (docs/posthoc_plan.md, 3차 사후 탐색), rotation on
+    Phase(17, "C4", F16_Q4_KVS, (Scenario.S1, Scenario.S7)),   # batch 3, run_post3
+    Phase(18, "C5", F16_Q4_KVS, (Scenario.S1, Scenario.S7)),   # batch 3, run_post3
+    Phase(19, "C3", F16_Q4_KVS, (Scenario.S1,)),       # batch 3 replication, run_rep3 (tasks_rep3)
+    Phase(20, "C3", F16_Q4_KVS, (Scenario.S1,)),       # batch 3 replication, run_rep4 (tasks_rep4)
 )
 CORE_PHASES: tuple[int, ...] = (1, 2, 3)
 REGISTERED_PHASES: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9)
-POSTHOC_PHASES: tuple[int, ...] = (10, 11, 12, 13, 14, 15, 16)
+# post-hoc batches 1-2 (run_post, run_rot, run_rep2): the verifier's test data
+# (verify.PLANNED_JOBS, docs/verifier_plan.md) comes from these only
+POSTHOC_BATCH12_PHASES: tuple[int, ...] = (10, 11, 12, 13, 14, 15, 16)
+POSTHOC_PHASES: tuple[int, ...] = POSTHOC_BATCH12_PHASES + (17, 18, 19, 20)
 ROTATION_OFF_PHASES: tuple[int, ...] = (13, 14)
 REGISTERED_RUN_ID = "run1"
 ROTATION_OFF_VAR = "LLAMA_ATTN_ROT_DISABLE"
 # Task folders (--tasks-dir): the default task set (SEED, doc_shift 0) in DEFAULT_TASKS_DIR;
-# the replication task set (docs/posthoc_plan.md, post-hoc 4: gen-tasks --seed
-# REPLICATION_SEED --doc-shift REPLICATION_DOC_SHIFT) in REPLICATION_TASKS_DIR. The
-# REPLICATION_PHASES run only on it, every other phase only on the default task set
+# a replication task set (docs/posthoc_plan.md: gen-tasks --seed S --doc-shift M --tasks-dir
+# F) per phase of REPLICATION_SETS, phase -> (F, S, M). Those phases run only on their own
+# set, every other phase only on the default task set
 DEFAULT_TASKS_DIR = "tasks"
+REPLICATION_SETS: dict[int, tuple[str, int, int]] = {
+    12: ("tasks_rep2", 20261209, 1),    # post-hoc 4 (batch 1)
+    19: ("tasks_rep3", 20261210, 2),    # batch 3
+    20: ("tasks_rep4", 20261211, 3),    # batch 3
+}
+# The first replication set alone (post-hoc 4, phase 12, tasks_rep2), as verify.py, posthoc.py
+# and the batch 1-2 comparisons name it; the same values as REPLICATION_SETS[12]
 REPLICATION_SEED = 20261209
 REPLICATION_DOC_SHIFT = 1
 REPLICATION_PHASES: tuple[int, ...] = (12,)

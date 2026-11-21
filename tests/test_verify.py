@@ -16,8 +16,8 @@ from memcliff import verify
 from memcliff.analysis import _margins, slot_bootstrap_ci
 from memcliff.cli import main
 from memcliff.config import (
-    COMBOS, DEPTHS, LENGTHS, POSTHOC_PHASES, REPLICATION_PHASES, REPLICATION_TASKS_DIR, REPS,
-    ROTATION_OFF_PHASES, Scenario, trial_key,
+    COMBOS, DEPTHS, LENGTHS, POSTHOC_BATCH12_PHASES, POSTHOC_PHASES, REPLICATION_PHASES,
+    REPLICATION_TASKS_DIR, REPS, ROTATION_OFF_PHASES, Scenario, trial_key,
 )
 from memcliff.posthoc import POSTHOC_COMPARISONS
 from memcliff.scoring import extract_value, score
@@ -557,12 +557,14 @@ def test_analyze_verify_bad_run_is_an_error(world, tmp_path):
 
 def test_planned_jobs_are_the_plans_test_data():
     # docs/verifier_plan.md 시험 데이터: run_post (10, 11, 15, 16), run_rot (13, 14), run_rep2
-    # (12), derived from config: every post-hoc phase once, run_rot the rotation-off phases,
-    # run_rep2 the replication phases (on tasks_rep2)
+    # (12), derived from config: every post-hoc phase of batches 1-2 once (batch 3, 17-20, is
+    # not test data), run_rot the rotation-off phases, run_rep2 the replication phases (on
+    # tasks_rep2)
     assert PLANNED_JOBS == {"run_post": ("phase10", "phase11", "phase15", "phase16"),
                             "run_rot": ("phase13", "phase14"), "run_rep2": ("phase12",)}
     phases = sorted(int(j[len("phase"):]) for jobs in PLANNED_JOBS.values() for j in jobs)
-    assert phases == sorted(POSTHOC_PHASES)
+    assert phases == sorted(POSTHOC_BATCH12_PHASES)
+    assert not set(phases) & (set(POSTHOC_PHASES) - set(POSTHOC_BATCH12_PHASES))
     assert PLANNED_JOBS["run_rot"] == tuple(f"phase{n}" for n in ROTATION_OFF_PHASES)
     assert PLANNED_JOBS["run_rep2"] == tuple(f"phase{n}" for n in REPLICATION_PHASES)
     assert [r for r, _ in verify.DEFAULT_RUNS] == list(PLANNED_JOBS)
@@ -575,6 +577,17 @@ def test_planned_jobs_are_the_plans_test_data():
     sides = {(s.run_id, s.job) for c in POSTHOC_COMPARISONS for s in (c.a, c.b)
              if s.run_id in PLANNED_JOBS}
     assert sides == {(run, job) for run, jobs in PLANNED_JOBS.items() for job in jobs}
+
+
+def test_planned_jobs_stay_frozen():
+    # the verifier's test data (docs/verifier_plan.md, tag verifier-frozen) never grows with
+    # later post-hoc batches (batch 3: phases 17-20, run_post3, run_rep3, run_rep4): literal
+    # values, not derived from config
+    assert PLANNED_JOBS == {"run_post": ("phase10", "phase11", "phase15", "phase16"),
+                            "run_rot": ("phase13", "phase14"), "run_rep2": ("phase12",)}
+    assert verify.DEFAULT_RUNS == (("run_post", "tasks"), ("run_rot", "tasks"),
+                                   ("run_rep2", "tasks_rep2"))
+    assert verify.DEFAULT_REFERENCE == (("run1", "tasks"),)
 
 
 def test_missing_parts():

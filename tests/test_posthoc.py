@@ -13,8 +13,9 @@ from memcliff import cli, posthoc
 from memcliff.analysis import AnalysisError, holm, sign_flip_p, slot_bootstrap_ci
 from memcliff.cli import main
 from memcliff.config import (
-    COMBOS, DEPTHS, LENGTHS, PHASES, REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_TASKS_DIR,
-    REPS, SEED, Scenario, trial_key,
+    COMBOS, DEFAULT_TASKS_DIR, DEPTHS, LENGTHS, PHASES, POSTHOC_BATCH12_PHASES, POSTHOC_PHASES,
+    REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS, REPLICATION_TASKS_DIR, REPS, SEED,
+    Scenario, trial_key,
 )
 from memcliff.posthoc import (
     ERROR, NOT_RUN, OK, POSTHOC_COMPARISONS, PosthocComparison, Side, analyze_posthoc,
@@ -126,6 +127,40 @@ def test_comparisons_are_the_plan_table():
         assert (side.run_id, side.combo, side.scenarios) == (
             "run_post", ph.combo_id, tuple(sc.value for sc in ph.scenarios))
         assert side.kv in {kv.label for kv in ph.kvs}
+
+
+def _batch_3_part(heading: str) -> str:
+    plan = (ROOT / "docs" / "posthoc_plan.md").read_text(encoding="utf-8")
+    section = plan.split("\n## 3차 사후 탐색 (2026-11-21)", 1)[1].split("\n## ", 1)[0]
+    return section.split(f"\n### {heading}", 1)[1].split("\n### ", 1)[0]
+
+
+def test_batch_3_plan_matches_config():
+    # the experiment table of 3차 사후 탐색: phase, combo, task folder (seed, doc_shift) as
+    # config.PHASES and config.REPLICATION_SETS give them
+    rows = [[c.strip() for c in line.strip("|").split("|")]
+            for line in _batch_3_part("실험").splitlines() if re.match(r"\| \d+ \|", line)]
+    assert [int(r[0]) for r in rows] == [n for n in POSTHOC_PHASES
+                                         if n not in POSTHOC_BATCH12_PHASES] == [17, 18, 19, 20]
+    phases = {p.number: p for p in PHASES}
+    for number, model, condition, folder, run_id in rows:
+        ph = phases[int(number)]
+        assert model.endswith(f"({ph.combo_id})")
+        assert condition.startswith(", ".join(kv.label for kv in ph.kvs) + " × "
+                                    + ", ".join(sc.value for sc in ph.scenarios))
+        if ph.number in REPLICATION_SETS:
+            name, seed, shift = REPLICATION_SETS[ph.number]
+            assert folder == f"`{name}` (seed {seed}, doc_shift {shift})"
+            assert run_id == f"`run_rep{name[len('tasks_rep'):]}`"
+        else:
+            assert (folder, run_id) == (f"`{DEFAULT_TASKS_DIR}`", "`run_post3`")
+    # the comparison IDs Task 33 uses: 5 primary (their own Holm family), 2 secondary
+    ids = re.findall(r"^\| `(\w+)` \| (주|보조) \|", _batch_3_part("비교 목록"), re.M)
+    assert ids == [("gemma_q4_vs_f16_S1_rep_pooled", "주"), ("gemma4b_q4_vs_f16_S1", "주"),
+                   ("gemma4b_q4_vs_f16_S7", "주"), ("llama3b_q4_vs_f16_S1", "주"),
+                   ("llama3b_q4_vs_f16_S7", "주"), ("gemma_q4_vs_f16_S1_rep3", "보조"),
+                   ("gemma_q4_vs_f16_S1_rep4", "보조")]
+    assert not {i for i, _ in ids} & {c.id for c in POSTHOC_COMPARISONS}
 
 
 def test_side_and_comparison_reject_bad_values():

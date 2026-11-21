@@ -1,16 +1,20 @@
 from memcliff.config import (
+    COMBOS,
     CORE_PHASES,
     CTX_SIZE,
     DEFAULT_TASKS_DIR,
     DEPTHS,
+    F16_Q4_KVS,
     LENGTHS,
     PHASES,
+    POSTHOC_BATCH12_PHASES,
     POSTHOC_PHASES,
     REGISTERED_PHASES,
     REGISTERED_RUN_ID,
     REPLICATION_DOC_SHIFT,
     REPLICATION_PHASES,
     REPLICATION_SEED,
+    REPLICATION_SETS,
     REPLICATION_TASKS_DIR,
     REPS,
     ROTATION_OFF_PHASES,
@@ -52,6 +56,12 @@ def test_phases_follow_12d_priority():
         (14, "C3", ["q4_0-q4_0"], (S1,)),
         (15, "C1", ["f16-f16", "q4_0-q4_0"], (S7,)),
         (16, "C3", ["f16-f16", "q4_0-q4_0"], (S7,)),
+        # post-hoc batch 3 (docs/posthoc_plan.md, 3차 사후 탐색): new models C4 and C5
+        # (run_post3), Gemma 12B S1 on two more replication task sets (run_rep3, run_rep4)
+        (17, "C4", ["f16-f16", "q4_0-q4_0"], (S1, S7)),
+        (18, "C5", ["f16-f16", "q4_0-q4_0"], (S1, S7)),
+        (19, "C3", ["f16-f16", "q4_0-q4_0"], (S1,)),
+        (20, "C3", ["f16-f16", "q4_0-q4_0"], (S1,)),
     ]
     # 12-D does not run: S4 (12-C), 8-bit KV of C2 and C3, S1/S2 of C2
     assert all(Scenario.S4 not in p.scenarios for p in PHASES)
@@ -59,9 +69,14 @@ def test_phases_follow_12d_priority():
     assert all(kv.label != "q8_0-q8_0" for p in PHASES if p.combo_id != "C1"
                and p.number not in POSTHOC_PHASES for kv in p.kvs)
     assert {sc for p in PHASES if p.combo_id == "C2" for sc in p.scenarios} == {S3}
-    # S7 (multi-key) is post-hoc only: phases 15 and 16
-    assert [p.number for p in PHASES if S7 in p.scenarios] == [15, 16]
+    # S7 (multi-key) is post-hoc only: phases 15 and 16, and 17 and 18 of batch 3
+    assert [p.number for p in PHASES if S7 in p.scenarios] == [15, 16, 17, 18]
     assert all(S7 not in p.scenarios for p in PHASES if p.number in REGISTERED_PHASES)
+    # C4 and C5 have post-hoc phases only (batch 3), with the KV conditions of phase 1
+    for combo in ("C4", "C5"):
+        mine = [p for p in PHASES if p.combo_id == combo]
+        assert [p.number for p in mine] == [17 if combo == "C4" else 18]
+        assert all(p.number in POSTHOC_PHASES and p.kvs == F16_Q4_KVS for p in mine)
 
 
 def test_core_phases():
@@ -86,24 +101,68 @@ def test_trial_counts():
     assert [trials(p) for p in registered] == [1600, 800, 400, 400, 400, 400, 200, 800, 800]
     assert sum(trials(p) for p in PHASES if p.number in CORE_PHASES) == 2800
     assert sum(trials(p) for p in registered) == 5800
-    assert [trials(p) for p in posthoc] == [200, 400, 400, 800, 200, 400, 400]
-    assert sum(trials(p) for p in posthoc) == 2800
-    # S7: 8 lengths x 5 depths x 5 reps = 200 tasks per model, under 2 KV conditions
-    assert {p.number: trials(p) // len(p.kvs) for p in posthoc if S7 in p.scenarios} == {
-        15: 200, 16: 200}
+    assert [trials(p) for p in posthoc] == [200, 400, 400, 800, 200, 400, 400,
+                                            800, 800, 400, 400]
+    assert sum(trials(p) for p in posthoc if p.number in POSTHOC_BATCH12_PHASES) == 2800
+    assert {p.number: trials(p) for p in posthoc if p.number not in POSTHOC_BATCH12_PHASES} == {
+        17: 800, 18: 800, 19: 400, 20: 400}
+    assert sum(trials(p) for p in posthoc) == 5200
+    # S7: 8 lengths x 5 depths x 5 reps = 200 tasks per model, under 2 KV conditions (17, 18:
+    # and as many S1 tasks)
+    assert {p.number: trials(p) // len(p.kvs) // len(p.scenarios) for p in posthoc
+            if S7 in p.scenarios} == {15: 200, 16: 200, 17: 200, 18: 200}
 
 
 def test_registered_and_posthoc_phases_split_the_table():
     numbers = [p.number for p in PHASES]
-    assert REGISTERED_PHASES == tuple(range(1, 10)) and POSTHOC_PHASES == tuple(range(10, 17))
+    assert REGISTERED_PHASES == tuple(range(1, 10)) and POSTHOC_PHASES == tuple(range(10, 21))
+    # batches 1-2 (the verifier's test data) apart from batch 3 (17-20)
+    assert POSTHOC_BATCH12_PHASES == tuple(range(10, 17))
+    assert POSTHOC_PHASES == POSTHOC_BATCH12_PHASES + (17, 18, 19, 20)
     assert not set(REGISTERED_PHASES) & set(POSTHOC_PHASES)
     assert sorted(REGISTERED_PHASES + POSTHOC_PHASES) == sorted(numbers)
     assert set(ROTATION_OFF_PHASES) <= set(POSTHOC_PHASES) and ROTATION_OFF_PHASES == (13, 14)
     assert REGISTERED_RUN_ID == "run1" and ROTATION_OFF_VAR == "LLAMA_ATTN_ROT_DISABLE"
-    # the replication task set (docs/posthoc_plan.md): post-hoc phase 12 only
+    # the first replication task set (docs/posthoc_plan.md, post-hoc 4): phase 12 only
     assert REPLICATION_PHASES == (12,) and set(REPLICATION_PHASES) <= set(POSTHOC_PHASES)
     assert (REPLICATION_SEED, REPLICATION_DOC_SHIFT) == (20261209, 1) and REPLICATION_SEED != SEED
     assert (DEFAULT_TASKS_DIR, REPLICATION_TASKS_DIR) == ("tasks", "tasks_rep2")
+
+
+def test_replication_sets():
+    # phase -> (task folder, seed, doc_shift): tasks_rep2 of post-hoc 4 and the two sets of
+    # batch 3 (docs/posthoc_plan.md, 3차 사후 탐색)
+    assert REPLICATION_SETS == {12: ("tasks_rep2", 20261209, 1),
+                                19: ("tasks_rep3", 20261210, 2),
+                                20: ("tasks_rep4", 20261211, 3)}
+    # the names of the first set are its entry
+    assert {n: REPLICATION_SETS[n] for n in REPLICATION_PHASES} == {
+        12: (REPLICATION_TASKS_DIR, REPLICATION_SEED, REPLICATION_DOC_SHIFT)}
+    # each a different set, none the default one (SEED, doc_shift 0, DEFAULT_TASKS_DIR)
+    for i in range(3):
+        values = [s[i] for s in REPLICATION_SETS.values()]
+        assert len(set(values)) == 3
+        assert (DEFAULT_TASKS_DIR, SEED, 0)[i] not in values
+    # all post-hoc phases of Gemma 12B (C3) x f16-f16, q4_0-q4_0 x S1, rotation on
+    phases = {p.number: p for p in PHASES}
+    for n in REPLICATION_SETS:
+        assert n in POSTHOC_PHASES and n not in ROTATION_OFF_PHASES
+        assert (phases[n].combo_id, phases[n].kvs, phases[n].scenarios) == (
+            "C3", F16_Q4_KVS, (S1,))
+
+
+def test_combos():
+    assert {c: (v.id, v.model.id, v.model.gguf_file, v.model.family)
+            for c, v in COMBOS.items()} == {
+        "C1": ("C1", "llama31-8b-q4km", "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf", "llama"),
+        "C2": ("C2", "llama31-8b-q8", "Meta-Llama-3.1-8B-Instruct-Q8_0.gguf", "llama"),
+        "C3": ("C3", "gemma3-12b-q4km", "gemma-3-12b-it-Q4_K_M.gguf", "gemma"),
+        # post-hoc batch 3: Gemma 3 4B IT, Llama 3.2 3B Instruct (both Q4_K_M)
+        "C4": ("C4", "gemma3-4b-q4km", "gemma-3-4b-it-Q4_K_M.gguf", "gemma"),
+        "C5": ("C5", "llama32-3b-q4km", "Llama-3.2-3B-Instruct-Q4_K_M.gguf", "llama"),
+    }
+    # C4 and C5 run in no registered phase
+    assert not {p.combo_id for p in PHASES if p.number in REGISTERED_PHASES} & {"C4", "C5"}
 
 
 def test_grid_constants():

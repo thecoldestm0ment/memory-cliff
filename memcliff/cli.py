@@ -12,10 +12,11 @@ Commands, in the order docs/runbook.md uses them:
                 "generator": tasks.TASKS_GENERATOR), built with the model's own tokenizer
                 through a short-lived llama-server: the scenarios of the model's phases and
                 S1, the memory curve's long request (C1: S1 S2 S3 S3c S6 S7, C2: S1 S3, C3:
-                S1 S2 S3 S7; S7 for post-hoc phases 15-16; existing files are kept, so
-                --scenarios S7 adds S7.jsonl and its manifest entry only). Every command that
-                reads task files refuses those of an older generator; gen-tasks rebuilds them
-                with --force (and will not keep them under a new manifest without it).
+                S1 S2 S3 S7, C4 and C5: S1 S7; S7 for post-hoc phases 15-18; existing files
+                are kept, so --scenarios S7 adds S7.jsonl and its manifest entry only). Every
+                command that reads task files refuses those of an older generator; gen-tasks
+                rebuilds them with --force (and will not keep them under a new manifest
+                without it).
                 --seed N --doc-shift M build a replication task set (other needles, essays
                 started M sources later) in its own --tasks-dir; the manifest then records
                 "seed" and "doc_shift", and gen-tasks refuses to mix them with files built
@@ -23,6 +24,8 @@ Commands, in the order docs/runbook.md uses them:
   dry-run       --combo C1 (default) | C2 | C3: that combo's model and phase KV conditions,
                 the model's tasks among S1-S3 (C2: S1, S3), lengths 2048/8192, depth 0.5,
                 rep 0 (C1: 36 trials, C3: 12, C2: 8) into dry_run (C1) or dry_run_<combo>;
+                --combo C4 | C5 (no registered phase): the KV conditions and scenarios of
+                its post-hoc phase (f16-f16, q4_0-q4_0 x S1, S7: 8 trials);
                 --capture-fallback adds q5_1-q5_1 to capture the FlashAttention fallback
                 warning of the build
   copy-check    design 6-5: C1 f16-f16, 2048 tokens, S1/S2/S3/S3c x 5 depths x 5 reps;
@@ -32,11 +35,13 @@ Commands, in the order docs/runbook.md uses them:
                 --phase N, a phase with every trial recorded skipped as "already complete",
                 one that ends not ok or cannot start followed by the next (Ctrl-C / SIGTERM
                 stop the list), one summary line per phase at the end. Refuses unless
-                docs/preregistration.md is committed and unchanged. Post-hoc phases 10-16
+                docs/preregistration.md is committed and unchanged. Post-hoc phases 10-20
                 (docs/posthoc_plan.md) never run under run1; 13-14 need
-                LLAMA_ATTN_ROT_DISABLE=1, every other phase needs it unset (or 0); 12 runs
-                only on the replication task set (--tasks-dir tasks_rep2: manifest seed
-                20261209, doc_shift 1), every other phase only on the default one
+                LLAMA_ATTN_ROT_DISABLE=1, every other phase needs it unset (or 0); 12, 19
+                and 20 run only on their replication task set (config.REPLICATION_SETS:
+                --tasks-dir tasks_rep2 with manifest seed 20261209, doc_shift 1; tasks_rep3
+                20261210, 2; tasks_rep4 20261211, 3), every other phase only on the default
+                one
   rerun-subset  design 6-5 reproducibility: C1 x S1-S3 x rep 0, 120 trials per KV condition
                 (--kvs, those of phases 1-2; default f16-f16,q4_0-q4_0: 240) into rerun; on one
                 GPU (--gpus 0) into rerun_1gpu instead (design 12-C: does one GPU give the
@@ -51,7 +56,7 @@ Commands, in the order docs/runbook.md uses them:
                 PLACEMENT_MIN_HEADROOM_MIB (1024) free at its peak (-ts 1,1 splits the layers
                 evenly, not the memory); else exit 1
   memory-curve  design 6-4 memory curve for one combo on one GPU (needs nvidia-smi): the KV
-                conditions of the combo's phases (C1: 6, C2 and C3: f16-f16, q4_0-q4_0) at the
+                conditions of the combo's phases (C1: 6, C2-C5: f16-f16, q4_0-q4_0) at the
                 experiment's server sizes (config.MEMORY_CURVE_CTXS = ctx_ladder); at each
                 point that starts, one real S1 task of ctx - 2048 tokens (depth 0.5, rep 0,
                 from --tasks-dir: gen-tasks first) is processed with GPU memory sampled every
@@ -211,10 +216,9 @@ from memcliff import memory
 from memcliff.config import (
     COMBOS, CTX_HEADROOM, CTX_SIZE, DEFAULT_TASKS_DIR, DEPTHS, LENGTHS, MEMORY_CURVE_CTXS,
     MEMORY_LONG_DEPTH_IDX, MEMORY_LONG_REP, MEMORY_LONG_SCENARIO, PHASES, POSTHOC_PHASES,
-    REGISTERED_PHASES, REGISTERED_RUN_ID, REPLICATION_DOC_SHIFT, REPLICATION_PHASES,
-    REPLICATION_SEED, REPLICATION_TASKS_DIR, REPS, RESERVE_GIB, ROTATION_OFF_PHASES,
-    ROTATION_OFF_VAR, SEED, Combo, KVSpec, Phase, Scenario, ctx_ladder, lengths_for_ctx,
-    trial_key,
+    REGISTERED_PHASES, REGISTERED_RUN_ID, REPLICATION_SETS, REPS, RESERVE_GIB,
+    ROTATION_OFF_PHASES, ROTATION_OFF_VAR, SEED, Combo, KVSpec, Phase, Scenario, ctx_ladder,
+    lengths_for_ctx, trial_key,
 )
 from memcliff.haystack import load_corpus
 from memcliff.memory import GpuSample, GpuSampler, measure_memory_curve
@@ -442,11 +446,18 @@ def _registered_phases() -> tuple[Phase, ...]:
     return tuple(p for p in PHASES if p.number in REGISTERED_PHASES)
 
 
+def _combo_phases(combo_id: str) -> tuple[Phase, ...]:
+    """The registered phases of a combo; for a combo without any (C4, C5: post-hoc batch 3
+    only, docs/posthoc_plan.md) its post-hoc phases."""
+    registered = tuple(p for p in _registered_phases() if p.combo_id == combo_id)
+    return registered or tuple(p for p in PHASES if p.combo_id == combo_id)
+
+
 def _combo_kvs(combo_id: str) -> tuple[KVSpec, ...]:
-    """KV conditions of all registered phases of a combo, in phase order, without repeats
-    (dry-run, memory-curve; post-hoc phases add none, docs/posthoc_plan.md)."""
-    return tuple(dict.fromkeys(kv for p in _registered_phases() if p.combo_id == combo_id
-                               for kv in p.kvs))
+    """KV conditions of the combo's phases (_combo_phases), in phase order, without repeats
+    (dry-run, memory-curve): those of its registered phases (the post-hoc phases of C1-C3 add
+    none, docs/posthoc_plan.md); for C4 and C5 those of their post-hoc phases."""
+    return tuple(dict.fromkeys(kv for p in _combo_phases(combo_id) for kv in p.kvs))
 
 
 def _model_scenarios(model_id: str) -> tuple[Scenario, ...]:
@@ -464,6 +475,16 @@ def _check_scenarios(combo: Combo) -> tuple[Scenario, ...]:
     no phase runs S2 on C2, so gen-tasks does not build it)."""
     have = _model_scenarios(combo.model.id)
     return tuple(sc for sc in BASIC if sc in have)
+
+
+def _dry_run_scenarios(combo: Combo) -> tuple[Scenario, ...]:
+    """The scenarios dry-run runs: _check_scenarios for a combo with registered phases (C1-C3);
+    for one without (C4, C5) the scenarios of its post-hoc phases (S1, S7: gen-tasks builds
+    no S2 or S3 for its model)."""
+    if any(p.combo_id == combo.id for p in _registered_phases()):
+        return _check_scenarios(combo)
+    used = {sc for p in _combo_phases(combo.id) for sc in p.scenarios}
+    return tuple(sc for sc in Scenario if sc in used)
 
 
 def _rerun_kvs(combo_id: str) -> tuple[KVSpec, ...]:
@@ -1250,7 +1271,7 @@ def _dry_run_folder(combo_id: str) -> str:
 def cmd_dry_run(args: argparse.Namespace) -> int:
     combo = COMBOS[args.combo]
     kvs = args.kvs or _combo_kvs(combo.id)
-    scenarios = _check_scenarios(combo)
+    scenarios = _dry_run_scenarios(combo)
     cells = _cells(scenarios, DRY_RUN_LENGTHS, (DRY_RUN_DEPTH_IDX,), (0,))
     job = _make_job(args, _dry_run_folder(combo.id), "dry_run", combo, scenarios, cells)
     _say(f"dry-run: {combo.id} x {', '.join(kv.label for kv in kvs)} x "
@@ -1316,11 +1337,11 @@ def _registered_run(args: argparse.Namespace) -> bool:
 
 
 def _task_set_problem(args: argparse.Namespace, phase: Phase) -> str | None:
-    """Why --tasks-dir holds the wrong task set for the phase, or None: REPLICATION_PHASES
-    need a manifest with MANIFEST_SEED = REPLICATION_SEED and MANIFEST_DOC_SHIFT =
-    REPLICATION_DOC_SHIFT (gen-tasks --seed --doc-shift), every other phase one without
-    these keys (the default task set). A missing or unreadable manifest is not judged here:
-    loading the phase's tasks names it."""
+    """Why --tasks-dir holds the wrong task set for the phase, or None: a phase of
+    REPLICATION_SETS (phase -> folder, seed, doc_shift) needs a manifest with exactly its
+    MANIFEST_SEED and MANIFEST_DOC_SHIFT (gen-tasks --seed --doc-shift), every other phase one
+    without these keys (the default task set). A missing or unreadable manifest is not judged
+    here: loading the phase's tasks names it."""
     path = Path(args.tasks_dir) / COMBOS[phase.combo_id].model.id / MANIFEST
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -1329,17 +1350,18 @@ def _task_set_problem(args: argparse.Namespace, phase: Phase) -> str | None:
     if not isinstance(manifest, dict):
         return None
     built = {k: manifest[k] for k in (MANIFEST_SEED, MANIFEST_DOC_SHIFT) if k in manifest}
-    replication = phase.number in REPLICATION_PHASES
-    needed = ({MANIFEST_SEED: REPLICATION_SEED, MANIFEST_DOC_SHIFT: REPLICATION_DOC_SHIFT}
+    replication = REPLICATION_SETS.get(phase.number)
+    needed = ({MANIFEST_SEED: replication[1], MANIFEST_DOC_SHIFT: replication[2]}
               if replication else {})
     if built == needed:
         return None
     found = (f"seed {built.get(MANIFEST_SEED, SEED)}, doc_shift "
              f"{built.get(MANIFEST_DOC_SHIFT, 0)}")
     if replication:
-        return (f"phase {phase.number} runs on the replication task set (seed "
-                f"{REPLICATION_SEED}, doc_shift {REPLICATION_DOC_SHIFT}, docs/posthoc_plan.md), "
-                f"but {path} was built with {found}: pass --tasks-dir {REPLICATION_TASKS_DIR}")
+        folder, seed, doc_shift = replication
+        return (f"phase {phase.number} runs on the replication task set (seed {seed}, "
+                f"doc_shift {doc_shift}, docs/posthoc_plan.md), but {path} was built with "
+                f"{found}: pass --tasks-dir {folder}")
     return (f"phase {phase.number} runs on the default task set, but {path} was built with "
             f"{found}: use the default --tasks-dir {DEFAULT_TASKS_DIR}")
 
@@ -2509,7 +2531,7 @@ def _parser() -> argparse.ArgumentParser:
     which = r.add_mutually_exclusive_group(required=True)
     which.add_argument("--phase", type=int, choices=[ph.number for ph in PHASES],
                        help="one phase of config.PHASES (design 12-D: 1-3 core, 4-9 "
-                            "optional tiers; 10-16 post-hoc, docs/posthoc_plan.md)")
+                            "optional tiers; 10-20 post-hoc, docs/posthoc_plan.md)")
     which.add_argument("--phases", type=_phase_list, default=None, metavar="LIST",
                        help="phases in the order to run them, comma-separated, e.g. 2,3: each "
                             "runs as with --phase N; a phase already complete is skipped, one "
