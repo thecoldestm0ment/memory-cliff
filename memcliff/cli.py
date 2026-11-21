@@ -70,8 +70,10 @@ Commands, in the order docs/runbook.md uses them:
   analyze       at home: score results/<run_id> (+ --remeasure-run-id runs) against tasks/ and
                 write summary.json and CSV tables to analysis/<run_id>/ (memcliff/analysis.py)
   analyze-posthoc  at home: the post-hoc comparisons of docs/posthoc_plan.md across run1,
-                run_post, run_rot and run_rep2 (memcliff/posthoc.py) into analysis/posthoc/;
-                one line per comparison; exit 1 if any has status "error" ("not run" is none)
+                run_post, run_rot and run_rep2, then batch 3 (its own Holm family: run_rep2-4
+                pooled, run_post3) and the fit lengths of the post-hoc memory curves
+                (memcliff/posthoc.py) into analysis/posthoc/; one line per comparison; exit 1
+                if any has status "error" ("not run" is none)
   analyze-verify  at home: the answer checks of docs/verifier_plan.md (memcliff/verify.py) on
                 the valid trials of --run RUN=TASKS (default run_post=tasks run_rot=tasks
                 run_rep2=tasks_rep2) and, reported apart as the data the rules were set on,

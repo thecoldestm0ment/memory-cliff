@@ -30,8 +30,9 @@ condition (the trial counts are reported); "error" when a side cannot be read, r
 attention rotation other than the comparison needs (job_meta.json env_vars: rotation off
 when LLAMA_ATTN_ROT_DISABLE is set and atoi(value) != 0, as llama.cpp b12342 reads it; unset
 or 0: on), has its condition excluded by a kv_mismatch status line, reads a task folder
-holding the other task set (tasks_rep2: manifest "seed" REPLICATION_SEED and "doc_shift"
-REPLICATION_DOC_SHIFT; any other folder: neither key), when sides from different job
+holding another task set than the folder names (a folder of config.REPLICATION_SETS needs
+its manifest "seed" and "doc_shift": tasks_rep2 REPLICATION_SEED and REPLICATION_DOC_SHIFT,
+tasks_rep3 and tasks_rep4 their own; any other folder: neither key), when sides from different job
 folders ran with a different llama-server, build or model (job_meta.json
 llama_server_version, build_options, model), when sides from different runs or task folders
 used different task files (the sha256 of each scenario's file, from each side's
@@ -42,6 +43,25 @@ f16_rotation_check: llama.cpp b12342 rotates quantized KV only, so f16-f16 shoul
 same with rotation off. It matches the C1 f16-f16 answers of run_rot/dry_run (rotation off)
 and run1/dry_run by trial key and counts identical outputs; the two dry runs must have used
 the same llama-server (llama_server_version) and GPU model (gpu_names).
+
+Batch 3 (docs/posthoc_plan.md, "3차 사후 탐색 (2026-11-21)"): POSTHOC_BATCH3_COMPARISONS, a
+Holm family of its own (its 5 primary comparisons, under the rules above: one not "ok" counts
+as p = 1, "interim" while one is not "ok" or short of pairs). Its pooled comparison
+(PooledComparison, gemma_q4_vs_f16_S1_rep_pooled) has one (A, B) pair of sides per
+replication task set; each pair is read, checked and paired as a comparison of its own (its
+"parts", each with run_comparison's own 25-slot test, descriptive), and the pooled test runs
+over the slots (task set, depth_idx, rep), 75: a slot's value is the sum of the paired
+differences of that set's slot (analysis._slot_sums of each part, in task-set order), p is
+sign_flip_p and the interval slot_bootstrap_ci over those 75 slot sums. A pooled comparison is
+"error" when a part is, else "not run" when a part is. Batch 3 is written apart, so the batch
+1-2 outputs stay as they were (summary.json keys, comparisons.csv, success_by_length.csv):
+summary.json "batch3", comparisons_batch3.csv and success_by_length_batch3.csv.
+
+memory_curves: the memory curves of the post-hoc runs (results/<run-id>/memory/<combo>.jsonl,
+e.g. run_post3 C4 and C5), their points chosen by analysis.load_memory_points' rule
+(kv_mismatch conditions left out), fitted by the registered analysis's functions (fit_line,
+fit_length_detail, fit_doc_length: the rows of analysis._memory_sections) for
+config.GPU_SIZES_GIB at config.RESERVE_GIB, with the extrapolated flag; descriptive.
 """
 from __future__ import annotations
 
@@ -55,15 +75,20 @@ from typing import Mapping, Sequence
 import pandas as pd
 
 from memcliff.analysis import (
-    ALPHA, BOOTSTRAP_REPS, JOB_META, MANIFEST, MEASURED, TRIAL_COLS, AnalysisError, Comparison,
-    Loaded, _jsonable, _read_jsonl, holm, load_all, run_comparison, success_table,
+    ALPHA, BOOTSTRAP_REPS, COMPUTED, JOB_META, MANIFEST, MEASURED, MEMORY_DIR, SLOT_COLS,
+    TRIAL_COLS, AnalysisError, Comparison, Loaded, _experiment_jobs, _jsonable, _mismatched, _ok,
+    _paired_result, _pairs, _read_jsonl, _read_memory, _select_memory, _shared_any, _slot_sums,
+    _status_lines, fit_doc_length, fit_length_detail, fit_line, holm, load_all, run_comparison,
+    sign_flip_p, slot_bootstrap_ci, success_table,
 )
 from memcliff.config import (
-    COMBOS, DEFAULT_TASKS_DIR, REGISTERED_RUN_ID, REPLICATION_DOC_SHIFT, REPLICATION_SEED,
-    REPLICATION_TASKS_DIR, ROTATION_OFF_VAR, SEED,
+    COMBOS, DEFAULT_TASKS_DIR, DEPTHS, GPU_SIZES_GIB, LENGTHS, REGISTERED_RUN_ID,
+    REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS, REPLICATION_TASKS_DIR, REPS,
+    RESERVE_GIB, ROTATION_OFF_VAR, SEED,
 )
 
 PLAN = "docs/posthoc_plan.md"
+BATCH3_PLAN = f"{PLAN}, 3차 사후 탐색 (2026-11-21)"
 PRIMARY, SECONDARY = "primary", "secondary"
 ROTATION_ON, ROTATION_OFF = "on", "off"
 OK, NOT_RUN, ERROR = "ok", "not run", "error"
@@ -89,6 +114,15 @@ LENGTH_COLS = ("run_id", "job", "combo", "kv", "scenario", "length", "k", "n", "
 DISTRACTOR_SCENARIOS = ("S4", "S7")
 # columns of the two sides' trials that run_comparison reads
 PAIR_COLS = ("run_id", "job", *TRIAL_COLS, "correct", "ctx", "reduced_ctx")
+# comparisons_batch3.csv: the batch 1-2 columns, then the task sets a comparison reads
+BATCH3_COMPARISON_COLS = (*COMPARISON_COLS, "task_sets")
+# task folder -> (seed, doc_shift) its manifest must record (config.REPLICATION_SETS, phase ->
+# (folder, seed, doc_shift)); any other folder holds the default task set (neither key)
+REPLICATION_TASK_SETS: dict[str, tuple[int, int]] = {
+    folder: (seed, shift) for folder, seed, shift in REPLICATION_SETS.values()}
+TABLES = {"comparisons": "comparisons.csv", "success_by_length": "success_by_length.csv"}
+BATCH3_TABLES = {"comparisons": "comparisons_batch3.csv",
+                 "success_by_length": "success_by_length_batch3.csv"}
 
 
 @dataclass(frozen=True)
@@ -99,8 +133,9 @@ class Side:
     combo: str
     kv: str                       # e.g. "q4_0-q4_0"
     scenarios: tuple[str, ...]
-    tasks_dir: str                # "tasks" or "tasks_rep2" (the replication task set),
-                                  # relative to the working folder
+    tasks_dir: str                # "tasks" or a replication task set of
+                                  # config.REPLICATION_SETS ("tasks_rep2", ...), relative to
+                                  # the working folder
     rotation: str                 # "on" or "off": attention rotation the side must have run with
 
     def __post_init__(self):
@@ -132,6 +167,48 @@ class PosthocComparison:
         if self.a.scenarios != self.b.scenarios:
             raise ValueError(f"{self.id}: both sides need the same scenarios (pairs by "
                              "scenario, length, depth_idx, rep)")
+
+
+@dataclass(frozen=True)
+class PooledComparison:
+    """One comparison over several task sets: `parts` holds one (A, B) pair of sides per task
+    set (the task folder of both its sides), each read, checked and paired as the (a, b) of a
+    PosthocComparison of its own (`comparisons`); the test's slots are (task set, depth_idx,
+    rep). Every part compares the same combo, KV conditions, scenarios and rotation: only
+    where it ran and its task folder differ."""
+    id: str
+    family: str                   # "primary" (Holm) or "secondary" (described only)
+    parts: tuple[tuple[Side, Side], ...]
+    description: str
+
+    def __post_init__(self):
+        if self.family not in (PRIMARY, SECONDARY):
+            raise ValueError(f"family must be {PRIMARY!r} or {SECONDARY!r}")
+        if len(self.parts) < 2:
+            raise ValueError(f"{self.id}: a pooled comparison needs two or more task sets")
+        what = lambda s: (s.combo, s.kv, s.scenarios, s.rotation)
+        first = tuple(map(what, self.parts[0]))
+        for a, b in self.parts:
+            if a.scenarios != b.scenarios:
+                raise ValueError(f"{self.id}: both sides need the same scenarios (pairs by "
+                                 "scenario, length, depth_idx, rep)")
+            if a.tasks_dir != b.tasks_dir:
+                raise ValueError(f"{self.id}: both sides of a part read one task set")
+            if (what(a), what(b)) != first:
+                raise ValueError(f"{self.id}: every part compares the same combo, KV "
+                                 "conditions, scenarios and rotation")
+        if len(set(self.task_sets)) != len(self.task_sets):
+            raise ValueError(f"{self.id}: one part per task set")
+
+    @property
+    def task_sets(self) -> tuple[str, ...]:
+        return tuple(a.tasks_dir for a, _ in self.parts)
+
+    @property
+    def comparisons(self) -> tuple[PosthocComparison, ...]:
+        """Each part as a comparison of its own, "<id>[<task set>]"."""
+        return tuple(PosthocComparison(f"{self.id}[{a.tasks_dir}]", self.family, a, b,
+                                       self.description) for a, b in self.parts)
 
 
 S1 = ("S1",)
@@ -188,6 +265,53 @@ POSTHOC_COMPARISONS: tuple[PosthocComparison, ...] = (
     PosthocComparison("gemma_q4_rotoff_vs_roton_S1", SECONDARY, _GEMMA_Q4_ROT_OFF,
                       _side(REGISTERED_RUN_ID, 9, "C3", "q4_0-q4_0", S1),
                       "Gemma (C3) S1: q4_0-q4_0 with rotation off vs on (run1)"),
+)
+
+POST3_RUN_ID = "run_post3"          # batch 3: the new models C4 and C5 (phases 17, 18)
+# batch 3: the replication runs, (run-id, phase) per task set; its folder, seed and doc_shift
+# from config.REPLICATION_SETS
+REPLICATION_RUNS: tuple[tuple[str, int], ...] = (("run_rep2", 12), ("run_rep3", 19),
+                                                 ("run_rep4", 20))
+
+
+def _gemma_rep(run_id: str, phase: int, kv: str) -> Side:
+    return _side(run_id, phase, "C3", kv, S1, REPLICATION_SETS[phase][0])
+
+
+def _rep_set(phase: int) -> str:
+    folder, seed, shift = REPLICATION_SETS[phase]
+    return f"{folder}: seed {seed}, doc_shift {shift}"
+
+
+def _model_pair(phase: int, combo: str, scenarios: tuple[str, ...]) -> tuple[Side, Side]:
+    return (_side(POST3_RUN_ID, phase, combo, "q4_0-q4_0", scenarios),
+            _side(POST3_RUN_ID, phase, combo, "f16-f16", scenarios))
+
+
+# docs/posthoc_plan.md, "3차 사후 탐색 (2026-11-21)", "비교 목록": the 7 comparisons, in its
+# order; a Holm family of their own (the 5 primary ones)
+POSTHOC_BATCH3_COMPARISONS: tuple[PosthocComparison | PooledComparison, ...] = (
+    PooledComparison("gemma_q4_vs_f16_S1_rep_pooled", PRIMARY,
+                     tuple((_gemma_rep(run_id, phase, "q4_0-q4_0"),
+                            _gemma_rep(run_id, phase, "f16-f16"))
+                           for run_id, phase in REPLICATION_RUNS),
+                     "Gemma (C3) S1 on the three replication task sets pooled ("
+                     + "; ".join(_rep_set(phase) for _, phase in REPLICATION_RUNS)
+                     + "; slots: task set x depth x rep): q4_0-q4_0 vs f16-f16"),
+    PosthocComparison("gemma4b_q4_vs_f16_S1", PRIMARY, *_model_pair(17, "C4", S1),
+                      "Gemma 3 4B (C4) S1: q4_0-q4_0 vs f16-f16"),
+    PosthocComparison("gemma4b_q4_vs_f16_S7", PRIMARY, *_model_pair(17, "C4", S7),
+                      "Gemma 3 4B (C4) S7 (multi-key): q4_0-q4_0 vs f16-f16"),
+    PosthocComparison("llama3b_q4_vs_f16_S1", PRIMARY, *_model_pair(18, "C5", S1),
+                      "Llama 3.2 3B (C5) S1: q4_0-q4_0 vs f16-f16"),
+    PosthocComparison("llama3b_q4_vs_f16_S7", PRIMARY, *_model_pair(18, "C5", S7),
+                      "Llama 3.2 3B (C5) S7 (multi-key): q4_0-q4_0 vs f16-f16"),
+    *(PosthocComparison(f"gemma_q4_vs_f16_S1_rep{run_id[len('run_rep'):]}", SECONDARY,
+                        _gemma_rep(run_id, phase, "q4_0-q4_0"),
+                        _gemma_rep(run_id, phase, "f16-f16"),
+                        f"Gemma (C3) S1 replication on new tasks ({_rep_set(phase)}): "
+                        "q4_0-q4_0 vs f16-f16")
+      for run_id, phase in REPLICATION_RUNS[1:]),
 )
 
 
@@ -324,19 +448,21 @@ class _Reader:
         return data
 
     def task_set_problem(self, side: Side) -> str | None:
-        """Why the side's task folder holds another task set than it names, or None:
-        REPLICATION_TASKS_DIR needs a manifest with "seed" REPLICATION_SEED and "doc_shift"
-        REPLICATION_DOC_SHIFT (gen-tasks --seed --doc-shift), any other folder one without
-        these keys (the default task set). No manifest: not judged (scoring the side's trials
-        needs it, load_all names it). AnalysisError if it cannot be read."""
+        """Why the side's task folder holds another task set than it names, or None: a
+        folder of config.REPLICATION_SETS (REPLICATION_TASK_SETS; tasks_rep2: REPLICATION_SEED,
+        REPLICATION_DOC_SHIFT) needs a manifest with exactly its "seed" and "doc_shift"
+        (gen-tasks --seed --doc-shift), any other folder one without these keys (the default
+        task set). No manifest: not judged (scoring the side's trials needs it, load_all
+        names it). AnalysisError if it cannot be read."""
         from memcliff.cli import MANIFEST_DOC_SHIFT, MANIFEST_SEED   # its manifest keys
         path = self.base_dir / side.tasks_dir / COMBOS[side.combo].model.id / MANIFEST
         manifest = self.manifest(path)
         if manifest is None:
             return None
         built = {k: manifest[k] for k in (MANIFEST_SEED, MANIFEST_DOC_SHIFT) if k in manifest}
-        needed = ({MANIFEST_SEED: REPLICATION_SEED, MANIFEST_DOC_SHIFT: REPLICATION_DOC_SHIFT}
-                  if side.tasks_dir == REPLICATION_TASKS_DIR else {})
+        replication = REPLICATION_TASK_SETS.get(side.tasks_dir)
+        needed = ({MANIFEST_SEED: replication[0], MANIFEST_DOC_SHIFT: replication[1]}
+                  if replication else {})
         if built == needed:
             return None
 
@@ -422,6 +548,13 @@ def _task_files_differ(reader: _Reader, cmp: PosthocComparison, da: _SideData,
 
 
 def _compare(reader: _Reader, cmp: PosthocComparison) -> dict:
+    return _compare_tested(reader, cmp)[0]
+
+
+def _compare_tested(reader: _Reader,
+                    cmp: PosthocComparison) -> tuple[dict, tuple[pd.DataFrame, Comparison] | None]:
+    """(the row of `cmp`, and when its status is "ok" the trials of both sides and the
+    analysis.Comparison that run_comparison tested on them; else None)."""
     da, db = reader.side(cmp.a), reader.side(cmp.b)
     row = {"id": cmp.id, "family": cmp.family, "description": cmp.description,
            "cond_a": cmp.a.label, "cond_b": cmp.b.label,
@@ -437,13 +570,13 @@ def _compare(reader: _Reader, cmp: PosthocComparison) -> dict:
                 found.setdefault(d.detail, []).append(name)
         if found:
             return {**row, "status": status,
-                    "detail": "; ".join(f"{t} [{', '.join(n)}]" for t, n in found.items())}
+                    "detail": "; ".join(f"{t} [{', '.join(n)}]" for t, n in found.items())}, None
     try:
         problem = _identity_differs(cmp, da, db) or _task_files_differ(reader, cmp, da, db)
     except AnalysisError as e:       # a task manifest that cannot be read
         problem = str(e)
     if problem:
-        return {**row, "status": ERROR, "detail": problem}
+        return {**row, "status": ERROR, "detail": problem}, None
     # one frame of both sides' trials (built from records: the two runs' frames may type a
     # column differently); the conditions name run_id and job, so each side selects its own
     cols = list(PAIR_COLS)
@@ -453,13 +586,97 @@ def _compare(reader: _Reader, cmp: PosthocComparison) -> dict:
     try:
         r = run_comparison(both, test, set(da.oom | db.oom))
     except AnalysisError as e:
-        return {**row, "status": ERROR, "detail": str(e)}
+        return {**row, "status": ERROR, "detail": str(e)}, None
     if not r["n_pairs"]:
         return {**row, "status": ERROR,
                 "detail": f"no pairs: no (scenario, length, depth, rep) has a valid trial on "
                           f"both sides at the same server ctx (dropped at another ctx: "
-                          f"{r['dropped_ctx_mismatch']})"}
-    return {**row, **{k: r[k] for k in TEST_FIELDS}}
+                          f"{r['dropped_ctx_mismatch']})"}, None
+    return {**row, **{k: r[k] for k in TEST_FIELDS}}, (both, test)
+
+
+# fields of a part's row left out of the pooled row's "parts" (they belong to the pooled one)
+_PART_OMIT = ("id", "family", "description", "holm_p", "holm_below_alpha", "source",
+              "exploratory")
+# accounting fields of a pooled comparison: the sum over its parts (None if a part has none)
+_PART_SUMS = ("n_expected", "n_dropped", "dropped_oom", "dropped_ctx_mismatch",
+              "dropped_invalid_or_missing", "n_reduced_ctx_pairs")
+
+
+def _pooled_side(infos: Sequence[dict]) -> dict:
+    """The sides of a pooled comparison's parts as one (each part's own is in "parts"):
+    where they ran, per part; what they compare, shared by every part; the counts summed;
+    the rotation they ran with, one value when the parts agree, else per part."""
+    first = infos[0]
+    rotations = [i["rotation"] for i in infos]
+    return {"run_id": [i["run_id"] for i in infos], "job": [i["job"] for i in infos],
+            "combo": first["combo"], "kv": first["kv"], "scenarios": first["scenarios"],
+            "tasks_dir": [i["tasks_dir"] for i in infos],
+            "rotation_needed": first["rotation_needed"],
+            "rotation": rotations[0] if len(set(rotations)) == 1 else rotations,
+            **{k: sum(i[k] for i in infos) for k in ("n_trials", "n_valid",
+                                                     "n_matched_distractor")},
+            "source": MEASURED}
+
+
+def _compare_pooled(reader: _Reader, cmp: PooledComparison) -> dict:
+    """A comparison pooled over task sets. Each part (task set) is read, checked and paired
+    as a comparison of its own (_compare_tested; "parts"). The pooled status is "error" if a
+    part has one, else "not run" if a part is not run. The test: the pairs of every part; the
+    slots (task set, depth_idx, rep), each slot's value the sum of that set's slot
+    (analysis._slot_sums of the part, the sets in the order of cmp.parts); p = sign_flip_p
+    and the interval slot_bootstrap_ci over those slot sums (75 for 3 sets); b, c, the rates,
+    diff and p_pairs_mcnemar over all pairs (analysis._paired_result); the accounting summed
+    over the parts."""
+    parts, tested = [], []
+    for task_set, part in zip(cmp.task_sets, cmp.comparisons):
+        r, got = _compare_tested(reader, part)
+        parts.append({"task_set": task_set, **{k: v for k, v in r.items() if k not in _PART_OMIT}})
+        tested.append(got)
+    row = {"id": cmp.id, "family": cmp.family, "description": cmp.description,
+           "cond_a": "; ".join(f"{a.label} ({a.tasks_dir})" for a, _ in cmp.parts),
+           "cond_b": "; ".join(f"{b.label} ({b.tasks_dir})" for _, b in cmp.parts),
+           "side_a": _pooled_side([p["side_a"] for p in parts]),
+           "side_b": _pooled_side([p["side_b"] for p in parts]),
+           "status": OK, "detail": None, **dict.fromkeys(TEST_FIELDS)}
+    if cmp.family == PRIMARY:
+        row.update(holm_p=None, holm_below_alpha=None)
+    row.update(source=MEASURED, exploratory=True, task_sets=list(cmp.task_sets),
+               slot_key=["task_set", *SLOT_COLS], parts=parts)
+    for status in (ERROR, NOT_RUN):
+        found = [p for p in parts if p["status"] == status]
+        if found:
+            return {**row, "status": status,
+                    "detail": "; ".join(f"{p['task_set']}: {p['detail']}" for p in found)}
+    d, n, frames = [], [], []
+    for both, test in tested:        # the pairs run_comparison tested (same lengths)
+        m = _pairs(both, test.a, test.b, LENGTHS)[1]
+        slot_d, slot_n = _slot_sums(m, m["correct_a"].astype(int) - m["correct_b"].astype(int))
+        d, n = d + slot_d, n + slot_n
+        frames.append(m[["correct_a", "correct_b"]])
+    res = _paired_result(pd.concat(frames, ignore_index=True))
+    lo, hi = slot_bootstrap_ci(d, n)
+    total = lambda k: None if any(p[k] is None for p in parts) else sum(p[k] for p in parts)
+    return {**row, "paired_by": ["task_set", *parts[0]["paired_by"]],
+            **{k: total(k) for k in _PART_SUMS},
+            "ctx_mismatch_lengths": sorted({x for p in parts for x in p["ctx_mismatch_lengths"]}),
+            "n_pairs": res.n, "n_slots": len(d), "b": res.b, "c": res.c,
+            "rate_a": res.rate_a, "rate_b": res.rate_b, "diff": res.diff,
+            "diff_ci_low": lo, "diff_ci_high": hi, "p": sign_flip_p(d),
+            "p_pairs_mcnemar": res.p}
+
+
+def _compare_batch3(reader: _Reader, cmp: PosthocComparison | PooledComparison) -> dict:
+    """A batch-3 row: a pooled comparison's, or a comparison's (_compare) with its task sets."""
+    if isinstance(cmp, PooledComparison):
+        return _compare_pooled(reader, cmp)
+    return {**_compare(reader, cmp),
+            "task_sets": list(dict.fromkeys((cmp.a.tasks_dir, cmp.b.tasks_dir)))}
+
+
+def _sides(cmp: PosthocComparison | PooledComparison) -> list[Side]:
+    return [s for pair in (cmp.parts if isinstance(cmp, PooledComparison) else [(cmp.a, cmp.b)])
+            for s in pair]
 
 
 # ---------------------------------------------------------------- f16 and rotation
@@ -525,19 +742,86 @@ def f16_rotation_check(results_dir: Path) -> dict:
     return out
 
 
+# ---------------------------------------------------------------- memory curves
+def _fit_rows(run_id: str, points: Sequence) -> tuple[list[dict], list[dict]]:
+    """(fit rows, conditions without a fit) of one run's memory points: the fit block of
+    analysis._memory_sections (fit_line, fit_length_detail, fit_doc_length, the same row
+    fields), for GPU_SIZES_GIB at RESERVE_GIB only, each row led by its run_id."""
+    by_cond: dict[tuple, list] = {}
+    for p in points:
+        by_cond.setdefault((p.combo_id, p.kv), []).append(p)
+    fits, unavailable = [], []
+    for (combo, kv), pts in sorted(by_cond.items()):
+        try:
+            slope, intercept = fit_line(pts)
+            if slope <= 0:
+                raise ValueError(f"memory does not grow with ctx (slope {float(slope):.6f})")
+        except ValueError as e:
+            unavailable.append({"run_id": run_id, "combo": combo, "kv": kv, "reason": str(e)})
+            continue
+        shared = _shared_any(p.shared_gpu for p in _ok(pts))
+        for g in GPU_SIZES_GIB:
+            ctx, extrapolated = fit_length_detail(pts, g, RESERVE_GIB)
+            fits.append({"run_id": run_id, "combo": combo, "kv": kv, "gpu_gib": g,
+                         "reserve_gib": RESERVE_GIB, "ctx": ctx, "doc_length": fit_doc_length(ctx),
+                         "extrapolated": extrapolated, "n_points": len(_ok(pts)),
+                         "slope_mib_per_token": slope, "intercept_mib": intercept,
+                         "shared_gpu": shared, "source": COMPUTED, "exploratory": True})
+    return fits, unavailable
+
+
+def memory_curves(results_dir: Path, run_ids: Sequence[str]) -> dict:
+    """Fit lengths of the memory curves of the post-hoc runs `run_ids`
+    (<results_dir>/<run-id>/memory/<combo>.jsonl for the combos of config.COMBOS; a run
+    without one is not listed): the points of each run under analysis.load_memory_points'
+    rule (a condition with a kv_mismatch memory point or experiment status line in that run
+    is left out, "kv_mismatch"), fitted as the registered analysis fits run1's (_fit_rows).
+    A run whose files cannot be read is listed with status "error"."""
+    runs, fits, unavailable, mismatch = [], [], [], []
+    for run_id in run_ids:
+        run_dir = Path(results_dir) / run_id
+        if not any((run_dir / MEMORY_DIR / f"{combo}.jsonl").is_file() for combo in COMBOS):
+            continue
+        try:       # analysis.load_memory_points, with its report
+            in_status = {u[:2] for u in _mismatched(_status_lines(run_dir,
+                                                                  _experiment_jobs(run_dir)))}
+            points, report = _select_memory([(run_id, _read_memory(run_dir), in_status)])
+        except AnalysisError as e:
+            runs.append({"run_id": run_id, "status": ERROR, "detail": str(e),
+                         "conditions": [], "source": MEASURED})
+            continue
+        run_fits, run_unavailable = _fit_rows(run_id, points)
+        fits += run_fits
+        unavailable += run_unavailable
+        mismatch += report["kv_mismatch"]
+        runs.append({"run_id": run_id, "status": OK, "detail": None,
+                     "conditions": [f"{c} {kv}" for c, kv in sorted({(p.combo_id, p.kv)
+                                                                      for p in points})],
+                     "source": MEASURED})
+    return {"method": "fit lengths as analyze computes run1's (fit_line through the points "
+                      "with status and long_status ok, used = peak_mib - idle_mib; "
+                      "fit_length_detail: the ctx where the line reaches gpu_gib - reserve_gib, "
+                      "rounded down to 1024, clipped to the server maximum, extrapolated when "
+                      "outside the measured ctx range; doc_length = ctx - ctx headroom); "
+                      "descriptive",
+            "run_ids": list(run_ids), "gpu_sizes_gib": GPU_SIZES_GIB, "reserve_gib": RESERVE_GIB,
+            "runs": runs, "fit_lengths": fits, "fit_unavailable": unavailable,
+            "kv_mismatch": mismatch, "source": COMPUTED, "exploratory": True}
+
+
 # ---------------------------------------------------------------- the command
 def _repo() -> dict:
     from memcliff.cli import _repo_state     # this repository's commit, as job_meta records it
     return _repo_state()
 
 
-def _length_table(reader: _Reader, comparisons: Sequence[PosthocComparison]) -> pd.DataFrame:
+def _length_table(reader: _Reader, sides: Sequence[Side]) -> pd.DataFrame:
     """Success rate per length of each side read without problem (analysis.success_table),
     with n_matched_distractor: the trials of that length that answered a distractor value
     (S4 and S7; 0 for the other scenarios)."""
     keys = ["combo", "kv", "scenario", "length"]
     frames = []
-    for side in dict.fromkeys(s for cmp in comparisons for s in (cmp.a, cmp.b)):
+    for side in dict.fromkeys(sides):
         data = reader.side(side)
         if data.status == OK and len(data.df):
             t = success_table(data.df)
@@ -554,21 +838,29 @@ def _length_table(reader: _Reader, comparisons: Sequence[PosthocComparison]) -> 
                              kind="stable").reset_index(drop=True)
 
 
-def _csv_rows(rows: Sequence[dict]) -> pd.DataFrame:
+def _csv_rows(rows: Sequence[dict], cols: Sequence[str] = COMPARISON_COLS) -> pd.DataFrame:
+    """One line per comparison. A pooled comparison's side (_pooled_side) gives its summed
+    counts and its rotation, per task set joined by "/" ("-": not read) where the parts
+    differ; task_sets (batch 3) joined by "+"."""
     flat = []
     for r in rows:
-        d = {k: r.get(k) for k in COMPARISON_COLS}
+        d = {k: r.get(k) for k in cols}
         for x in ("a", "b"):
             side = r[f"side_{x}"]
-            d.update({f"rotation_{x}": side["rotation"], f"n_trials_{x}": side["n_trials"],
+            rotation = side["rotation"]
+            if isinstance(rotation, list):
+                rotation = "/".join(v or "-" for v in rotation)
+            d.update({f"rotation_{x}": rotation, f"n_trials_{x}": side["n_trials"],
                       f"n_valid_{x}": side["n_valid"]})
         if r.get("paired_by"):
             d["paired_by"] = "+".join(r["paired_by"])
         if r.get("ctx_mismatch_lengths") is not None:
             d["ctx_mismatch_lengths"] = " ".join(map(str, r["ctx_mismatch_lengths"]))
+        if "task_sets" in cols:
+            d["task_sets"] = "+".join(r["task_sets"])
         flat.append(d)
     # object columns: counts stay integers next to the empty cells of comparisons not run
-    return pd.DataFrame(flat, columns=list(COMPARISON_COLS), dtype=object)
+    return pd.DataFrame(flat, columns=list(cols), dtype=object)
 
 
 def _interim_reasons(primary: Sequence[dict]) -> list[str]:
@@ -583,23 +875,78 @@ def _interim_reasons(primary: Sequence[dict]) -> list[str]:
     return reasons
 
 
-def analyze_posthoc(results_dir: Path, out_dir: Path,
-                    comparisons: Sequence[PosthocComparison] = POSTHOC_COMPARISONS,
-                    base_dir: Path = Path(".")) -> dict:
-    """Run `comparisons` on the runs under results_dir (task folders relative to base_dir)
-    and write summary.json, comparisons.csv and success_by_length.csv into out_dir. Returns
-    the summary as written."""
-    results_dir, out_dir, base_dir = Path(results_dir), Path(out_dir), Path(base_dir)
-    reader = _Reader(results_dir, base_dir)
-    rows = [_compare(reader, cmp) for cmp in comparisons]
-    # Holm over every primary comparison: one not "ok" counts as p = 1 (the family never
-    # shrinks) and gets no holm_p
+def _holm_family(rows: Sequence[dict]) -> tuple[list[dict], list[str]]:
+    """Holm over every primary comparison of `rows` (one family): one not "ok" counts as
+    p = 1 (the family never shrinks) and gets no holm_p. Returns (the primary rows, the
+    interim reasons)."""
     primary = [r for r in rows if r["family"] == PRIMARY]
     for r, p in zip(primary, holm([r["p"] if r["status"] == OK else 1.0 for r in primary])):
         if r["status"] == OK:
             r["holm_p"], r["holm_below_alpha"] = p, bool(p < ALPHA)
-    interim = _interim_reasons(primary)
-    lengths = _length_table(reader, comparisons)
+    return primary, _interim_reasons(primary)
+
+
+def _holm_block(primary: Sequence[dict]) -> dict:
+    return {"family": PRIMARY, "alpha": ALPHA, "n_tests": len(primary),
+            "ids": [r["id"] for r in primary],
+            "ids_p_one": [r["id"] for r in primary if r["status"] != OK]}
+
+
+def _status_counts(rows: Sequence[dict]) -> dict:
+    return {s: sum(r["status"] == s for r in rows) for s in (OK, NOT_RUN, ERROR)}
+
+
+def _batch3_method() -> dict:
+    sets = "; ".join(f"{folder}: seed {seed}, doc_shift {shift}"
+                     for folder, (seed, shift) in REPLICATION_TASK_SETS.items())
+    return {
+        "family": "a Holm family of its own (holm), apart from batch 1-2",
+        "comparisons": "as batch 1-2 (method): the same pairs, data rules, checks, sign-flip "
+                       "test and slot bootstrap; a comparison of one task set has the 25 slots "
+                       "(depth_idx, rep)",
+        "pooled": "a pooled comparison (task_sets, parts) has one (A, B) pair of sides per task "
+                  "set; each part is read, checked (rotation, kv_mismatch, task set, "
+                  "llama-server/build/model, task files) and paired as a comparison of its own "
+                  "(parts: with its own 25-slot test, descriptive); pairs never cross task "
+                  "sets. Its slots are (task set, depth_idx, rep) (slot_key; 3 sets: 75), a "
+                  "slot's value the sum of the paired differences of that set's slot; p = exact "
+                  "two-sided sign-flip test over these slot sums, diff_ci = slot bootstrap 95 % "
+                  "percentile interval over them in (task set, depth_idx, rep) order "
+                  "(bootstrap_reps resamples, seed bootstrap_seed); b, c, rates, diff and "
+                  "p_pairs_mcnemar over all pairs; n_expected and the dropped counts summed over "
+                  "the parts. Status error if a part has an error, else not run if a part is "
+                  "not run",
+        "holm": "over every primary comparison of batch 3 (holm.ids, n_tests of them); one "
+                "whose status is not ok counts as p = 1 (holm.ids_p_one) and has no holm_p, so "
+                "the family never shrinks; secondary comparisons are not corrected",
+        "interim": "true while a primary comparison of batch 3 is not ok or has fewer pairs "
+                   "than the design (n_pairs < n_expected): interim_reasons",
+        "task_set": f"a side reading a replication task folder ({sets}) needs its manifest to "
+                    "have that seed and doc_shift, any other side a manifest without those keys",
+    }
+
+
+def analyze_posthoc(results_dir: Path, out_dir: Path,
+                    comparisons: Sequence[PosthocComparison] = POSTHOC_COMPARISONS,
+                    base_dir: Path = Path("."),
+                    batch3: Sequence[PosthocComparison | PooledComparison]
+                    = POSTHOC_BATCH3_COMPARISONS) -> dict:
+    """Run `comparisons` (batches 1-2) and `batch3` (its own Holm family) on the runs under
+    results_dir (task folders relative to base_dir), and fit the memory curves of the
+    post-hoc runs they read (memory_curves; every run but run1); write summary.json,
+    comparisons.csv and success_by_length.csv (batches 1-2), comparisons_batch3.csv and
+    success_by_length_batch3.csv into out_dir. Returns the summary as written."""
+    results_dir, out_dir, base_dir = Path(results_dir), Path(out_dir), Path(base_dir)
+    reader = _Reader(results_dir, base_dir)
+    rows = [_compare(reader, cmp) for cmp in comparisons]
+    primary, interim = _holm_family(rows)
+    lengths = _length_table(reader, [s for cmp in comparisons for s in (cmp.a, cmp.b)])
+    rows3 = [_compare_batch3(reader, cmp) for cmp in batch3]
+    primary3, interim3 = _holm_family(rows3)
+    lengths3 = _length_table(reader, [s for cmp in batch3 for s in _sides(cmp)])
+    run_ids = [r for r in dict.fromkeys(s.run_id for cmp in (*comparisons, *batch3)
+                                        for s in _sides(cmp))
+               if r != REGISTERED_RUN_ID]
     summary = _jsonable({
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "repo": _repo(),
@@ -638,27 +985,44 @@ def analyze_posthoc(results_dir: Path, out_dir: Path,
                                     "distractor value (S4, S7; 0 for other scenarios); "
                                     "descriptive, not tested"},
         "parameters": {"alpha": ALPHA, "bootstrap_reps": BOOTSTRAP_REPS, "bootstrap_seed": SEED},
-        "holm": {"family": PRIMARY, "alpha": ALPHA, "n_tests": len(primary),
-                 "ids": [r["id"] for r in primary],
-                 "ids_p_one": [r["id"] for r in primary if r["status"] != OK]},
+        "holm": _holm_block(primary),
         "interim": bool(interim),
         "interim_reasons": interim,
-        "status_counts": {s: sum(r["status"] == s for r in rows) for s in (OK, NOT_RUN, ERROR)},
+        "status_counts": _status_counts(rows),
         "comparisons": rows,
         "f16_rotation_check": f16_rotation_check(results_dir),
-        "tables": {"comparisons": "comparisons.csv", "success_by_length": "success_by_length.csv"},
+        "tables": dict(TABLES),
+        # added for batch 3 (the keys above are those of batches 1-2, unchanged)
+        "batch3": {
+            "plan": BATCH3_PLAN,
+            "exploratory": True,
+            "method": _batch3_method(),
+            "holm": _holm_block(primary3),
+            "interim": bool(interim3),
+            "interim_reasons": interim3,
+            "status_counts": _status_counts(rows3),
+            "comparisons": rows3,
+            "tables": dict(BATCH3_TABLES),
+        },
+        "memory_curves": memory_curves(results_dir, run_ids),
     })
     out_dir.mkdir(parents=True, exist_ok=True)
-    _csv_rows(summary["comparisons"]).to_csv(out_dir / "comparisons.csv", index=False)
-    lengths.to_csv(out_dir / "success_by_length.csv", index=False)
+    _csv_rows(summary["comparisons"]).to_csv(out_dir / TABLES["comparisons"], index=False)
+    lengths.to_csv(out_dir / TABLES["success_by_length"], index=False)
+    _csv_rows(summary["batch3"]["comparisons"], BATCH3_COMPARISON_COLS).to_csv(
+        out_dir / BATCH3_TABLES["comparisons"], index=False)
+    lengths3.to_csv(out_dir / BATCH3_TABLES["success_by_length"], index=False)
     (out_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
     return summary
 
 
 def has_errors(summary: Mapping) -> bool:
-    """A comparison or the f16 rotation check has status "error" ("not run" is none)."""
-    return (any(r["status"] == ERROR for r in summary["comparisons"])
+    """A comparison (batches 1-2 or 3), the f16 rotation check or the reading of a post-hoc
+    memory curve has status "error" ("not run" is none)."""
+    batch3 = (summary.get("batch3") or {}).get("comparisons") or []
+    memory = (summary.get("memory_curves") or {}).get("runs") or []
+    return (any(r["status"] == ERROR for r in [*summary["comparisons"], *batch3, *memory])
             or summary["f16_rotation_check"]["status"] == ERROR)
 
 
@@ -666,27 +1030,61 @@ def _num(value, spec: str) -> str:
     return "-" if value is None else format(value, spec)
 
 
+def _comparison_line(r: Mapping) -> str:
+    """ID, status, difference with its interval, p, Holm p; pairs and counts when "ok" (a
+    pooled comparison: also its task sets and slots), else the detail and trial counts."""
+    holm_p = (_num(r["holm_p"], ".3g") if r["family"] == PRIMARY
+              else "- (secondary, not corrected)")
+    line = (f"  {r['id']}: {r['status']}, diff {_num(r['diff'], '+.3f')} "
+            f"[{_num(r['diff_ci_low'], '+.3f')}, {_num(r['diff_ci_high'], '+.3f')}], "
+            f"p {_num(r['p'], '.3g')}, Holm p {holm_p}")
+    if r["status"] == OK:
+        line += (f"; pairs {r['n_pairs']}/{r['n_expected']}, b {r['b']} c {r['c']}, rate A "
+                 f"{_num(r['rate_a'], '.3f')} B {_num(r['rate_b'], '.3f')}")
+        if r.get("parts"):
+            line += f"; pooled over {'+'.join(r['task_sets'])}, {r['n_slots']} slots"
+    else:
+        line += (f"; {r['detail']} (trials A {r['side_a']['n_trials']}, B "
+                 f"{r['side_b']['n_trials']})")
+    return line
+
+
+def _memory_lines(memory: Mapping) -> list[str]:
+    if not memory["runs"]:
+        return [f"post-hoc memory curves: none ({MEMORY_DIR}/<combo>.jsonl under "
+                f"{', '.join(memory['run_ids'])})"]
+    lines = [f"fit lengths of the post-hoc memory curves (computed as analyze does for run1, "
+             f"descriptive: document tokens that fit with {memory['reserve_gib']} GiB reserve; "
+             "outside the measured ctx range: 외삽 / extrapolated):"]
+    fits: dict[tuple, list[dict]] = {}
+    for f in memory["fit_lengths"]:
+        fits.setdefault((f["run_id"], f["combo"], f["kv"]), []).append(f)
+    for run in memory["runs"]:
+        if run["status"] != OK:
+            lines.append(f"  {run['run_id']}: {run['status']}: {run['detail']}")
+            continue
+        for (run_id, combo, kv), rows in fits.items():
+            if run_id == run["run_id"]:
+                lines.append(f"  {run_id} {combo} {kv}: " + ", ".join(
+                    f"{f['gpu_gib']} GiB {f['doc_length']}"
+                    + (" (외삽 / extrapolated)" if f["extrapolated"] else "") for f in rows))
+        lines += [f"  {u['run_id']} {u['combo']} {u['kv']}: no fit ({u['reason']})"
+                  for u in memory["fit_unavailable"] if u["run_id"] == run["run_id"]]
+        lines += [f"  {m['run_id']} {m['combo']} {m['kv']}: left out (kv_mismatch)"
+                  for m in memory["kv_mismatch"] if m["run_id"] == run["run_id"]]
+    return lines
+
+
 def report_lines(summary: Mapping, out_dir: Path) -> list[str]:
     """What analyze-posthoc prints: one line per comparison (ID, status, difference with its
     interval, p, Holm p), an "interim:" line while the results are interim, then the f16
-    rotation check and the files written."""
+    rotation check; batch 3 the same way under its own heading (its interim line "batch 3
+    interim:"); the fit lengths of the post-hoc memory curves; the files written."""
     n_primary = summary["holm"]["n_tests"]
     lines = [f"post-hoc comparisons ({PLAN}; exploratory): diff = A - B with the slot bootstrap "
              f"95 % interval, p = exact sign-flip test over the 25 slots, Holm over the "
              f"{n_primary} primary comparisons (one not ok counts as p = 1; alpha {ALPHA})"]
-    for r in summary["comparisons"]:
-        holm_p = (_num(r["holm_p"], ".3g") if r["family"] == PRIMARY
-                  else "- (secondary, not corrected)")
-        line = (f"  {r['id']}: {r['status']}, diff {_num(r['diff'], '+.3f')} "
-                f"[{_num(r['diff_ci_low'], '+.3f')}, {_num(r['diff_ci_high'], '+.3f')}], "
-                f"p {_num(r['p'], '.3g')}, Holm p {holm_p}")
-        if r["status"] == OK:
-            line += (f"; pairs {r['n_pairs']}/{r['n_expected']}, b {r['b']} c {r['c']}, rate A "
-                     f"{_num(r['rate_a'], '.3f')} B {_num(r['rate_b'], '.3f')}")
-        else:
-            line += (f"; {r['detail']} (trials A {r['side_a']['n_trials']}, B "
-                     f"{r['side_b']['n_trials']})")
-        lines.append(line)
+    lines += [_comparison_line(r) for r in summary["comparisons"]]
     if summary["interim"]:
         reasons = summary["interim_reasons"]
         lines.append(f"interim: {len(reasons)} of {n_primary} primary comparisons not ok or "
@@ -699,6 +1097,27 @@ def report_lines(summary: Mapping, out_dir: Path) -> list[str]:
         lines.append(f"{head}: {f16['n_same']} of {f16['n_compared']} outputs identical")
     else:
         lines.append(f"{head}: {f16['status']}: {f16['detail']}")
-    lines.append(f"wrote {Path(out_dir) / 'summary.json'}, comparisons.csv, "
-                 "success_by_length.csv")
+    written = [TABLES["comparisons"], TABLES["success_by_length"]]
+    batch3 = summary.get("batch3")
+    if batch3 is not None:
+        n3 = batch3["holm"]["n_tests"]
+        slots = len(DEPTHS) * REPS
+        n_sets = max((len(r["task_sets"]) for r in batch3["comparisons"] if r.get("parts")),
+                     default=0)
+        pooled = (f" (pooled over {n_sets} task sets: task set x depth x rep, {n_sets * slots} "
+                  "slots)" if n_sets else "")
+        lines.append(f"post-hoc batch 3 ({BATCH3_PLAN}; exploratory, its own Holm family): "
+                     f"diff = A - B with the slot bootstrap 95 % interval, p = exact sign-flip "
+                     f"test over the {slots} slots{pooled}, Holm over the {n3} primary "
+                     f"comparisons of batch 3 (one not ok counts as p = 1; alpha {ALPHA})")
+        lines += [_comparison_line(r) for r in batch3["comparisons"]]
+        if batch3["interim"]:
+            reasons = batch3["interim_reasons"]
+            lines.append(f"batch 3 interim: {len(reasons)} of {n3} primary comparisons not ok "
+                         f"or short of pairs ({'; '.join(reasons)}); every batch-3 Holm p may "
+                         "change once they are complete")
+        written += [BATCH3_TABLES["comparisons"], BATCH3_TABLES["success_by_length"]]
+    if summary.get("memory_curves") is not None:
+        lines += _memory_lines(summary["memory_curves"])
+    lines.append(f"wrote {Path(out_dir) / 'summary.json'}, {', '.join(written)}")
     return lines

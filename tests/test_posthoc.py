@@ -5,26 +5,30 @@ import csv
 import json
 import re
 import shlex
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
 
 from memcliff import cli, posthoc
-from memcliff.analysis import AnalysisError, holm, sign_flip_p, slot_bootstrap_ci
+from memcliff.analysis import (
+    AnalysisError, _memory_sections, holm, mcnemar_exact, sign_flip_p, slot_bootstrap_ci,
+)
 from memcliff.cli import main
 from memcliff.config import (
     COMBOS, DEFAULT_TASKS_DIR, DEPTHS, LENGTHS, PHASES, POSTHOC_BATCH12_PHASES, POSTHOC_PHASES,
     REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS, REPLICATION_TASKS_DIR, REPS, SEED,
     Scenario, trial_key,
 )
+from memcliff.memory import MemPoint
 from memcliff.posthoc import (
-    ERROR, NOT_RUN, OK, POSTHOC_COMPARISONS, PosthocComparison, Side, analyze_posthoc,
-    f16_rotation_check, rotation_of,
+    ERROR, NOT_RUN, OK, POSTHOC_BATCH3_COMPARISONS, POSTHOC_COMPARISONS, PooledComparison,
+    PosthocComparison, Side, analyze_posthoc, f16_rotation_check, rotation_of,
 )
 from memcliff.tasks import Task, task_key, write_tasks
 
 ROOT = Path(__file__).resolve().parent.parent
-MODEL = {combo: COMBOS[combo].model.id for combo in ("C1", "C3")}
+MODEL = {combo: COMBOS[combo].model.id for combo in ("C1", "C3", "C4", "C5")}
 ANSWERS = {"S1": "smoked paprika", "S2": "4817305", "S3": "0123456789abcdef0123456789abcdef"}
 WRONG = {"S1": "I don't know.", "S2": "1234567", "S3": "fedcba9876543210fedcba9876543210"}
 CELLS = [(n, d, r) for n in LENGTHS for d in range(len(DEPTHS)) for r in range(REPS)]
@@ -97,9 +101,9 @@ def _plan_side(text: str) -> Side:
     m = re.fullmatch(r"(\w+) 단계(\d+) (C\d) (\S+) (\S+)(?: \((.+)\))?", text.strip())
     assert m, text
     run_id, phase, combo, kv, scenarios, note = m.groups()
-    assert note in (None, "회전 끔", "tasks_rep2"), note
+    assert note in (None, "회전 끔") or re.fullmatch(r"tasks_rep\d", note), note
     return Side(run_id, f"phase{phase}", combo, kv, tuple(scenarios.split("+")),
-                "tasks_rep2" if note == "tasks_rep2" else "tasks",
+                note if note and note.startswith("tasks_rep") else "tasks",
                 "off" if note == "회전 끔" else "on")
 
 
@@ -161,6 +165,62 @@ def test_batch_3_plan_matches_config():
                    ("llama3b_q4_vs_f16_S7", "주"), ("gemma_q4_vs_f16_S1_rep3", "보조"),
                    ("gemma_q4_vs_f16_S1_rep4", "보조")]
     assert not {i for i, _ in ids} & {c.id for c in POSTHOC_COMPARISONS}
+
+
+def test_batch_3_comparisons_are_the_plan_table():
+    rows = [[c.strip() for c in line.strip("|").split("|")]
+            for line in _batch_3_part("비교 목록").splitlines() if line.startswith("| `")]
+    family = {"주": "primary", "보조": "secondary"}
+    expected = []
+    for cid, fam, a, b in rows:
+        sides_a, sides_b = ([_plan_side(x) for x in cell.split("; ")] for cell in (a, b))
+        expected.append((cid.strip("`"), family[fam],
+                         tuple(zip(sides_a, sides_b)) if len(sides_a) > 1 else
+                         (sides_a[0], sides_b[0])))
+    got = [(c.id, c.family, c.parts if isinstance(c, PooledComparison) else (c.a, c.b))
+           for c in POSTHOC_BATCH3_COMPARISONS]
+    assert got == expected and len(got) == 7
+    assert [c.family for c in POSTHOC_BATCH3_COMPARISONS].count("primary") == 5
+    pooled = POSTHOC_BATCH3_COMPARISONS[0]
+    assert isinstance(pooled, PooledComparison)
+    assert pooled.task_sets == ("tasks_rep2", "tasks_rep3", "tasks_rep4")
+    # every side names its phase as config.PHASES defines it, on the task folder that phase
+    # runs on (config.REPLICATION_SETS, else the default), rotation on
+    phases = {f"phase{p.number}": p for p in PHASES}
+    for c in POSTHOC_BATCH3_COMPARISONS:
+        for side in posthoc._sides(c):
+            ph = phases[side.job]
+            assert ph.number in (12, 17, 18, 19, 20)       # tasks_rep2 (batch 1) and batch 3
+            assert side.combo == ph.combo_id and side.kv in {kv.label for kv in ph.kvs}
+            assert set(side.scenarios) <= {sc.value for sc in ph.scenarios}
+            assert side.tasks_dir == REPLICATION_SETS.get(ph.number, (DEFAULT_TASKS_DIR,))[0]
+            assert side.rotation == "on"
+
+
+def test_replication_task_sets_follow_config():
+    assert posthoc.REPLICATION_TASK_SETS == {
+        "tasks_rep2": (20261209, 1), "tasks_rep3": (20261210, 2), "tasks_rep4": (20261211, 3)}
+    assert posthoc.REPLICATION_TASK_SETS[REPLICATION_TASKS_DIR] == (REPLICATION_SEED,
+                                                                    REPLICATION_DOC_SHIFT)
+
+
+def test_pooled_comparison_rejects_bad_parts():
+    def side(tasks_dir, kv=Q4, run_id="run_rep2", combo="C3"):
+        return Side(run_id, "phase12", combo, kv, ("S1",), tasks_dir, "on")
+    ok = ((side("tasks_rep2"), side("tasks_rep2", F16)),
+          (side("tasks_rep3"), side("tasks_rep3", F16)))
+    assert PooledComparison("x", "primary", ok, "").task_sets == ("tasks_rep2", "tasks_rep3")
+    assert [c.id for c in PooledComparison("x", "primary", ok, "").comparisons] == [
+        "x[tasks_rep2]", "x[tasks_rep3]"]
+    for parts in (ok[:1],                                              # one task set
+                  (ok[0], (side("tasks_rep3"), side("tasks_rep4", F16))),   # A and B differ
+                  (ok[0], (side("tasks_rep3"), side("tasks_rep3", Q8))),    # another condition
+                  (ok[0], (side("tasks_rep3", combo="C1"), side("tasks_rep3", F16, combo="C1"))),
+                  (ok[0], ok[0])):                                     # one set twice
+        with pytest.raises(ValueError):
+            PooledComparison("x", "primary", parts, "")
+    with pytest.raises(ValueError):
+        PooledComparison("x", "tertiary", ok, "")
 
 
 def test_side_and_comparison_reject_bad_values():
@@ -333,6 +393,376 @@ def test_task_set_of_each_side_is_checked(world, tmp_path):
     assert (f"task set mismatch: {default} was built with seed 20261209, doc_shift 1, "
             "run_post/phase10 C3 q8_0-q8_0 needs the default task set in tasks [A]"
             in r["detail"])
+
+
+# ---------------------------------------------------------------- batch 3
+def rep_keys(folder: str) -> dict:
+    """The manifest keys of a replication task folder (config.REPLICATION_SETS)."""
+    seed, shift = posthoc.REPLICATION_TASK_SETS[folder]
+    return {"seed": seed, "doc_shift": shift}
+
+
+REP_RUNS = {"tasks_rep2": ("run_rep2", "phase12"), "tasks_rep3": ("run_rep3", "phase19"),
+            "tasks_rep4": ("run_rep4", "phase20")}
+
+
+def write_rep_sets(base: Path) -> dict[str, dict]:
+    """tasks_rep2, tasks_rep3, tasks_rep4 under base, each its own documents and manifest keys:
+    folder -> files."""
+    return {folder: write_task_set(base / folder, prompt=f"document of {folder}",
+                                   manifest_keys=rep_keys(folder)) for folder in REP_RUNS}
+
+
+def write_rep_job(results: Path, folder: str, files: dict, q4_wrong, f16_wrong) -> None:
+    run_id, job = REP_RUNS[folder]
+    write_job(results / run_id / job, grid("C3", F16, ["S1"], wrong=f16_wrong)
+              + grid("C3", Q4, ["S1"], wrong=q4_wrong), files)
+
+
+def slot_sums(wrong_a, wrong_b) -> list[int]:
+    """The 25 slot sums (slot order depth_idx, rep) of correct_a - correct_b over the lengths
+    of one S1 comparison whose sides are wrong where wrong_a / wrong_b say."""
+    return [sum(int(not wrong_a("S1", n, d, r)) - int(not wrong_b("S1", n, d, r))
+                for n in LENGTHS) for d in range(len(DEPTHS)) for r in range(REPS)]
+
+
+NEVER = lambda sc, n, d, r: False
+# per task set: (q4 wrong, f16 wrong)
+REP_WRONG = {
+    "tasks_rep2": (lambda sc, n, d, r: n >= 65536 and d == 0, NEVER),             # b 0 c 15
+    "tasks_rep3": (lambda sc, n, d, r: n == 2048 and r == 1,                        # b 1 c 5
+                   lambda sc, n, d, r: n == 4096 and d == 4 and r == 0),
+    "tasks_rep4": (NEVER, lambda sc, n, d, r: n == LENGTHS[-1] and d == 2),          # b 5 c 0
+}
+
+
+def test_task_set_check_knows_every_replication_set(world, tmp_path):
+    results, files = world
+    sets = write_rep_sets(tmp_path)
+    for folder in ("tasks_rep3", "tasks_rep4"):
+        write_rep_job(results, folder, sets[folder], NEVER, NEVER)
+    rows = BY_ID(run(tmp_path)["batch3"])
+    assert rows["gemma_q4_vs_f16_S1_rep3"]["status"] == OK
+    assert rows["gemma_q4_vs_f16_S1_rep4"]["status"] == OK
+    # tasks_rep3 built with the tasks_rep2 seed and doc_shift: its own are needed
+    manifest = tmp_path / "tasks_rep3" / MODEL["C3"] / "manifest.json"
+    manifest.write_text(json.dumps({**sets["tasks_rep3"][MODEL["C3"]], **rep_keys("tasks_rep2")}))
+    r = BY_ID(run(tmp_path)["batch3"])["gemma_q4_vs_f16_S1_rep3"]
+    assert r["status"] == ERROR
+    assert (f"task set mismatch: {manifest} was built with seed 20261209, doc_shift 1, "
+            "run_rep3/phase19 C3 q4_0-q4_0 needs seed 20261210, doc_shift 2 in tasks_rep3 [A]"
+            in r["detail"])
+    # ... or as the default task set (neither key)
+    manifest.write_text(json.dumps(sets["tasks_rep3"][MODEL["C3"]]))
+    r = BY_ID(run(tmp_path)["batch3"])["gemma_q4_vs_f16_S1_rep3"]
+    assert r["status"] == ERROR and "was built with the default task set" in r["detail"]
+    # the default folder must not hold tasks_rep4's set
+    write_job(results / "run1" / "phase9", grid("C3", F16, ["S1"]), files)
+    write_job(results / "run_post" / "phase10", grid("C3", Q8, ["S1"]), files)
+    default = tmp_path / "tasks" / MODEL["C3"] / "manifest.json"
+    default.write_text(json.dumps({**files[MODEL["C3"]], **rep_keys("tasks_rep4")}))
+    r = BY_ID(run(tmp_path))["gemma_q8_vs_f16_S1"]
+    assert r["status"] == ERROR and ("was built with seed 20261211, doc_shift 3, "
+                                     "run_post/phase10 C3 q8_0-q8_0 needs the default task set"
+                                     in r["detail"])
+
+
+def test_pooled_comparison_sums_the_slots_of_each_set(world, tmp_path):
+    results, _ = world
+    sets = write_rep_sets(tmp_path)
+    for folder, (q4_wrong, f16_wrong) in REP_WRONG.items():
+        write_rep_job(results, folder, sets[folder], q4_wrong, f16_wrong)
+    s = run(tmp_path)
+    rows = BY_ID(s["batch3"])
+    r = rows["gemma_q4_vs_f16_S1_rep_pooled"]
+    assert (r["status"], r["detail"]) == (OK, None)
+    # 75 slots: each set's 25 slot sums, the sets in the plan's order
+    per_set = {folder: slot_sums(*REP_WRONG[folder]) for folder in REP_RUNS}
+    d = [x for folder in REP_RUNS for x in per_set[folder]]
+    assert len(d) == 75 and r["n_slots"] == 75
+    assert r["p"] == pytest.approx(sign_flip_p(d))
+    assert (r["diff_ci_low"], r["diff_ci_high"]) == pytest.approx(slot_bootstrap_ci(d, [8] * 75))
+    # not the 25 slots of the three sets added up
+    merged = [sum(per_set[f][i] for f in REP_RUNS) for i in range(25)]
+    assert r["p"] != pytest.approx(sign_flip_p(merged))
+    assert (r["n_pairs"], r["n_expected"], r["b"], r["c"]) == (600, 600, 6, 20)
+    assert (r["rate_a"], r["rate_b"], r["diff"]) == pytest.approx((580 / 600, 594 / 600,
+                                                                  -14 / 600))
+    assert r["p_pairs_mcnemar"] == pytest.approx(mcnemar_exact(6, 20))
+    assert r["paired_by"] == ["task_set", "length", "depth_idx", "rep"]
+    assert r["slot_key"] == ["task_set", "depth_idx", "rep"]
+    assert r["task_sets"] == ["tasks_rep2", "tasks_rep3", "tasks_rep4"]
+    assert (r["n_dropped"], r["dropped_ctx_mismatch"], r["ctx_mismatch_lengths"]) == (0, 0, [])
+    # each part is a comparison of its own: the same as the one-set comparisons
+    parts = {p["task_set"]: p for p in r["parts"]}
+    assert list(parts) == ["tasks_rep2", "tasks_rep3", "tasks_rep4"]
+    for folder, one in (("tasks_rep2", BY_ID(s)["gemma_q4_vs_f16_S1_rep2"]),
+                        ("tasks_rep3", rows["gemma_q4_vs_f16_S1_rep3"]),
+                        ("tasks_rep4", rows["gemma_q4_vs_f16_S1_rep4"])):
+        assert one["status"] == parts[folder]["status"] == OK
+        assert parts[folder]["p"] == one["p"] == pytest.approx(sign_flip_p(per_set[folder]))
+        assert (parts[folder]["b"], parts[folder]["c"], parts[folder]["n_pairs"]) == (
+            one["b"], one["c"], 200)
+        assert parts[folder]["side_a"] == one["side_a"]
+    assert sum(p["b"] for p in parts.values()) == r["b"]
+    assert r["side_a"]["n_trials"] == 600 and r["side_a"]["run_id"] == [
+        "run_rep2", "run_rep3", "run_rep4"]
+    assert r["side_a"]["rotation"] == "on" and r["side_b"]["tasks_dir"] == list(REP_RUNS)
+    # batch 3 Holm: the pooled one and 4 not run (p = 1); the secondary ones not corrected
+    assert s["batch3"]["holm"]["ids"] == [
+        "gemma_q4_vs_f16_S1_rep_pooled", "gemma4b_q4_vs_f16_S1", "gemma4b_q4_vs_f16_S7",
+        "llama3b_q4_vs_f16_S1", "llama3b_q4_vs_f16_S7"]
+    assert r["holm_p"] == pytest.approx(min(1.0, 5 * r["p"]))
+    assert "holm_p" not in rows["gemma_q4_vs_f16_S1_rep3"]
+    # the tables of batch 3
+    out = tmp_path / "out"
+    with open(out / "comparisons_batch3.csv") as f:
+        csv_rows = {row["id"]: row for row in csv.DictReader(f)}
+    assert list(csv_rows) == [c.id for c in POSTHOC_BATCH3_COMPARISONS]
+    pooled = csv_rows["gemma_q4_vs_f16_S1_rep_pooled"]
+    assert (pooled["task_sets"], pooled["n_trials_a"], pooled["rotation_a"], pooled["n_slots"],
+            pooled["b"], pooled["paired_by"]) == (
+        "tasks_rep2+tasks_rep3+tasks_rep4", "600", "on", "75", "6",
+        "task_set+length+depth_idx+rep")
+    assert csv_rows["gemma4b_q4_vs_f16_S1"]["task_sets"] == "tasks"
+    with open(out / "success_by_length_batch3.csv") as f:
+        lengths = list(csv.DictReader(f))
+    assert {(x["run_id"], x["job"]) for x in lengths} == set(REP_RUNS.values())
+    assert len(lengths) == 3 * 2 * len(LENGTHS)
+    # the console: batch 3 under its own heading
+    lines = posthoc.report_lines(s, out)
+    pooled_line = next(x for x in lines if x.startswith("  gemma_q4_vs_f16_S1_rep_pooled: "))
+    assert pooled_line.startswith("  gemma_q4_vs_f16_S1_rep_pooled: ok, diff -0.023 [")
+    assert pooled_line.endswith("; pooled over tasks_rep2+tasks_rep3+tasks_rep4, 75 slots")
+    assert "pairs 600/600, b 6 c 20" in pooled_line
+
+
+def test_pooled_comparison_not_run_while_a_set_is_missing(world, tmp_path):
+    results, _ = world
+    sets = write_rep_sets(tmp_path)
+    for folder in ("tasks_rep2", "tasks_rep3"):
+        write_rep_job(results, folder, sets[folder], *REP_WRONG[folder])
+    s = run(tmp_path)
+    r = BY_ID(s["batch3"])["gemma_q4_vs_f16_S1_rep_pooled"]
+    assert (r["status"], r["detail"]) == (NOT_RUN, "tasks_rep4: run_rep4/phase20 not found "
+                                                   "[A, B]")
+    assert r["p"] is None and r["holm_p"] is None and r["n_slots"] is None
+    assert [p["status"] for p in r["parts"]] == [OK, OK, NOT_RUN]
+    assert (r["side_a"]["n_trials"], r["side_b"]["n_valid"]) == (400, 400)
+    assert s["batch3"]["holm"]["ids_p_one"] == s["batch3"]["holm"]["ids"]
+    assert s["batch3"]["interim"] is True
+    assert s["batch3"]["interim_reasons"][0] == "gemma_q4_vs_f16_S1_rep_pooled not run"
+    assert not posthoc.has_errors(s)
+    with open(tmp_path / "out" / "comparisons_batch3.csv") as f:
+        row = next(csv.DictReader(f))
+    assert (row["status"], row["n_trials_a"], row["rotation_a"]) == (NOT_RUN, "400", "on/on/-")
+    # an error in a part outranks a part not run
+    manifest = tmp_path / "tasks_rep3" / MODEL["C3"] / "manifest.json"
+    manifest.write_text(json.dumps(sets["tasks_rep3"][MODEL["C3"]]))
+    s = run(tmp_path)
+    r = BY_ID(s["batch3"])["gemma_q4_vs_f16_S1_rep_pooled"]
+    assert r["status"] == ERROR and r["detail"].startswith("tasks_rep3: task set mismatch: ")
+    assert posthoc.has_errors(s)
+    # all three sets, one short of 5 pairs: ok, interim
+    manifest.write_text(json.dumps({**sets["tasks_rep3"][MODEL["C3"]], **rep_keys("tasks_rep3")}))
+    write_rep_job(results, "tasks_rep4", sets["tasks_rep4"], *REP_WRONG["tasks_rep4"])
+    answers = results / "run_rep4" / "phase20" / f"answers_C3_{Q4}.jsonl"
+    answers.write_text("\n".join(answers.read_text().splitlines()[5:]) + "\n")
+    s = run(tmp_path)
+    r = BY_ID(s["batch3"])["gemma_q4_vs_f16_S1_rep_pooled"]
+    assert r["status"] == OK and (r["n_pairs"], r["n_expected"]) == (595, 600)
+    assert r["n_slots"] == 75 and r["dropped_invalid_or_missing"] == 5
+    assert "gemma_q4_vs_f16_S1_rep_pooled pairs 595/600" in s["batch3"]["interim_reasons"]
+
+
+def write_model_tasks(tasks_dir: Path, combo: str, scenarios=("S1", "S7")) -> dict:
+    """Default-set task files of a batch-3 model (C4, C5): model -> files."""
+    model = MODEL[combo]
+    manifest = {}
+    for sc in scenarios:
+        answer, distractors = (S7_ANSWER, S7_DISTRACTORS) if sc == "S7" else (ANSWERS[sc], ())
+        tasks = [Task(task_key(model, Scenario(sc), n, d, r), model, Scenario(sc), n, d, r,
+                      "prompt", n, answer, distractors) for n, d, r in CELLS]
+        manifest[f"{sc}.jsonl"] = write_tasks(tasks, tasks_dir / model / f"{sc}.jsonl")
+    (tasks_dir / model / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
+    return {model: manifest}
+
+
+def test_batch_3_holm_is_a_family_of_its_own(world, tmp_path):
+    results, files = world
+    sets = write_rep_sets(tmp_path)
+    for folder, (q4_wrong, f16_wrong) in REP_WRONG.items():
+        write_rep_job(results, folder, sets[folder], q4_wrong, f16_wrong)
+    c4 = write_model_tasks(tmp_path / "tasks", "C4", ("S1",))
+    write_job(results / "run_post3" / "phase17",
+              grid("C4", F16, ["S1"])
+              + grid("C4", Q4, ["S1"], wrong=lambda sc, n, d, r: n >= 32768 and d < 2), c4)
+    s = run(tmp_path)
+    rows3 = BY_ID(s["batch3"])
+    ids3 = s["batch3"]["holm"]["ids"]
+    assert s["batch3"]["holm"]["n_tests"] == 5
+    assert s["batch3"]["holm"]["ids_p_one"] == ids3[2:]
+    expected = holm([rows3[i]["p"] for i in ids3[:2]] + [1.0] * 3)
+    assert [rows3[i]["holm_p"] for i in ids3[:2]] == pytest.approx(expected[:2])
+    assert all(rows3[i]["holm_below_alpha"] == (rows3[i]["holm_p"] < 0.05) for i in ids3[:2])
+    c4_row = rows3["gemma4b_q4_vs_f16_S1"]
+    assert (c4_row["status"], c4_row["n_pairs"], c4_row["c"], c4_row["task_sets"]) == (
+        OK, 200, 40, ["tasks"])
+    assert s["batch3"]["status_counts"] == {"ok": 4, "not run": 3, "error": 0}
+    # batches 1-2 stay their own family of 9: the replication comparison of tasks_rep2 is
+    # corrected with the 8 others (not run), not with batch 3
+    rep2 = BY_ID(s)["gemma_q4_vs_f16_S1_rep2"]
+    assert s["holm"]["ids"] == [c.id for c in POSTHOC_COMPARISONS if c.family == "primary"]
+    assert rep2["holm_p"] == pytest.approx(holm([rep2["p"]] + [1.0] * 8)[0])
+    assert s["status_counts"] == {"ok": 1, "not run": 10, "error": 0}
+    lines = posthoc.report_lines(s, tmp_path / "out")
+    assert any(x.startswith("post-hoc batch 3 (docs/posthoc_plan.md, 3차 사후 탐색 (2026-11-21); "
+                            "exploratory, its own Holm family)") for x in lines)
+    assert ("batch 3 interim: 3 of 5 primary comparisons not ok or short of pairs "
+            "(gemma4b_q4_vs_f16_S7 not run; llama3b_q4_vs_f16_S1 not run; llama3b_q4_vs_f16_S7 "
+            "not run); every batch-3 Holm p may change once they are complete") in lines
+
+
+# the top-level keys of summary.json before batch 3 (Task 26-28), in their order
+BATCH12_KEYS = ["created", "repo", "plan", "exploratory", "results_dir", "method", "parameters",
+                "holm", "interim", "interim_reasons", "status_counts", "comparisons",
+                "f16_rotation_check", "tables"]
+BATCH12_ROW_KEYS = ["id", "family", "description", "cond_a", "cond_b", "side_a", "side_b",
+                    "status", "detail", *posthoc.TEST_FIELDS]
+
+
+def test_batch_1_2_outputs_do_not_change_with_batch_3(world, tmp_path):
+    results, files = world
+    sets = write_rep_sets(tmp_path)
+    write_job(results / "run1" / "phase9",
+              grid("C3", F16, ["S1"], wrong=lambda sc, n, d, r: n == 2048 and d == 0), files)
+    write_job(results / "run_post" / "phase10",
+              grid("C3", Q8, ["S1"], wrong=lambda sc, n, d, r: n >= 65536 and d < 2), files)
+    write_rep_job(results, "tasks_rep2", sets["tasks_rep2"], *REP_WRONG["tasks_rep2"])
+    before = analyze_posthoc(results, tmp_path / "before", base_dir=tmp_path)
+    # batch 3 runs and memory curves appear
+    for folder in ("tasks_rep3", "tasks_rep4"):
+        write_rep_job(results, folder, sets[folder], *REP_WRONG[folder])
+    c4 = write_model_tasks(tmp_path / "tasks", "C4", ("S1",))
+    write_job(results / "run_post3" / "phase17", grid("C4", F16, ["S1"]) + grid("C4", Q4, ["S1"]),
+              c4)
+    write_memory(results / "run_post3", "C4", [mem_point("C4", F16, c, 5000 + c // 8)
+                                               for c in (4096, 67584)])
+    after = analyze_posthoc(results, tmp_path / "after", base_dir=tmp_path)
+    assert BY_ID(after["batch3"])["gemma_q4_vs_f16_S1_rep_pooled"]["status"] == OK
+    assert after["memory_curves"]["fit_lengths"]
+    # the batch 1-2 keys, in order, then only the new ones
+    assert list(after) == BATCH12_KEYS + ["batch3", "memory_curves"]
+    for key in BATCH12_KEYS:
+        if key != "created":
+            assert after[key] == before[key], key
+    for row in after["comparisons"]:
+        extra = ["holm_p", "holm_below_alpha"] if row["family"] == "primary" else []
+        assert list(row) == BATCH12_ROW_KEYS + extra + ["source", "exploratory"]
+    assert after["tables"] == {"comparisons": "comparisons.csv",
+                               "success_by_length": "success_by_length.csv"}
+    for name in ("comparisons.csv", "success_by_length.csv"):
+        assert (tmp_path / "before" / name).read_bytes() == (tmp_path / "after" / name).read_bytes()
+    with open(tmp_path / "after" / "comparisons.csv") as f:
+        assert next(csv.reader(f)) == list(posthoc.COMPARISON_COLS)
+    # without batch 3 the batch 1-2 summary is the same too
+    alone = analyze_posthoc(results, tmp_path / "alone", base_dir=tmp_path, batch3=())
+    assert {k: alone[k] for k in BATCH12_KEYS[1:]} == {k: after[k] for k in BATCH12_KEYS[1:]}
+    assert alone["batch3"]["comparisons"] == [] and alone["batch3"]["holm"]["n_tests"] == 0
+
+
+# ---------------------------------------------------------------- post-hoc memory curves
+def mem_point(combo, kv, ctx, used, kv_mib=4096.0, status="ok", long_status="ok") -> dict:
+    """A memory point (as memory/<combo>.jsonl holds it) using `used` MiB at the peak of its
+    long request (tests/test_analysis.py: mp)."""
+    if status != "ok":
+        return asdict(MemPoint(combo, kv, ctx, 500, 500, kv_mib, 0.0, status, 0.0, None))
+    return asdict(MemPoint(combo, kv, ctx, 500, 500 + used // 2, kv_mib, 0.0, status, 0.0, None,
+                           peak_mib=500 + used, long_status=long_status,
+                           long_tokens=ctx - 2048, long_seconds=1.0))
+
+
+def write_memory(run_dir: Path, combo: str, points: list[dict]) -> None:
+    (run_dir / "memory").mkdir(parents=True, exist_ok=True)
+    (run_dir / "memory" / f"{combo}.jsonl").write_text(
+        "".join(json.dumps(p) + "\n" for p in points))
+
+
+MEASURED_CTXS = (4096, 6144, 10240, 18432, 34816, 67584)
+
+
+def test_fit_lengths_of_post_hoc_memory_curves(world, tmp_path):
+    results, _ = world
+    s = run(tmp_path)
+    assert s["memory_curves"]["runs"] == [] and s["memory_curves"]["fit_lengths"] == []
+    assert s["memory_curves"]["run_ids"] == ["run_post", "run_rot", "run_rep2", "run_rep3",
+                                             "run_rep4", "run_post3"]          # not run1
+    assert any(x.startswith("post-hoc memory curves: none (memory/<combo>.jsonl under run_post, ")
+               for x in posthoc.report_lines(s, tmp_path))
+    # C4: f16-f16 5000 + 0.125 MiB/token measured up to 67584 (100352 and 131072 did not
+    # start), q4_0-q4_0 4000 + 1/32 MiB/token up to 131072; C5: f16-f16 at one ctx only (no
+    # line), q4_0-q4_0 with a kv_mismatch point (left out, as analyze does)
+    c4 = ([mem_point("C4", F16, c, 5000 + c // 8) for c in MEASURED_CTXS]
+          + [mem_point("C4", F16, c, 0, status="oom") for c in (100352, 131072)]
+          + [mem_point("C4", Q4, c, 4000 + c // 32, kv_mib=1152.0)
+             for c in (*MEASURED_CTXS, 100352, 131072)])
+    write_memory(results / "run_post3", "C4", c4)
+    write_memory(results / "run_post3", "C5", [
+        mem_point("C5", F16, 34816, 9000), mem_point("C5", Q4, 34816, 6000),
+        mem_point("C5", Q4, 67584, 7000, status="kv_mismatch")])
+    s = run(tmp_path)
+    mem = s["memory_curves"]
+    assert [(r["run_id"], r["status"], r["conditions"]) for r in mem["runs"]] == [
+        ("run_post3", OK, ["C4 f16-f16", "C4 q4_0-q4_0", "C5 f16-f16"])]
+    fits = {(f["combo"], f["kv"], f["gpu_gib"]): f for f in mem["fit_lengths"]}
+    assert len(fits) == 6 and {f["reserve_gib"] for f in fits.values()} == {1.0}
+    assert [(fits[("C4", F16, g)]["ctx"], fits[("C4", F16, g)]["doc_length"],
+             fits[("C4", F16, g)]["extrapolated"]) for g in (8, 12, 16)] == [
+        (16384, 14336, False), (49152, 47104, False), (81920, 79872, True)]
+    assert [(fits[("C4", Q4, g)]["doc_length"], fits[("C4", Q4, g)]["extrapolated"])
+            for g in (8, 12, 16)] == [(99328, False), (129024, False), (129024, False)]
+    assert all(f["run_id"] == "run_post3" and f["source"] == "computed" for f in fits.values())
+    # the rows of the registered analysis (analysis._memory_sections), at the 1 GiB reserve
+    registered = [f for f in _memory_sections([MemPoint(**p) for p in c4], {}, {})["fit_lengths"]
+                  if f["reserve_gib"] == 1.0]
+    assert [{k: v for k, v in f.items() if k != "run_id"} for f in mem["fit_lengths"]] == (
+        posthoc._jsonable(registered))
+    assert [(u["combo"], u["kv"]) for u in mem["fit_unavailable"]] == [("C5", F16)]
+    assert [(m["combo"], m["kv"], m["run_id"]) for m in mem["kv_mismatch"]] == [
+        ("C5", Q4, "run_post3")]
+    lines = posthoc.report_lines(s, tmp_path / "out")
+    assert ("  run_post3 C4 f16-f16: 8 GiB 14336, 12 GiB 47104, 16 GiB 79872 (외삽 / "
+            "extrapolated)") in lines
+    assert "  run_post3 C4 q4_0-q4_0: 8 GiB 99328, 12 GiB 129024, 16 GiB 129024" in lines
+    assert any(x.startswith("  run_post3 C5 f16-f16: no fit (a line needs points at two or "
+                            "more ctx") for x in lines)
+    assert "  run_post3 C5 q4_0-q4_0: left out (kv_mismatch)" in lines
+    saved = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert saved["memory_curves"]["fit_lengths"][0]["doc_length"] == 14336
+    assert not posthoc.has_errors(s)
+    # a memory file that cannot be read: an error (exit 1), the other runs still fitted
+    (results / "run_rep3" / "memory").mkdir(parents=True)
+    (results / "run_rep3" / "memory" / "C3.jsonl").write_text("{not json\n{}\n")
+    s = run(tmp_path)
+    runs = {r["run_id"]: r for r in s["memory_curves"]["runs"]}
+    assert runs["run_rep3"]["status"] == ERROR and "unreadable JSON on line 1" in (
+        runs["run_rep3"]["detail"])
+    assert runs["run_post3"]["status"] == OK and len(s["memory_curves"]["fit_lengths"]) == 6
+    assert posthoc.has_errors(s)
+
+
+def test_kv_mismatch_status_line_drops_the_memory_curve(world, tmp_path):
+    # as analysis.load_memory_points: a kv_mismatch status line of an experiment job in the
+    # same run drops that condition's curve
+    results, _ = world
+    write_memory(results / "run_post3", "C4", [mem_point("C4", Q4, c, 4000 + c // 32)
+                                               for c in MEASURED_CTXS])
+    (results / "run_post3" / "phase17").mkdir(parents=True)
+    (results / "run_post3" / "phase17" / "status.jsonl").write_text(json.dumps(
+        {"phase": 17, "combo": "C4", "kv": Q4, "status": "kv_mismatch"}) + "\n")
+    mem = posthoc.memory_curves(results, ["run_post3"])
+    assert mem["fit_lengths"] == [] and mem["runs"][0]["conditions"] == []
+    assert mem["kv_mismatch"][0]["evidence"] == ["status line"]
 
 
 def test_kv_mismatch_side_is_an_error_not_not_run(world, tmp_path):
@@ -790,8 +1220,18 @@ def test_cli_lines_and_exit_codes(world, tmp_path, monkeypatch, capsys):
     assert lines["gemma_q4_vs_f16_S7"].startswith(
         "  gemma_q4_vs_f16_S7: not run, diff - [-, -], p -, Holm p -;")
     assert "Holm p - (secondary, not corrected)" in lines["gemma_q4_rotoff_vs_roton_S1"]
-    assert sum(re.match(r"  \w+: (ok|not run|error), ", line) is not None
-               for line in out.splitlines()) == 11
+    # one line per comparison: 11 of batches 1-2, then 7 of batch 3 under its own heading
+    batch12, batch3 = out.split("\npost-hoc batch 3 (")
+    for part, n in ((batch12, 11), (batch3, 7)):
+        assert sum(re.match(r"  \w+: (ok|not run|error), ", line) is not None
+                   for line in part.splitlines()) == n
+    assert lines["gemma_q4_vs_f16_S1_rep_pooled"].startswith(
+        "  gemma_q4_vs_f16_S1_rep_pooled: not run, diff - [-, -], p -, Holm p -; tasks_rep2: "
+        "run_rep2/phase12 not found [A, B]; ")
+    assert lines["batch 3 interim"].startswith("batch 3 interim: 5 of 5 primary comparisons ")
+    assert "post-hoc memory curves: none (" in out
+    assert out.rstrip().endswith("summary.json, comparisons.csv, success_by_length.csv, "
+                                 "comparisons_batch3.csv, success_by_length_batch3.csv")
     assert "f16 rotation check" in out and (tmp_path / "analysis/posthoc/summary.json").is_file()
     # a side run with the wrong rotation: exit 1
     write_job(results / "run_rot" / "phase14", grid("C3", Q4, ["S1"]), files)
@@ -799,3 +1239,4 @@ def test_cli_lines_and_exit_codes(world, tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "gemma_q4_rotoff_vs_f16_S1: error, " in out and "rotation mismatch" in out
     assert (tmp_path / "elsewhere" / "comparisons.csv").is_file()
+    assert (tmp_path / "elsewhere" / "comparisons_batch3.csv").is_file()
