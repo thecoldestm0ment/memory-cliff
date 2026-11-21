@@ -668,7 +668,131 @@ PS> Get-FileHash memcliff_run_post.tar.gz -Algorithm SHA256
 
 ---
 
-## 15단계 (집): 확인 도우미 — `analyze-verify`, `export-demo`, `ask` (docs/verifier_plan.md)
+## 15단계: 3차 사후 탐색 (docs/posthoc_plan.md)
+14단계(1·2차)가 모두 끝나고 묶음을 집으로 보낸 뒤, 집에서 "진행"을 받으면 한다. 새 모델 두 개(C4 Gemma 3 4B, C5 Llama 3.2 3B)와 Gemma 3 12B의 새 재확인 과제 세트 두 개(`tasks_rep3`, `tasks_rep4`)를 두 창에서 동시에 돌린다. 결과는 새 `--run-id` 세 개에만 쓴다. **두 창 모두 회전 켬.**
+
+| 단계 | 내용 | 시도 수 | 창 | run-id | 과제 폴더 |
+| --- | --- | --- | --- | --- | --- |
+| 19 | C3 Gemma 12B f16-f16 → q4_0-q4_0 × S1 (재확인) | 400 | A | `run_rep3` | `tasks_rep3` |
+| 20 | C3 Gemma 12B f16-f16 → q4_0-q4_0 × S1 (재확인) | 400 | A | `run_rep4` | `tasks_rep4` |
+| 17 | C4 Gemma 4B f16-f16 → q4_0-q4_0 × S1·S7 | 800 | B | `run_post3` | `tasks` |
+| 18 | C5 Llama 3B f16-f16 → q4_0-q4_0 × S1·S7 | 800 | B | `run_post3` | `tasks` |
+
+- 창 B는 단계 17·18이 끝나면 GPU 2·3에서 C4·C5의 메모리 곡선을 GPU 한 장씩 잰다 (`run_post3`).
+- `run`은 단계 19를 `tasks_rep3`에서만, 20을 `tasks_rep4`에서만, 17·18을 원래 `tasks`에서만 시작한다 (14단계와 같은 거부 문구, 요약 줄 `did not run: ...`). run1로 돌리거나 회전 변수가 켜져 있어도 시작하지 않는다.
+
+**명령은 한 줄씩 붙여 넣는다** (여러 줄을 한꺼번에 붙여 넣으면 `git pull`이 토큰을 묻는 동안 뒤의 줄이 그 입력으로 먹힌다).
+
+**준비** (셸 설정 줄(1단계 끝)을 친 셸에서):
+```bash
+$ git pull                              # Username과 Password(토큰)를 다시 묻는다
+$ python -m pytest -q
+$ git log -1 --oneline                  # 집에서 알려 준 커밋
+```
+
+**모델 받기** (약 4.5 GB, 2단계와 같은 `~/models`에. `check`보다 먼저: `check`는 이제 C4·C5의 파일도 본다):
+```bash
+$ cd ~/models
+$ curl -fL --retry 3 -O https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf
+$ curl -fL --retry 3 -O https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf
+$ ls -l ~/models
+$ cd ~/memory-cliff
+```
+- 크기(바이트)가 정확히 같아야 한다: `gemma-3-4b-it-Q4_K_M.gguf` 2,489,757,856, `Llama-3.2-3B-Instruct-Q4_K_M.gguf` 2,019,377,696. 다르거나 받다가 끊겼으면 그 파일을 지우고 같은 줄을 다시 친다.
+- 파일 이름은 `memcliff/config.py`의 `COMBOS`(C4, C5)와 정확히 같아야 한다 (위 두 이름).
+- 모델 사용 조건(Gemma Terms of Use, Llama 3.2 Community License)을 확인한다.
+
+**환경 점검** (모델 다섯 개의 sha256을 계산하느라 몇 분 걸린다):
+```bash
+$ python -m memcliff check --gpus 0,1 --run-id run_post3
+```
+- 마지막 줄 `check OK`. `results/run_post3/env-<UTC 시각>.json`에 새 모델 파일의 sha256이 남는다. `model file missing: ...`이면 위 모델 받기를 다시 본다.
+
+**과제 만들기** (두 창을 시작하기 전에, 어떤 `run`도 돌거나 이어지고 있지 않을 때):
+```bash
+$ python -m memcliff gen-tasks --model-id gemma3-4b-q4km --scenarios S1,S7 --gpus 0,1
+$ python -m memcliff gen-tasks --model-id llama32-3b-q4km --scenarios S1,S7 --gpus 0,1
+$ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261210 --doc-shift 2 --tasks-dir tasks_rep3 --gpus 0,1
+$ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261211 --doc-shift 3 --tasks-dir tasks_rep4 --gpus 0,1
+```
+- 앞의 두 줄은 원래 `tasks/`에 새 모델 폴더(`tasks/gemma3-4b-q4km/`, `tasks/llama32-3b-q4km/`)를 만든다. 뒤의 두 줄은 새 과제 폴더 `tasks_rep3`, `tasks_rep4`를 만든다. 원래 `tasks/`의 다른 모델과 `tasks_rep2`는 그대로 둔다.
+- `manifest.json`은 그 자리에서 다시 쓰이므로, `gen-tasks`는 어떤 `run`도 시작하거나 이어서 돌고 있지 않을 때만 돌린다. `--scenarios` 없이 돌리지 않는다.
+- 출력 줄 `<과제 폴더>/<모델>/<S?>.jsonl: 200 tasks, sha256 <앞 16자리>, ...`의 값이 아래 집 값과 같아야 한다 (집에서 같은 설정과 실제 토크나이저로 만든 값). 다르면 멈추고 출력과 그 `manifest.json`을 집으로 보낸다.
+
+  | 모델 | 과제 폴더 | 시나리오 | sha256 앞 16자리 |
+  | --- | --- | --- | --- |
+  | `gemma3-4b-q4km` | `tasks` | S1 | `729b04e7db880e3c` |
+  | `gemma3-4b-q4km` | `tasks` | S7 | `3ad1a101788f0681` |
+  | `llama32-3b-q4km` | `tasks` | S1 | 만든 날짜에 따라 다름 (비교하지 않음) |
+  | `llama32-3b-q4km` | `tasks` | S7 | 만든 날짜에 따라 다름 (비교하지 않음) |
+  | `gemma3-12b-q4km` | `tasks_rep3` | S1 | `43120e24f7af93ca` |
+  | `gemma3-12b-q4km` | `tasks_rep4` | S1 | `b190cde58e159c53` |
+
+- `llama32-3b-q4km`의 두 값은 만든 날짜에 따라 달라지므로 비교하지 않는다. Llama 3.2의 채팅 틀이 프롬프트에 만든 날짜(`Today Date: ...`)를 넣기 때문이다 (Llama 3.1의 S7도 같았다). 두 `sha256` 값과 만든 날짜(`date` 출력)를 적어 집으로 보내고 계속한다. 집에서 같은 날짜로 다시 만들어 맞춰 본다.
+
+**두 창 동시에** (tmux 창 둘, 창마다 셸 설정 줄부터). 두 창 모두 `echo`로 회전 변수가 없는지 먼저 본다. `rot=unset`이 아니면 `unset LLAMA_ATTN_ROT_DISABLE`를 치고 다시 본다.
+
+**창 A** (Gemma 12B 재확인, 차례로 두 명령, 모두 약 13시간):
+```bash
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
+$ python -m memcliff run --phases 19 --gpus 0,1 --port 8090 --run-id run_rep3 --tasks-dir tasks_rep3 2>&1 | tee -ai results/console_rep3_A.log
+```
+- 단계 19(약 6.6시간)가 끝나고 요약 줄을 확인한 뒤, 같은 창에서 단계 20(약 6.6시간). run-id와 과제 폴더가 달라 한 명령으로 묶지 않는다:
+```bash
+$ python -m memcliff run --phases 20 --gpus 0,1 --port 8090 --run-id run_rep4 --tasks-dir tasks_rep4 2>&1 | tee -ai results/console_rep4_A.log
+```
+
+**창 B** (새 모델 C4·C5):
+```bash
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
+$ python -m memcliff dry-run --combo C4 --gpus 2,3 --port 8091 --run-id run_post3
+$ python -m memcliff dry-run --combo C5 --gpus 2,3 --port 8091 --run-id run_post3
+```
+- 짧은 시험(합쳐 약 10분): 조합마다 f16-f16·q4_0-q4_0 × S1·S7 × 길이 2K·8K = 8회. 결과: `results/run_post3/dry_run_C4/`, `results/run_post3/dry_run_C5/`.
+- 요약표: 모든 조건 `status ok`, `ctx 131072`, `fallback no`. 아니면 멈추고(단계 17·18을 돌리지 않는다) 두 dry-run 폴더를 묶어 집으로 보낸다. 창 A는 그대로 둔다.
+- `--port 8091`: 창 A가 8090을 쓴다 (dry-run의 기본 포트도 8090).
+
+두 dry-run이 모두 `ok`이면 같은 창에서 단계 17·18 (작은 모델이라 어림 6~8시간):
+```bash
+$ python -m memcliff run --phases 17,18 --gpus 2,3 --port 8091 --run-id run_post3 2>&1 | tee -ai results/console_post3_B.log
+```
+
+- 확인은 9단계와 같다: 단계별 요약 줄이 모두 `ok`, 요약표의 `status`가 모두 `ok`, `ctx`가 모두 `131072`, `oom_lengths`가 `-`, `STOP: kv_mismatch` 없음. 멈추기·이어서 하기(같은 명령 다시)도 9단계와 같다.
+
+**창 B가 끝나면 메모리 곡선** (GPU 한 장씩, 두 곡선을 동시에. 창 A를 기다리지 않는다). 창 B에서 C4, 새 tmux 창(셸 설정 줄부터, `echo` 확인 뒤)에서 C5:
+```bash
+$ python -m memcliff memory-curve --combo C4 --gpu 2 --port 8092 --run-id run_post3 2>&1 | tee -ai results/console_mem_C4.log
+```
+```bash
+$ python -m memcliff memory-curve --combo C5 --gpu 3 --port 8093 --run-id run_post3 2>&1 | tee -ai results/console_mem_C5.log
+```
+- 곡선마다 어림 1시간. 점: f16-f16·q4_0-q4_0 × 서버 최대 길이 8단계, 결과는 `results/run_post3/memory/C4.jsonl`, `C5.jsonl`. 표와 `error`·이어서 재기 규칙은 10단계와 같다.
+- `--port 8092`·`8093`: 창 A가 8090을 쓴다. GPU 2·3에 다른 프로세스가 남아 있으면 거부된다 (창 B의 `run`이 다 끝났는지 본다).
+
+**모두 끝나면 묶어서 집으로** (창 A의 단계 20과 두 메모리 곡선이 끝난 뒤):
+```bash
+$ python -m memcliff bundle --run-id run_post3
+$ python -m memcliff bundle --run-id run_rep3
+$ python -m memcliff bundle --run-id run_rep4
+```
+- `memcliff_run_post3.tar.gz`, `memcliff_run_rep3.tar.gz`, `memcliff_run_rep4.tar.gz`가 생기고 각각 `sha256 <값>`이 나온다.
+- `--tasks-dir`는 붙이지 않는다 (14단계와 같은 이유). `tasks_rep3`·`tasks_rep4`는 집에 있고, 같은 과제인지는 sha256으로 본다.
+- 콘솔 로그(`results/console_*.log`)는 결과 폴더 밖이라 묶음에 들어가지 않는다. 문제가 있었으면 따로 가져간다.
+
+집 Windows PowerShell에서 (새 폴더 `E:\memcliff-results\batch3`를 만들어 그 안에 받는다):
+```powershell
+PS> mkdir E:\memcliff-results\batch3 -Force
+PS> cd E:\memcliff-results\batch3
+PS> scp cpsgpu:~/memory-cliff/memcliff_run_post3.tar.gz .
+PS> scp cpsgpu:~/memory-cliff/memcliff_run_rep3.tar.gz .
+PS> scp cpsgpu:~/memory-cliff/memcliff_run_rep4.tar.gz .
+PS> Get-FileHash memcliff_run_*.tar.gz -Algorithm SHA256
+```
+서버에서 나온 sha256과 같은지 본다. 집에서는 `python -m memcliff analyze-posthoc`로 비교한다.
+
+---
+
+## 16단계 (집): 확인 도우미 — `analyze-verify`, `export-demo`, `ask` (docs/verifier_plan.md)
 서버가 아니라 **집에서** 한다. 판정 기준(확신도 0.79 이하, 세 단계, 미리 정한 판정)은 `docs/verifier_plan.md`에 사후 데이터를 보기 전에 고정했다. 명령은 run1을 분석한 집의 작업 폴더(`results/run1`, `tasks/`, `analysis/run1/`이 있는 곳)에서, 저장소의 Python 환경으로 실행한다.
 
 1. **사후 데이터를 읽기 전에 이 커밋을 태그로 고정한다** (예: `git tag verifier-frozen`). 집 저장소에서, 묶음을 풀기 전에:

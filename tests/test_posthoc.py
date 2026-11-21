@@ -1132,6 +1132,134 @@ def test_runbook_step_14_batch_2():
     assert "Task 27" not in step
 
 
+# ---------------------------------------------------------------- runbook step 15 (batch 3)
+def _runbook_step_15() -> str:
+    runbook = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
+    assert runbook.count("\n## 15단계") == 1
+    return runbook.split("\n## 15단계: 3차 사후 탐색 (docs/posthoc_plan.md)", 1)[1].split(
+        "\n## ", 1)[0]
+
+
+def test_runbook_step_15_order_in_the_runbook():
+    runbook = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
+    assert (runbook.index("\n## 14단계") < runbook.index("\n## 15단계: 3차")
+            < runbook.index("\n## 16단계 (집)") < runbook.index("\n## 중단된 뒤 이어서 하기"))
+
+
+def test_runbook_step_15_commands_parse():
+    step = _runbook_step_15()
+    commands = [line[len("$ python -m memcliff "):].split(" 2>&1")[0]
+                for line in step.splitlines() if line.startswith("$ python -m memcliff ")]
+    assert commands == [
+        "check --gpus 0,1 --run-id run_post3",
+        "gen-tasks --model-id gemma3-4b-q4km --scenarios S1,S7 --gpus 0,1",
+        "gen-tasks --model-id llama32-3b-q4km --scenarios S1,S7 --gpus 0,1",
+        "gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261210 --doc-shift 2 "
+        "--tasks-dir tasks_rep3 --gpus 0,1",
+        "gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261211 --doc-shift 3 "
+        "--tasks-dir tasks_rep4 --gpus 0,1",
+        "run --phases 19 --gpus 0,1 --port 8090 --run-id run_rep3 --tasks-dir tasks_rep3",
+        "run --phases 20 --gpus 0,1 --port 8090 --run-id run_rep4 --tasks-dir tasks_rep4",
+        "dry-run --combo C4 --gpus 2,3 --port 8091 --run-id run_post3",
+        "dry-run --combo C5 --gpus 2,3 --port 8091 --run-id run_post3",
+        "run --phases 17,18 --gpus 2,3 --port 8091 --run-id run_post3",
+        "memory-curve --combo C4 --gpu 2 --port 8092 --run-id run_post3",
+        "memory-curve --combo C5 --gpu 3 --port 8093 --run-id run_post3",
+        "bundle --run-id run_post3", "bundle --run-id run_rep3", "bundle --run-id run_rep4"]
+    p = [cli._parser().parse_args(shlex.split(c)) for c in commands]
+    assert (p[0].command, p[0].gpus, p[0].run_id) == ("check", cli._gpu_list("0,1"), "run_post3")
+    # gen-tasks: the new models on the default task set and seed, the replication sets with
+    # the seed and doc_shift of config.REPLICATION_SETS
+    for args, model in zip(p[1:3], ("gemma3-4b-q4km", "llama32-3b-q4km")):
+        assert (args.command, args.model_id, args.scenarios, args.gpus) == (
+            "gen-tasks", model, cli._scenario_list("S1,S7"), cli._gpu_list("0,1"))
+        assert (args.tasks_dir, args.seed, args.doc_shift, args.force) == ("tasks", SEED, 0, False)
+    assert (COMBOS["C4"].model.id, COMBOS["C5"].model.id) == ("gemma3-4b-q4km", "llama32-3b-q4km")
+    for args, phase in zip(p[3:5], (19, 20)):
+        assert (args.command, args.model_id, args.scenarios, args.force) == (
+            "gen-tasks", "gemma3-12b-q4km", cli._scenario_list("S1"), False)
+        assert (args.tasks_dir, args.seed, args.doc_shift) == REPLICATION_SETS[phase]
+    # the runs: window A 19 then 20 on 0,1 / 8090, window B 17,18 on 2,3 / 8091
+    for args, phases, gpus, port, run_id, tasks_dir in (
+            (p[5], "19", "0,1", 8090, "run_rep3", "tasks_rep3"),
+            (p[6], "20", "0,1", 8090, "run_rep4", "tasks_rep4"),
+            (p[9], "17,18", "2,3", 8091, "run_post3", "tasks")):
+        assert (args.command, args.phases, args.gpus, args.port, args.run_id, args.tasks_dir) == (
+            "run", cli._phase_list(phases), cli._gpu_list(gpus), port, run_id, tasks_dir)
+    for args, combo in ((p[7], "C4"), (p[8], "C5")):
+        assert (args.command, args.combo, args.gpus, args.port, args.run_id, args.kvs) == (
+            "dry-run", combo, cli._gpu_list("2,3"), 8091, "run_post3", None)
+    for args, combo, gpu, port in ((p[10], "C4", 2, 8092), (p[11], "C5", 3, 8093)):
+        assert (args.command, args.combo, args.gpu, args.port, args.run_id) == (
+            "memory-curve", combo, gpu, port, "run_post3")
+    assert [(a.command, a.run_id, a.tasks_dir) for a in p[12:]] == [
+        ("bundle", r, "tasks") for r in ("run_post3", "run_rep3", "run_rep4")]
+    # the phases: 17 C4, 18 C5 (S1, S7), 19-20 C3 (S1), all f16-f16 and q4_0-q4_0
+    phases = {ph.number: ph for ph in PHASES}
+    assert [phases[n].combo_id for n in (17, 18, 19, 20)] == ["C4", "C5", "C3", "C3"]
+    assert phases[17].scenarios == phases[18].scenarios == (Scenario.S1, Scenario.S7)
+    assert phases[19].scenarios == phases[20].scenarios == (Scenario.S1,)
+
+
+def test_runbook_step_15_text():
+    step = _runbook_step_15()
+    # the models first (check lists the C4/C5 files), with their URLs and exact sizes
+    for needed in (
+            "$ curl -fL --retry 3 -O https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF/resolve/"
+            "main/gemma-3-4b-it-Q4_K_M.gguf",
+            "$ curl -fL --retry 3 -O https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/"
+            "resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+            "`gemma-3-4b-it-Q4_K_M.gguf` 2,489,757,856", "`Llama-3.2-3B-Instruct-Q4_K_M.gguf` "
+            "2,019,377,696", "Gemma Terms of Use", "Llama 3.2 Community License"):
+        assert needed in step, needed
+    assert COMBOS["C4"].model.gguf_file in step and COMBOS["C5"].model.gguf_file in step
+    marks = ("$ git pull", "$ python -m pytest -q", "$ git log -1 --oneline", "$ curl", "check --",
+             "gen-tasks --model-id gemma3-4b", "gen-tasks --model-id llama32",
+             "--tasks-dir tasks_rep3 --gpus", "--tasks-dir tasks_rep4 --gpus", "**창 A**",
+             "**창 B**", "dry-run --combo C4", "dry-run --combo C5", "run --phases 17,18",
+             "memory-curve --combo C4", "memory-curve --combo C5", "bundle --run-id run_post3")
+    assert [step.index(m) for m in marks] == sorted(step.index(m) for m in marks)
+    # the home values: four hashes, no placeholder; the Llama 3.2 rows are not compared
+    for row in ("| `gemma3-4b-q4km` | `tasks` | S1 | `729b04e7db880e3c` |",
+                "| `gemma3-4b-q4km` | `tasks` | S7 | `3ad1a101788f0681` |",
+                "| `gemma3-12b-q4km` | `tasks_rep3` | S1 | `43120e24f7af93ca` |",
+                "| `gemma3-12b-q4km` | `tasks_rep4` | S1 | `b190cde58e159c53` |",
+                "| `llama32-3b-q4km` | `tasks` | S1 | 만든 날짜에 따라 다름 (비교하지 않음) |",
+                "| `llama32-3b-q4km` | `tasks` | S7 | 만든 날짜에 따라 다름 (비교하지 않음) |"):
+        assert row in step, row
+    assert sorted(re.findall(r"`([0-9a-f]{16})`", step)) == sorted([
+        "729b04e7db880e3c", "3ad1a101788f0681", "43120e24f7af93ca", "b190cde58e159c53"])
+    assert "<집 값" not in step
+    assert "Today Date" in step and "적어 집으로 보내고 계속한다" in step
+    # window A: phase 19 then 20, two commands; window B: dry runs, then 17-18
+    window_a = step.split("**창 A**", 1)[1].split("**창 B**", 1)[0]
+    window_b = step.split("**창 B**", 1)[1].split("**창 B가 끝나면 메모리 곡선**", 1)[0]
+    rot = '$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다'
+    for window, first in ((window_a, "run --phases 19 "), (window_b, "dry-run --combo C4")):
+        assert rot in window.splitlines() and window.index(rot) < window.index(first)
+    assert window_a.index("run --phases 19 ") < window_a.index("run --phases 20 ")
+    assert "약 13시간" in window_a and "run --phases 17" not in window_a
+    assert "--phases 19,20" not in step and "export LLAMA_ATTN_ROT_DISABLE" not in step
+    assert "`ok`" in window_b and "`fallback no`" in window_b and "약 10분" in window_b
+    assert "6~8시간" in window_b and "어림 1시간" in step
+    for log in ("console_rep3_A.log", "console_rep4_A.log", "console_post3_B.log",
+                "console_mem_C4.log", "console_mem_C5.log"):
+        assert step.count(f"2>&1 | tee -ai results/{log}") == 1, log
+    # notes: one line at a time; gen-tasks only while no run starts or resumes
+    assert "**명령은 한 줄씩 붙여 넣는다**" in step
+    assert "어떤 `run`도 시작하거나 이어서 돌고 있지 않을 때만" in step
+    assert "--tasks-dir" not in "".join(ln for ln in step.splitlines() if "bundle" in ln)
+    # the batch-3 bundles go to their own home folder
+    home = step.split("집 Windows PowerShell에서", 1)[1]
+    assert [ln for ln in home.splitlines() if ln.startswith("PS> ")] == [
+        r"PS> mkdir E:\memcliff-results\batch3 -Force",
+        r"PS> cd E:\memcliff-results\batch3",
+        "PS> scp cpsgpu:~/memory-cliff/memcliff_run_post3.tar.gz .",
+        "PS> scp cpsgpu:~/memory-cliff/memcliff_run_rep3.tar.gz .",
+        "PS> scp cpsgpu:~/memory-cliff/memcliff_run_rep4.tar.gz .",
+        "PS> Get-FileHash memcliff_run_*.tar.gz -Algorithm SHA256"]
+
+
 # ---------------------------------------------------------------- distractor counts
 def write_s7_tasks(tasks_dir: Path, files: dict[str, dict[str, str]]) -> None:
     """S7 task files (answer S7_ANSWER, distractors S7_DISTRACTORS) added to the C1 and C3

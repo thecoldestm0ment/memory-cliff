@@ -352,7 +352,7 @@ def test_runbook_home_verifier_step():
     # the home step of the answer checks (docs/verifier_plan.md): the commit is tagged before
     # the post-hoc data is read; the bundles go to results/run_post, run_rot, run_rep2 (their
     # tasks manifests not unpacked); tasks_rep2 is home's, checked by sha256; then the commands
-    step = _section(RUNBOOK, "15단계 (집)")
+    step = _section(RUNBOOK, "16단계 (집)")
     for phrase in ("사후 데이터를 읽기 전에 이 커밋을 태그로 고정한다", "git tag verifier-frozen",
                    "results/run_post", "results/run_rot", "results/run_rep2", "tasks_rep2",
                    "sha256sum tasks_rep2/gemma3-12b-q4km/S1.jsonl", "6584267ac372b6b9",
@@ -376,7 +376,7 @@ def test_runbook_home_verifier_step():
         "llama31-8b-q4km", "q4_0-q4_0", None)
     assert parsed[3].url == "http://127.0.0.1:8090" and parsed[3].split
     # the step order of the runbook: after step 14, before the resume notes
-    assert RUNBOOK.index("\n## 14단계") < RUNBOOK.index("\n## 15단계 (집)") < RUNBOOK.index(
+    assert RUNBOOK.index("\n## 14단계") < RUNBOOK.index("\n## 16단계 (집)") < RUNBOOK.index(
         "\n## 중단된 뒤 이어서 하기")
 
 
