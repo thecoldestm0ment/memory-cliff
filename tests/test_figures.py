@@ -16,8 +16,8 @@ _spec.loader.exec_module(mf)
 POSTHOC_FIELDS = ["run_id", "job", "combo", "kv", "scenario", "length", "k", "n", "rate",
                   "n_matched_distractor"]
 BATCH3_RUNS = {"run_rep3", "run_rep4", "run_post3"}
-STEMS = ("fig1_memory", "fig2_registered", "fig3_effects", "fig4_sentence", "fig5_similar",
-         "fig6_speed", "fig7_verifier")
+STEMS = ("fig1_memory", "fig2_registered", "fig3_effects", "fig4_sentence", "fig5_depth",
+         "fig6_similar", "fig7_speed", "fig8_verifier")
 
 
 def _write_csv(path, fields, rows):
@@ -34,7 +34,7 @@ def _fit(combo, kv, gib, doc, **extra):
 
 def _effect_names(source):
     keys = list(mf.S1_STATS.values()) + list(mf.S7_STATS.values()) + [
-        key for _, rows in mf.EFFECT_ROWS for _, key in rows]
+        key for cells in mf.EFFECT_GRID.values() for key in cells.values()]
     return sorted({name for src, name in keys if src == source})
 
 
@@ -43,7 +43,12 @@ def _point(warn, recall):
             "recall_ci": (recall - 0.1, recall + 0.1), "n_target": 100, "n_caught": int(recall * 100)}
 
 
-SCENARIOS = {"S1": _point(0.245, 0.65), "S7": _point(0.02, 0.08)}
+VERIFIER = {"S1": _point(0.245, 0.65), "S7": _point(0.02, 0.08),
+            "confidence": {mf.CONFIDENCE_GROUPS[0]: [0.9, 0.95, 0.99],
+                           mf.CONFIDENCE_GROUPS[1]: [0.5, 0.7], mf.CONFIDENCE_GROUPS[2]: []}}
+DEPTH = {(combo, kv): {(length, d): (d % 2, 5) for length in mf.LENGTHS
+                       for d in range(len(mf.DEPTH_LABELS))}
+         for _, combo, kv, _ in mf.DEPTH_SOURCES}
 
 
 def _work(tmp_path, drop=lambda r: False, memory_lines=None):
@@ -172,8 +177,9 @@ def test_a_missing_length_is_named_and_main_exits_2(tmp_path, capsys, monkeypatc
     w = _work(tmp_path, drop=lambda r: (r["run_id"], r["kv"], r["length"]) ==
               ("run_rep4", mf.Q4, 98304))
     with pytest.raises(mf.FigureInputError, match="run_rep4 phase20 C3 q4_0-q4_0 S1 at length"):
-        mf.build(w, tmp_path / "out", scenarios=SCENARIOS)
-    monkeypatch.setattr(mf, "verifier_by_scenario", lambda work: SCENARIOS)
+        mf.build(w, tmp_path / "out", verifier=VERIFIER, depth=DEPTH)
+    monkeypatch.setattr(mf, "verifier_details", lambda work: VERIFIER)
+    monkeypatch.setattr(mf, "depth_grids", lambda work: DEPTH)
     assert mf.main(["--work", str(w), "--out", str(tmp_path / "out")]) == 2
     assert "error: no success rate for run_rep4" in capsys.readouterr().err
 
@@ -182,17 +188,32 @@ def test_a_missing_input_file_is_named(tmp_path):
     w = _work(tmp_path)
     (w / "analysis" / "verify" / "metrics.csv").unlink()
     with pytest.raises(mf.FigureInputError, match="metrics.csv not found"):
-        mf.build(w, tmp_path / "out", scenarios=SCENARIOS)
+        mf.build(w, tmp_path / "out", verifier=VERIFIER, depth=DEPTH)
 
 
 @pytest.mark.filterwarnings("ignore:Glyph")      # no Hangul font on the test machine
-def test_build_writes_seven_figures_as_pdf_svg_and_png(tmp_path):
+def test_build_writes_eight_figures_as_pdf_svg_and_png(tmp_path):
     w = _work(tmp_path)
     with matplotlib.rc_context():
-        written = mf.build(w, tmp_path / "out", scenarios=SCENARIOS)
+        written = mf.build(w, tmp_path / "out", verifier=VERIFIER, depth=DEPTH)
     assert sorted(p.name for p in written) == sorted(
         f"{stem}.{ext}" for stem in STEMS for ext in ("pdf", "svg", "png"))
     assert all(p.stat().st_size > 0 for p in written)
+
+
+@pytest.mark.filterwarnings("ignore:Glyph")
+def test_a_depth_grid_without_a_cell_is_named(tmp_path):
+    grids = {k: dict(v) for k, v in DEPTH.items()}
+    del grids[("C3", mf.Q4)][(129024, 2)]
+    with matplotlib.rc_context(), pytest.raises(mf.FigureInputError,
+                                                match="C3 q4_0-q4_0 at 129024, depth 2"):
+        mf.figure_depth(grids, tmp_path / "depth")
+
+
+def test_every_grid_cell_names_a_known_needle():
+    needles = {scenario for _, scenario in mf.EFFECT_COLS}
+    assert all(set(cells) <= needles for cells in mf.EFFECT_GRID.values())
+    assert set(mf.EFFECT_GRID) == {combo for combo, _ in mf.MODELS}
 
 
 def test_number_labels():

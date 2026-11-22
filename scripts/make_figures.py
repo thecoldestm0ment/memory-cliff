@@ -1,4 +1,4 @@
-"""Report figures in a paper style (Korean labels): seven figures, each as PDF, SVG and PNG.
+"""Report figures in a paper style (Korean labels): eight figures, each as PDF, SVG and PNG.
 
     python scripts/make_figures.py --work /root/memcliff-server/posthoc_b3 --out figures [--font PATH]
 
@@ -9,18 +9,21 @@ analysis/posthoc/ (analyze-posthoc) and analysis/verify/ (analyze-verify).
 fig1_memory      (a) GPU memory by server context, f16-f16 vs q4_0-q4_0, one V100, four models
                  (results/<run>/memory/<combo>.jsonl); (b) document length that fits 12 GiB
 fig2_registered  Llama 3.1 8B, registered run1: success by length per needle and KV setting
-fig3_effects     every compression comparison: difference and 95 % slot-bootstrap interval
+fig3_effects     q4_0-q4_0 - f16-f16 per model x needle as a diverging grid (EFFECT_GRID)
 fig4_sentence    S1 success by length, f16 vs q4_0, four models (Gemma 12B: 3 replication sets)
-fig5_similar     S7 success by length, f16 vs q4_0, and the f16 answers that were another
+fig5_depth       S1 wrong answers by length x needle depth, Llama 8B and Gemma 12B, f16 vs q4_0
+                 (DEPTH_SOURCES; per-trial results through memcliff.analysis.load_all)
+fig6_similar     S7 success by length, f16 vs q4_0, and the f16 answers that were another
                  line's value (n_matched_distractor)
-fig6_speed       answer and prompt speed by KV setting (run1 speed)
-fig7_verifier    verifier: warning rate vs non-refusal wrong answers caught (analyze-verify);
-                 its S1 / S7 split re-checks the test runs with memcliff.verify (descriptive)
+fig7_speed       answer and prompt speed by KV setting (run1 speed)
+fig8_verifier    verifier: (a) wrong answers caught, (b) warning rate (analyze-verify; the S1 /
+                 S7 rows re-check the test runs with memcliff.verify, descriptive), (c) the
+                 confidence of correct and wrong answers as cumulative distributions
 
-Only numbers the analyses wrote are drawn, except the S1 / S7 split of fig7, which runs the
-same checks as analyze-verify on the test runs. Nothing is re-tested. A missing input ends
-with a message naming it (exit 2). Without a Hangul font (--font, or one of FONT_CANDIDATES)
-the labels fall back to matplotlib's default font.
+Only numbers the analyses wrote are drawn, except fig5 (counts of the per-trial results) and
+the S1 / S7 rows and confidences of fig8 (the same checks as analyze-verify on its test runs).
+Nothing is re-tested. A missing input ends with a message naming it (exit 2). Without a
+Hangul font (--font, or one of FONT_CANDIDATES) the labels fall back to matplotlib's default.
 """
 from __future__ import annotations
 
@@ -75,39 +78,37 @@ S7_STATS = {
     "C5": ("posthoc", "llama3b_q4_vs_f16_S7"),
     "C4": ("posthoc", "gemma4b_q4_vs_f16_S7"),
 }
-# fig3 rows: (group, ((label, (source, name)), ...)); every difference is setting - f16-f16
-EFFECT_ROWS = (
-    ("등록 실험 · Llama 3.1 8B", (
-        ("4비트 · 문장·숫자·해시 (확증 H2)", ("confirmatory", "H2")),
-        ("8비트 · 문장·숫자·해시", ("run1", "C1 q8_0-q8_0 vs f16-f16 [S1+S2+S3]")),
-        ("K만 4비트 · 문장·숫자·해시", ("run1", "C1 q4_0-f16 vs f16-f16 [S1+S2+S3]")),
-        ("V만 4비트 · 문장·숫자·해시", ("run1", "C1 f16-q4_0 vs f16-f16 [S1+S2+S3]")),
-        ("4비트 · 실제 로그 IP", ("run1", "C1 q4_0-q4_0 vs f16-f16 [S6]")),
-        ("4비트 · 해시 (8비트 가중치)", ("run1", "C2 q4_0-q4_0 vs f16-f16 [S3]")),
-    )),
-    ("등록 실험 · Gemma 3 12B (탐색)", (
-        ("4비트 · 문장", ("run1", "C3 q4_0-q4_0 vs f16-f16 [S1]")),
-        ("4비트 · 숫자", ("run1", "C3 q4_0-q4_0 vs f16-f16 [S2]")),
-        ("4비트 · 해시", ("run1", "C3 q4_0-q4_0 vs f16-f16 [S3]")),
-    )),
-    ("사후 탐색 1·2차", (
-        ("Gemma 12B 8비트 · 문장", ("posthoc", "gemma_q8_vs_f16_S1")),
-        ("Gemma 12B K만 4비트 · 문장", ("posthoc", "gemma_konly_vs_f16_S1")),
-        ("Gemma 12B V만 4비트 · 문장", ("posthoc", "gemma_vonly_vs_f16_S1")),
-        ("Gemma 12B 4비트, 회전 끔 · 문장", ("posthoc", "gemma_q4_rotoff_vs_f16_S1")),
-        ("Llama 8B 4비트, 회전 끔 · 문장·숫자·해시", ("posthoc", "llama_q4_rotoff_vs_f16_S1S2S3")),
-        ("Gemma 12B 4비트 · 문장, 재확인 세트 1", ("posthoc", "gemma_q4_vs_f16_S1_rep2")),
-        ("Llama 8B 4비트 · 비슷한 줄", ("posthoc", "llama_q4_vs_f16_S7")),
-        ("Gemma 12B 4비트 · 비슷한 줄", ("posthoc", "gemma_q4_vs_f16_S7")),
-    )),
-    ("사후 탐색 3차", (
-        ("Gemma 12B 4비트 · 문장, 재확인 3세트 합침", ("posthoc", "gemma_q4_vs_f16_S1_rep_pooled")),
-        ("Gemma 4B 4비트 · 문장", ("posthoc", "gemma4b_q4_vs_f16_S1")),
-        ("Gemma 4B 4비트 · 비슷한 줄", ("posthoc", "gemma4b_q4_vs_f16_S7")),
-        ("Llama 3B 4비트 · 문장", ("posthoc", "llama3b_q4_vs_f16_S1")),
-        ("Llama 3B 4비트 · 비슷한 줄", ("posthoc", "llama3b_q4_vs_f16_S7")),
-    )),
+# fig3 grid: q4_0-q4_0 - f16-f16 per model (rows, MODELS order) x needle (columns);
+# a cell without an entry was not measured. Gemma 12B's sentence cell is the pooled
+# replication (3 task sets), the strongest test of it.
+EFFECT_COLS = (("문장", "S1"), ("7자리 숫자", "S2"), ("32자리 해시", "S3"),
+               ("실제 로그 IP", "S6"), ("비슷한 줄 8개", "S7"))
+EFFECT_GRID = {
+    "C1": {"S1": ("run1", "C1 q4_0-q4_0 vs f16-f16 [S1]"),
+           "S2": ("run1", "C1 q4_0-q4_0 vs f16-f16 [S2]"),
+           "S3": ("run1", "C1 q4_0-q4_0 vs f16-f16 [S3]"),
+           "S6": ("run1", "C1 q4_0-q4_0 vs f16-f16 [S6]"),
+           "S7": ("posthoc", "llama_q4_vs_f16_S7")},
+    "C3": {"S1": ("posthoc", "gemma_q4_vs_f16_S1_rep_pooled"),
+           "S2": ("run1", "C3 q4_0-q4_0 vs f16-f16 [S2]"),
+           "S3": ("run1", "C3 q4_0-q4_0 vs f16-f16 [S3]"),
+           "S7": ("posthoc", "gemma_q4_vs_f16_S7")},
+    "C5": {"S1": ("posthoc", "llama3b_q4_vs_f16_S1"), "S7": ("posthoc", "llama3b_q4_vs_f16_S7")},
+    "C4": {"S1": ("posthoc", "gemma4b_q4_vs_f16_S1"), "S7": ("posthoc", "gemma4b_q4_vs_f16_S7")},
+}
+EFFECT_LIMIT = 6.0               # %p at the ends of the diverging color scale
+# fig5: (title, combo, kv, ((run_id, tasks_dir, job), ...)) of the S1 depth grids
+DEPTH_SOURCES = (
+    ("Llama 3.1 8B · 압축 없음", "C1", F16, (("run1", "tasks", "phase1"),)),
+    ("Llama 3.1 8B · 4비트", "C1", Q4, (("run1", "tasks", "phase1"),)),
+    ("Gemma 3 12B · 압축 없음", "C3", F16, (("run_rep2", "tasks_rep2", "phase12"),
+                                         ("run_rep3", "tasks_rep3", "phase19"),
+                                         ("run_rep4", "tasks_rep4", "phase20"))),
+    ("Gemma 3 12B · 4비트", "C3", Q4, (("run_rep2", "tasks_rep2", "phase12"),
+                                     ("run_rep3", "tasks_rep3", "phase19"),
+                                     ("run_rep4", "tasks_rep4", "phase20"))),
 )
+DEPTH_LABELS = ("0%", "25%", "50%", "75%", "100%")
 # fig2 panels: (title, scenario, KV settings)
 REGISTERED_PANELS = (
     ("문장 (S1)", "S1", (F16, Q8, Q4)),
@@ -133,6 +134,8 @@ BLUE, ORANGE, AQUA, YELLOW, MAGENTA, GREEN = (
     "#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300")
 INK, INK_2, MUTED = "#0b0b0b", "#52514e", "#898781"
 GRID, BASELINE, SURFACE, WASH = "#e1e0d9", "#c3c2b7", "#ffffff", "#f0efec"
+RED = "#e34948"          # the diverging pair's warm pole (palette slot 8)
+EMPTY = "#f7f6f3"        # a grid cell that was not measured
 KV_STYLE = {
     F16: (BLUE, "o", "압축 없음 (f16)"),
     Q4: (ORANGE, "s", "4비트 (q4_0)"),
@@ -270,7 +273,7 @@ def read_stats(run1: dict, posthoc_dir: Path) -> dict[tuple[str, str], tuple]:
                                              float(r["diff_ci_high"]),
                                              float(holm) if holm not in ("", "-", "None") else None)
     needed = list(S1_STATS.values()) + list(S7_STATS.values()) + [
-        key for _, rows in EFFECT_ROWS for _, key in rows]
+        key for cells in EFFECT_GRID.values() for key in cells.values()]
     for key in needed:
         if key not in out:
             raise FigureInputError(f"no comparison {key[1]} ({key[0]})")
@@ -308,9 +311,15 @@ def read_verify_points(verify_dir: Path) -> dict[str, dict]:
     return out
 
 
-def verifier_by_scenario(work: Path) -> dict[str, dict]:
-    """Descriptive: the verifier metrics of the test runs split into S1 and S7, from the same
-    checks as analyze-verify (memcliff.verify). Needs the repository on the Python path."""
+CONFIDENCE_GROUPS = ("정답", "문장(S1) 오답", "비슷한 줄(S7) 오답")
+CONFIDENCE_THRESHOLD = 0.79      # docs/verifier_plan.md (memcliff.verify.CONF_THRESHOLD)
+
+
+def verifier_details(work: Path) -> dict:
+    """Descriptive views of the verifier's test runs, from the same checks as analyze-verify
+    (memcliff.verify; needs the repository on the Python path): "S1" and "S7" -> metrics like
+    read_verify_points, and "confidence" -> {CONFIDENCE_GROUPS label: confidences} of the
+    correct answers and of the non-refusal wrong answers of S1 and of S7."""
     import pandas as pd
     from memcliff import verify
 
@@ -322,12 +331,44 @@ def verifier_by_scenario(work: Path) -> dict[str, dict]:
             raise FigureInputError(f"verifier: {run_id}: {info['detail']}")
         parts.append(checked)
     checked = pd.concat(parts, ignore_index=True)
-    out = {}
+    out: dict = {}
     for scenario in ("S1", "S7"):
         m = verify.group_metrics(checked[checked["scenario"] == scenario])
         out[scenario] = {"warn": m["warn_rate"], "warn_ci": tuple(m["warn_rate_ci"]),
                          "recall": m["recall"], "recall_ci": tuple(m["recall_ci"]),
                          "n_target": m["n_target"], "n_caught": m["n_caught"]}
+    correct = checked["correct"].astype(bool)
+    target = ~correct & (checked["failure"] != "refusal")
+    known = checked["confidence"].notna()
+    out["confidence"] = {
+        CONFIDENCE_GROUPS[0]: checked.loc[correct & known, "confidence"].astype(float).tolist(),
+        CONFIDENCE_GROUPS[1]: checked.loc[target & known & (checked["scenario"] == "S1"),
+                                          "confidence"].astype(float).tolist(),
+        CONFIDENCE_GROUPS[2]: checked.loc[target & known & (checked["scenario"] == "S7"),
+                                          "confidence"].astype(float).tolist(),
+    }
+    return out
+
+
+def depth_grids(work: Path) -> dict[tuple[str, str], dict[tuple[int, int], tuple[int, int]]]:
+    """(combo, kv) of DEPTH_SOURCES -> {(length, depth_idx): (wrong, n)} of the S1 trials,
+    summed over the listed task sets (memcliff.analysis.load_all; needs the repository)."""
+    from memcliff.analysis import load_all
+
+    out: dict = {}
+    for _, combo, kv, sources in DEPTH_SOURCES:
+        cells: dict[tuple[int, int], tuple[int, int]] = {}
+        for run_id, tasks_dir, job in sources:
+            df = load_all([work / "results" / run_id], work / tasks_dir).df
+            part = df[(df["job"] == job) & (df["combo"] == combo) & (df["kv"] == kv)
+                      & (df["scenario"] == "S1")]
+            if not len(part):
+                raise FigureInputError(f"no S1 trials for {run_id} {job} {combo} {kv}")
+            for (length, depth), g in part.groupby(["length", "depth_idx"]):
+                w, n = cells.get((int(length), int(depth)), (0, 0))
+                cells[(int(length), int(depth))] = (w + int((~g["correct"].astype(bool)).sum()),
+                                                    n + len(g))
+        out[(combo, kv)] = cells
     return out
 
 
@@ -511,49 +552,109 @@ def figure_registered(rates: dict, stem: Path) -> list[Path]:
     return _save(fig, stem)
 
 
-def figure_effects(stats: dict, stem: Path) -> list[Path]:
-    """Forest plot: every compression comparison (setting - f16), grouped by analysis."""
-    rows = []                       # (y, label, stats or None for a group header)
-    for group, items in EFFECT_ROWS:
-        rows.append((group, None))
-        rows += [(label, stats[key]) for label, key in items]
-    n = len(rows)
-    fig, ax = plt.subplots(figsize=(WIDTH, 0.2 * n + 0.9))
-    fig.subplots_adjust(left=0.39, right=0.78, top=0.92, bottom=0.07)
-    ax.axvline(0, color=INK_2, lw=0.7, zorder=1)
-    for i, (label, s) in enumerate(rows):
-        y = n - 1 - i
-        if s is None:
-            ax.text(-0.66, y, label, transform=ax.get_yaxis_transform(), ha="left",
-                    va="center", fontsize=7.4, fontweight="bold", color=INK)
-            continue
-        d, lo, hi, corrected = s
-        sig = corrected is not None and corrected < 0.05
-        ax.plot([lo * 100, hi * 100], [y, y], color=BLUE if sig else INK_2, lw=1.1,
-                solid_capstyle="round", zorder=2)
-        ax.plot(d * 100, y, marker="o", ms=4.6, mec=BLUE if sig else INK_2, mew=1.0,
-                color=BLUE if sig else SURFACE, zorder=3)
-        ax.text(-0.63, y, label, transform=ax.get_yaxis_transform(), ha="left", va="center",
-                fontsize=7, color=INK_2)
-        note = f"{pp(d)} [{pp(lo)}, {pp(hi)}]"
-        if corrected is not None:
-            note += f"   Holm p={corrected:.3f}" if corrected < 0.1 else ""
-        ax.text(1.02, y, note, transform=ax.get_yaxis_transform(), ha="left", va="center",
-                fontsize=6.6, color=INK if sig else INK_2, fontweight="bold" if sig else "normal")
-    ax.set_ylim(-0.7, n - 0.3)
-    ax.set_yticks([])
-    ax.set_xlim(-11.5, 4.5)
-    ax.set_xticks((-10, -8, -6, -4, -2, 0, 2, 4))
-    ax.set_xlabel("압축 설정 – 압축 없음, 정답률 차이 (%p)")
-    ax.text(1.02, n - 0.3, "차이 [95% 구간]", transform=ax.get_yaxis_transform(), ha="left",
-            va="bottom", fontsize=6.6, color=MUTED)
-    _axes(ax, grid="x")
-    ax.spines["left"].set_visible(False)
-    handles = [Line2D([], [], color=BLUE, marker="o", ms=4.6, lw=1.1, label="보정 후 유의 (Holm p < 0.05)"),
-               Line2D([], [], color=INK_2, marker="o", ms=4.6, mfc=SURFACE, lw=1.1,
-                      label="유의하지 않음 또는 보정 없음")]
-    fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.03, 0.998), ncol=2,
-               columnspacing=1.6, handletextpad=0.5)
+def _ink_on(rgba) -> str:
+    """Text color on a filled cell: near-black on light fills, white on dark ones."""
+    r, g, b = rgba[:3]
+    return INK if 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.55 else SURFACE
+
+
+def figure_effect_grid(stats: dict, stem: Path) -> list[Path]:
+    """q4_0-q4_0 - f16-f16 per model x needle: diverging colors (red: 4-bit worse), the
+    difference and its 95 % interval in each cell, a frame on corrected-significant cells."""
+    from matplotlib.colors import LinearSegmentedColormap, Normalize
+
+    cmap = LinearSegmentedColormap.from_list("diverging", (RED, WASH, BLUE))
+    norm = Normalize(-EFFECT_LIMIT, EFFECT_LIMIT)
+    fig, ax = plt.subplots(figsize=(WIDTH, 2.75))
+    fig.subplots_adjust(left=0.15, right=0.86, top=0.86, bottom=0.04)
+    n_rows, n_cols = len(MODELS), len(EFFECT_COLS)
+    for i, (combo, _) in enumerate(MODELS):
+        for j, (_, scenario) in enumerate(EFFECT_COLS):
+            key = EFFECT_GRID[combo].get(scenario)
+            if key is None:
+                ax.add_patch(Rectangle((j, i), 1, 1, fc=EMPTY, ec=SURFACE, lw=2.5, zorder=1))
+                ax.text(j + 0.5, i + 0.5, "안 잼", ha="center", va="center", fontsize=6.6,
+                        color=MUTED, zorder=3)
+                continue
+            d, lo, hi, corrected = stats[key]
+            sig = corrected is not None and corrected < 0.05
+            face = cmap(norm(max(-EFFECT_LIMIT, min(EFFECT_LIMIT, d * 100))))
+            ax.add_patch(Rectangle((j, i), 1, 1, fc=face, ec=SURFACE, lw=2.5, zorder=1))
+            if sig:
+                ax.add_patch(Rectangle((j + 0.04, i + 0.06), 0.92, 0.88, fc="none", ec=INK,
+                                       lw=1.2, zorder=2))
+            ink = _ink_on(face)
+            ax.text(j + 0.5, i + 0.4, f"{pp(d)}" + ("*" if sig else ""), ha="center",
+                    va="center", fontsize=8.6, fontweight="bold", color=ink, zorder=3)
+            ax.text(j + 0.5, i + 0.7, f"[{pp(lo)}, {pp(hi)}]", ha="center", va="center",
+                    fontsize=6.3, color=ink, zorder=3)
+    ax.set_xlim(0, n_cols)
+    ax.set_ylim(n_rows, 0)
+    ax.set_xticks([j + 0.5 for j in range(n_cols)])
+    ax.set_xticklabels([label for label, _ in EFFECT_COLS], fontsize=7.4, color=INK)
+    ax.xaxis.tick_top()
+    ax.set_yticks([i + 0.5 for i in range(n_rows)])
+    ax.set_yticklabels([name for _, name in MODELS], fontsize=7.6, color=INK)
+    ax.tick_params(length=0)
+    for side in ax.spines.values():
+        side.set_visible(False)
+    cax = fig.add_axes((0.885, 0.12, 0.018, 0.66))
+    bar = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax)
+    bar.set_ticks((-6, -3, 0, 3, 6))
+    bar.set_ticklabels(("–6", "–3", "0", "+3", "+6"))
+    bar.outline.set_visible(False)
+    bar.ax.tick_params(length=0, labelsize=6.6)
+    bar.set_label("4비트 – 압축 없음 (%p)", fontsize=7, color=INK_2)
+    return _save(fig, stem)
+
+
+def figure_depth(grids: dict, stem: Path) -> list[Path]:
+    """S1 wrong answers by needle depth (rows) x length (columns): one panel per model and
+    KV setting, a one-hue sequential scale of the wrong share, wrong counts in the cells."""
+    from matplotlib.colors import LinearSegmentedColormap
+
+    cmap = LinearSegmentedColormap.from_list("wrong", (EMPTY, "#f6b293", ORANGE, "#a8441c"))
+    fig, axes = plt.subplots(2, 2, figsize=(WIDTH, 3.9), sharex=True, sharey=True)
+    fig.subplots_adjust(left=0.09, right=0.87, top=0.9, bottom=0.13, hspace=0.42, wspace=0.14)
+    image = None
+    for idx, (ax, (title, combo, kv, _)) in enumerate(zip(axes.flat, DEPTH_SOURCES)):
+        cells = grids[(combo, kv)]
+        grid = []
+        for depth in range(len(DEPTH_LABELS)):
+            row = []
+            for length in LENGTHS:
+                if (length, depth) not in cells:
+                    raise FigureInputError(f"no S1 trials for {combo} {kv} at {length}, depth {depth}")
+                wrong, n = cells[(length, depth)]
+                row.append(wrong / n * 100)
+                if wrong:
+                    ax.text(LENGTHS.index(length), depth, str(wrong), ha="center", va="center",
+                            fontsize=6.2, color=_ink_on(cmap(wrong / n)))
+            grid.append(row)
+        image = ax.imshow(grid, cmap=cmap, vmin=0, vmax=100, aspect="auto")
+        ax.set_xticks(range(len(LENGTHS)))
+        ax.set_xticklabels(LENGTH_LABELS, fontsize=6.4)
+        ax.set_yticks(range(len(DEPTH_LABELS)))
+        ax.set_yticklabels(DEPTH_LABELS, fontsize=6.6)
+        ax.set_xticks([x - 0.5 for x in range(1, len(LENGTHS))], minor=True)
+        ax.set_yticks([y - 0.5 for y in range(1, len(DEPTH_LABELS))], minor=True)
+        ax.grid(which="minor", color=SURFACE, lw=1.5)
+        ax.tick_params(which="both", length=0)
+        for side in ax.spines.values():
+            side.set_visible(False)
+        n = next(iter(cells.values()))[1]
+        _panel(ax, "abcd"[idx], title)
+        ax.text(1.0, 1.04, f"칸마다 {n}번", transform=ax.transAxes, ha="right", va="bottom",
+                fontsize=6.3, color=MUTED)
+        if idx % 2 == 0:
+            ax.set_ylabel("바늘 위치 (문서 앞 → 뒤)")
+        if idx >= 2:
+            ax.set_xlabel("문서 길이 (토큰)")
+    cax = fig.add_axes((0.895, 0.2, 0.018, 0.6))
+    bar = fig.colorbar(image, cax=cax)
+    bar.outline.set_visible(False)
+    bar.ax.tick_params(length=0, labelsize=6.6)
+    bar.set_label("틀린 비율 (%)", fontsize=7, color=INK_2)
     return _save(fig, stem)
 
 
@@ -628,47 +729,79 @@ def figure_speed(speed: dict, stem: Path) -> list[Path]:
     return _save(fig, stem)
 
 
-def figure_verifier(points: dict, scenarios: dict, stem: Path) -> list[Path]:
-    """Warning rate vs non-refusal wrong answers caught, with the pre-registered target
-    region (recall >= 50 % at warnings <= 20 %)."""
-    fig, ax = plt.subplots(figsize=(WIDTH * 0.62, 3.0))
-    fig.subplots_adjust(left=0.14, right=0.97, top=0.9, bottom=0.15)
-    ax.add_patch(Rectangle((0, 50), 20, 50, color=WASH, lw=0, zorder=0))
-    ax.text(1, 98, "미리 정한 '도움이 된다' 영역\n(경고 20% 이하, 오답 50% 이상)", fontsize=6.2,
-            color=INK_2, va="top")
-    # label offsets (points) and alignment, placed by hand around the six points
-    series = (
-        ("reference_all", "기준 데이터 (등록 실험)", MUTED, "o", False, (7, 9), "left"),
-        ("test_all", "사후 전체", BLUE, "o", True, (-8, -9), "right"),
-        ("test_C1", "사후 · Llama 3.1 8B", BLUE, "^", True, (0, -13), "center"),
-        ("test_C3", "사후 · Gemma 3 12B", BLUE, "v", True, (8, -4), "left"),
-    )
-    groups = [(points[k], *rest) for k, *rest in series]
-    groups += [(scenarios["S1"], "사후 · 문장 (S1, 기술)", ORANGE, "s", True, (8, 0), "left"),
-               (scenarios["S7"], "사후 · 비슷한 줄 (S7, 기술)", ORANGE, "D", True, (8, 0), "left")]
-    for p, label, color, marker, filled, offset, ha in groups:
-        x, y = p["warn"] * 100, p["recall"] * 100
-        (xl, xh), (yl, yh) = p["warn_ci"], p["recall_ci"]
-        ax.errorbar(x, y, xerr=[[x - xl * 100], [xh * 100 - x]], yerr=[[y - yl * 100], [yh * 100 - y]],
-                    fmt="none", ecolor=color, elinewidth=0.7, alpha=0.7, zorder=2)
-        ax.plot(x, y, marker=marker, ms=5.5, color=color if filled else SURFACE, mec=color,
-                mew=1.0, zorder=3)
-        ax.annotate(f"{label}  {p['n_caught']}/{p['n_target']}", (x, y), xytext=offset,
-                    textcoords="offset points", fontsize=6.3, color=INK_2, va="center", ha=ha,
-                    bbox={"boxstyle": "square,pad=0.1", "fc": SURFACE, "ec": "none", "alpha": 0.8})
-    ax.set_xlim(0, 40)
-    ax.set_ylim(0, 100)
-    ax.set_xlabel("경고를 붙인 답의 비율 (%)")
-    ax.set_ylabel("거절 아닌 오답 중 경고가 붙은 비율 (%)")
-    _axes(ax, grid="both")
+def figure_verifier(points: dict, details: dict, stem: Path) -> list[Path]:
+    """(a) non-refusal wrong answers caught and (b) warning rate per group, with the
+    pre-registered lines (50 % caught, 20 % warned); (c) cumulative distributions of the
+    confidence of correct answers and of S1 / S7 wrong answers, with the 0.79 threshold."""
+    bar = "#9ec5f4"                      # blue ramp step 200: light, so the interval reads on it
+    rows = (("등록 실험 (기준)", points["reference_all"], BASELINE),
+            ("사후 전체", points["test_all"], bar),
+            ("사후 · Llama 3.1 8B", points["test_C1"], bar),
+            ("사후 · Gemma 3 12B", points["test_C3"], bar),
+            ("사후 · 문장 S1", details["S1"], bar),
+            ("사후 · 비슷한 줄 S7", details["S7"], bar))
+    fig = plt.figure(figsize=(WIDTH, 2.95))
+    gs = fig.add_gridspec(1, 2, width_ratios=(1.15, 0.85), wspace=0.3,
+                          left=0.185, right=0.6, top=0.84, bottom=0.3)
+    gs_c = fig.add_gridspec(1, 1, left=0.7, right=0.985, top=0.84, bottom=0.3)
+    ax_a = fig.add_subplot(gs[0, 0])
+    ax_b = fig.add_subplot(gs[0, 1], sharey=ax_a)
+    ys = range(len(rows))
+    for ax, key, ci, line, line_label, letter, title, xmax in (
+            (ax_a, "recall", "recall_ci", 50, "기준 50%", "a", "잡은 오답 비율", 100),
+            (ax_b, "warn", "warn_ci", 20, "한도 20%", "b", "경고를 붙인 비율", 40)):
+        for y, (_, p, color) in zip(ys, rows):
+            v, (lo, hi) = p[key] * 100, p[ci]
+            ax.barh(y, v, height=0.56, color=color, lw=0, zorder=2)
+            ax.errorbar(v, y, xerr=[[v - lo * 100], [hi * 100 - v]], fmt="none", ecolor=INK,
+                        elinewidth=0.7, capsize=2, capthick=0.7, zorder=3)
+            # the values sit in a column right of the axes, clear of bars and lines
+            ax.text(xmax * 1.03, y, f"{v:.0f}%", va="center", fontsize=6.6, color=INK,
+                    clip_on=False)
+        ax.axvline(line, color=RED, lw=0.9, zorder=4)
+        ax.text(line + xmax * 0.015, -0.75, line_label, ha="left", va="bottom", fontsize=6.3,
+                color=RED)
+        for sep in (0.5, 3.5):
+            ax.axhline(sep, color=GRID, lw=0.8, zorder=1)
+        ax.set_xlim(0, xmax)
+        ax.set_xlabel("%")
+        ax.grid(axis="x", color=GRID, lw=0.5)
+        ax.set_axisbelow(True)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        ax.tick_params(axis="y", length=0)
+        _panel(ax, letter, title, x=-0.03, y=1.1)
+    ax_a.set_ylim(len(rows) - 0.5, -0.9)
+    ax_a.set_yticks(list(ys))
+    ax_a.set_yticklabels([label for label, _, _ in rows], fontsize=6.9, color=INK)
+    plt.setp(ax_b.get_yticklabels(), visible=False)
+
+    ax_c = fig.add_subplot(gs_c[0, 0])
+    for (label, values), color in zip(details["confidence"].items(), (MUTED, BLUE, ORANGE)):
+        if not values:
+            continue
+        xs = sorted(values)
+        ax_c.step(xs, [(i + 1) / len(xs) for i in range(len(xs))], where="post", color=color,
+                  lw=1.4, label=f"{label} (n={len(xs)})")
+    ax_c.axvline(CONFIDENCE_THRESHOLD, color=RED, lw=0.9)
+    ax_c.text(CONFIDENCE_THRESHOLD - 0.02, 1.02, f"경고 기준 {CONFIDENCE_THRESHOLD}", ha="right",
+              va="bottom", fontsize=6.3, color=RED)
+    ax_c.set_xlim(0, 1)
+    ax_c.set_ylim(0, 1)
+    ax_c.set_xlabel("확신도 (1위 – 2위 확률, 토큰 평균)")
+    _axes(ax_c, grid="both")
+    _panel(ax_c, "c", "확신도 누적분포", x=-0.03, y=1.1)
+    fig.legend(*ax_c.get_legend_handles_labels(), loc="lower right", bbox_to_anchor=(0.995, 0.0),
+               ncol=3, columnspacing=1.4, handlelength=1.6)
     return _save(fig, stem)
 
 
 # ---------------------------------------------------------------- build
-def build(work: Path, out: Path, font: str | None = None, scenarios: dict | None = None
-          ) -> list[Path]:
-    """Read the inputs under `work` and write the seven figures to `out`; returns the files.
-    `scenarios` (fig7's S1/S7 split) is computed with verifier_by_scenario when not given."""
+def build(work: Path, out: Path, font: str | None = None, verifier: dict | None = None,
+          depth: dict | None = None) -> list[Path]:
+    """Read the inputs under `work` and write the eight figures to `out`; returns the files.
+    `verifier` (verifier_details) and `depth` (depth_grids) re-read per-trial results and
+    are computed here when not given."""
     analysis = work / "analysis"
     run1 = _read_json(analysis / "run1" / "summary.json")
     posthoc = _read_json(analysis / "posthoc" / "summary.json")
@@ -681,8 +814,10 @@ def build(work: Path, out: Path, font: str | None = None, scenarios: dict | None
     verify_points = read_verify_points(analysis / "verify")
     s1 = {c: {kv: pooled(counts, S1_SOURCES[c], c, kv, "S1") for kv in (F16, Q4)} for c, _ in MODELS}
     s7 = {c: {kv: pooled(counts, S7_SOURCES[c], c, kv, "S7") for kv in (F16, Q4)} for c, _ in MODELS}
-    if scenarios is None:
-        scenarios = verifier_by_scenario(work)
+    if verifier is None:
+        verifier = verifier_details(work)
+    if depth is None:
+        depth = depth_grids(work)
     n_s1 = {c: f"길이마다 {s1[c][F16][LENGTHS[0]][1]}번" for c, _ in MODELS}
     n_s1["C3"] += " (과제 3세트)"
     n_s7 = {c: f"길이마다 {s7[c][F16][LENGTHS[0]][1]}번" for c, _ in MODELS}
@@ -691,13 +826,14 @@ def build(work: Path, out: Path, font: str | None = None, scenarios: dict | None
     setup_style(font)
     written = figure_memory(memory, fits, out / "fig1_memory")
     written += figure_registered(rates, out / "fig2_registered")
-    written += figure_effects(stats, out / "fig3_effects")
+    written += figure_effect_grid(stats, out / "fig3_effects")
     written += figure_curves(s1, {c: stats[S1_STATS[c]] for c, _ in MODELS}, n_s1,
                              out / "fig4_sentence", distractor=False)
+    written += figure_depth(depth, out / "fig5_depth")
     written += figure_curves(s7, {c: stats[S7_STATS[c]] for c, _ in MODELS}, n_s7,
-                             out / "fig5_similar", distractor=True)
-    written += figure_speed(speed, out / "fig6_speed")
-    written += figure_verifier(verify_points, scenarios, out / "fig7_verifier")
+                             out / "fig6_similar", distractor=True)
+    written += figure_speed(speed, out / "fig7_speed")
+    written += figure_verifier(verify_points, verifier, out / "fig8_verifier")
     return written
 
 
