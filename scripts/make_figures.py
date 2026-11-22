@@ -107,6 +107,10 @@ DEPTH_SOURCES = (
     ("Gemma 3 12B · 4비트", "C3", Q4, (("run_rep2", "tasks_rep2", "phase12"),
                                      ("run_rep3", "tasks_rep3", "phase19"),
                                      ("run_rep4", "tasks_rep4", "phase20"))),
+    ("Llama 3.2 3B · 압축 없음", "C5", F16, (("run_post3", "tasks", "phase18"),)),
+    ("Llama 3.2 3B · 4비트", "C5", Q4, (("run_post3", "tasks", "phase18"),)),
+    ("Gemma 3 4B · 압축 없음", "C4", F16, (("run_post3", "tasks", "phase17"),)),
+    ("Gemma 3 4B · 4비트", "C4", Q4, (("run_post3", "tasks", "phase17"),)),
 )
 DEPTH_LABELS = ("0%", "25%", "50%", "75%", "100%")
 # fig2 panels: (title, scenario, KV settings)
@@ -356,10 +360,14 @@ def depth_grids(work: Path) -> dict[tuple[str, str], dict[tuple[int, int], tuple
     from memcliff.analysis import load_all
 
     out: dict = {}
+    loaded: dict[tuple[str, str], object] = {}
     for _, combo, kv, sources in DEPTH_SOURCES:
         cells: dict[tuple[int, int], tuple[int, int]] = {}
         for run_id, tasks_dir, job in sources:
-            df = load_all([work / "results" / run_id], work / tasks_dir).df
+            if (run_id, tasks_dir) not in loaded:
+                loaded[(run_id, tasks_dir)] = load_all([work / "results" / run_id],
+                                                       work / tasks_dir).df
+            df = loaded[(run_id, tasks_dir)]
             part = df[(df["job"] == job) & (df["combo"] == combo) & (df["kv"] == kv)
                       & (df["scenario"] == "S1")]
             if not len(part):
@@ -614,8 +622,12 @@ def figure_depth(grids: dict, stem: Path) -> list[Path]:
     from matplotlib.colors import LinearSegmentedColormap
 
     cmap = LinearSegmentedColormap.from_list("wrong", (EMPTY, "#f6b293", ORANGE, "#a8441c"))
-    fig, axes = plt.subplots(2, 2, figsize=(WIDTH, 3.9), sharex=True, sharey=True)
-    fig.subplots_adjust(left=0.09, right=0.87, top=0.9, bottom=0.13, hspace=0.42, wspace=0.14)
+    n_rows = (len(DEPTH_SOURCES) + 1) // 2
+    height = 1.55 * n_rows + 0.7
+    fig, axes = plt.subplots(n_rows, 2, figsize=(WIDTH, height), sharex=True, sharey=True,
+                             squeeze=False)
+    fig.subplots_adjust(left=0.09, right=0.87, top=1 - 0.32 / height, bottom=0.55 / height,
+                        hspace=0.5, wspace=0.14)
     image = None
     for idx, (ax, (title, combo, kv, _)) in enumerate(zip(axes.flat, DEPTH_SOURCES)):
         cells = grids[(combo, kv)]
@@ -643,14 +655,14 @@ def figure_depth(grids: dict, stem: Path) -> list[Path]:
         for side in ax.spines.values():
             side.set_visible(False)
         n = next(iter(cells.values()))[1]
-        _panel(ax, "abcd"[idx], title)
+        _panel(ax, "abcdefgh"[idx], title)
         ax.text(1.0, 1.04, f"칸마다 {n}번", transform=ax.transAxes, ha="right", va="bottom",
                 fontsize=6.3, color=MUTED)
         if idx % 2 == 0:
-            ax.set_ylabel("바늘 위치 (문서 앞 → 뒤)")
-        if idx >= 2:
+            ax.set_ylabel("바늘 위치\n(문서 앞 → 뒤)")
+        if idx >= len(DEPTH_SOURCES) - 2:
             ax.set_xlabel("문서 길이 (토큰)")
-    cax = fig.add_axes((0.895, 0.2, 0.018, 0.6))
+    cax = fig.add_axes((0.895, 0.3, 0.018, 0.4))
     bar = fig.colorbar(image, cax=cax)
     bar.outline.set_visible(False)
     bar.ax.tick_params(length=0, labelsize=6.6)
