@@ -85,13 +85,15 @@ DEFAULT_RUNS = ((POST_RUN_ID, DEFAULT_TASKS_DIR), (ROTATION_RUN_ID, DEFAULT_TASK
                 (REPLICATION_RUN_ID, REPLICATION_TASKS_DIR))
 # The test data of docs/verifier_plan.md (시험 데이터), from config: the job folders each test
 # run holds when every post-hoc phase of batches 1-2 (POSTHOC_BATCH12_PHASES; later batches
-# are not test data) has run. run_rot: the rotation-off phases, run_rep2: the replication
-# phases (task set tasks_rep2), run_post: the other post-hoc phases (10, 11 of batch 1 and 15,
-# 16 of batch 2). The verdicts are final only when all of them are loaded.
+# are not test data) has run. run_rot: the rotation-off phases of batches 1-2 (not batch 4's
+# 24, run_rot4), run_rep2: the replication phases (task set tasks_rep2), run_post: the other
+# post-hoc phases (10, 11 of batch 1 and 15, 16 of batch 2). The verdicts are final only when
+# all of them are loaded.
 PLANNED_JOBS: dict[str, tuple[str, ...]] = {
     POST_RUN_ID: tuple(f"phase{n}" for n in POSTHOC_BATCH12_PHASES
                        if n not in ROTATION_OFF_PHASES and n not in REPLICATION_PHASES),
-    ROTATION_RUN_ID: tuple(f"phase{n}" for n in ROTATION_OFF_PHASES),
+    ROTATION_RUN_ID: tuple(f"phase{n}" for n in ROTATION_OFF_PHASES
+                           if n in POSTHOC_BATCH12_PHASES),
     REPLICATION_RUN_ID: tuple(f"phase{n}" for n in REPLICATION_PHASES),
 }
 DEFAULT_REFERENCE = ((REGISTERED_RUN_ID, DEFAULT_TASKS_DIR),)

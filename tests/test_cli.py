@@ -17,7 +17,7 @@ import subprocess
 import tarfile
 import threading
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -27,9 +27,9 @@ from memcliff import cli, memory, runner
 from memcliff import tasks as tasks_mod
 from memcliff.cli import main
 from memcliff.config import (
-    COMBOS, DEFAULT_TASKS_DIR, LENGTHS, MEMORY_CURVE_CTXS, REGISTERED_PHASES, REGISTERED_RUN_ID,
-    REPLICATION_DOC_SHIFT, REPLICATION_PHASES, REPLICATION_SEED, REPLICATION_TASKS_DIR,
-    ROTATION_OFF_VAR, SEED, KVSpec, Scenario, ctx_ladder, trial_key,
+    COMBOS, DEFAULT_TASKS_DIR, LENGTHS, MEMORY_CURVE_CTXS, QWEN_LENGTHS, REGISTERED_PHASES,
+    REGISTERED_RUN_ID, REPLICATION_DOC_SHIFT, REPLICATION_PHASES, REPLICATION_SEED,
+    REPLICATION_TASKS_DIR, ROTATION_OFF_VAR, SEED, KVSpec, Scenario, ctx_ladder, trial_key,
 )
 from memcliff.runner import RunAborted, RunSummary
 from memcliff.server import (
@@ -885,7 +885,9 @@ def test_dry_run_kvs_override(monkeypatch, tmp_path):
     # post-hoc batch 3: no registered phase, so those of its phase (17, 18): S1 and S7 (no S2
     # or S3 tasks for these models)
     ("C4", "dry_run_C4", ["f16-f16", "q4_0-q4_0"], (S1, Scenario.S7)),
-    ("C5", "dry_run_C5", ["f16-f16", "q4_0-q4_0"], (S1, Scenario.S7))])
+    ("C5", "dry_run_C5", ["f16-f16", "q4_0-q4_0"], (S1, Scenario.S7)),
+    # post-hoc batch 4: the KV conditions of phases 23 and 24, the scenarios of phase 23
+    ("C6", "dry_run_C6", ["f16-f16", "q4_0-q4_0", "q4_0-f16", "f16-q4_0"], (S2, Scenario.S7))])
 def test_dry_run_combo_uses_its_model_kvs_and_folder(monkeypatch, tmp_path, combo, folder, kvs,
                                                      scenarios):
     monkeypatch.chdir(tmp_path)
@@ -916,11 +918,17 @@ def test_combo_kvs_and_dry_run_scenarios():
     assert [p.number for p in cli._combo_phases("C4")] == [17]
     assert [p.number for p in cli._combo_phases("C5")] == [18, 22]
     assert [p.number for p in cli._combo_phases("C3")] == [4, 9]
+    # C6 (batch 4 only): phases 23 and 24, their KV conditions once each in phase order (24's
+    # q4_0-q4_0 with rotation off is 23's condition: dry-run does not try rotation off)
+    assert [p.number for p in cli._combo_phases("C6")] == [23, 24]
+    assert labels("C6") == ["f16-f16", "q4_0-q4_0", "q4_0-f16", "f16-q4_0"]
     # C5's dry-run stays that of its first phase (18: S1, S7), as run_post3/dry_run_C5 ran it;
-    # its S7h phase 22 (batch 4) adds no scenario to it
+    # its S7h phase 22 (batch 4) adds no scenario to it. C6: phase 23's (S2, S7)
     assert {c: cli._dry_run_scenarios(COMBOS[c]) for c in COMBOS} == {
         "C1": (S1, S2, S3), "C2": (S1, S3), "C3": (S1, S2, S3),
-        "C4": (S1, Scenario.S7), "C5": (S1, Scenario.S7)}
+        "C4": (S1, Scenario.S7), "C5": (S1, Scenario.S7), "C6": (S2, Scenario.S7)}
+    # the dry-run lengths are lengths of C6's phases
+    assert set(cli.DRY_RUN_LENGTHS) <= set(QWEN_LENGTHS)
 
 
 def test_dry_run_c4_message(monkeypatch, tmp_path, capsys):
@@ -929,6 +937,15 @@ def test_dry_run_c4_message(monkeypatch, tmp_path, capsys):
     assert main(["dry-run", "--combo", "C4", "--run-id", "run_post3"]) == 0
     assert ("dry-run: C4 x f16-f16, q4_0-q4_0 x S1, S7 x (2048, 8192) tokens, depth 0.5, rep 0 "
             "(8 trials)") in capsys.readouterr().out
+
+
+def test_dry_run_c6_message(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    seen = _capture_conditions(monkeypatch)
+    assert main(["dry-run", "--combo", "C6", "--run-id", "run_post4"]) == 0
+    assert ("dry-run: C6 x f16-f16, q4_0-q4_0, q4_0-f16, f16-q4_0 x S2, S7 x (2048, 8192) "
+            "tokens, depth 0.5, rep 0 (16 trials)") in capsys.readouterr().out
+    assert {j.out_dir for *_, j in seen} == {Path("results") / "run_post4" / "dry_run_C6"}
 
 
 def test_dry_run_kv_mismatch_names_the_combo_command(world, tmp_path, capsys):
@@ -1039,20 +1056,66 @@ def test_run_phase_numbers(monkeypatch, tmp_path, capsys):
         assert j.scenarios == (Scenario.S7H,)
         assert j.cells == cli._cells((Scenario.S7H,), LENGTHS, range(5), range(5))
         assert len(j.cells) == len(LENGTHS) * 5 * 5
+    # and phase 23 on C6 (Qwen2.5-7B): 4 KV conditions x S2, S7 at 2K-16K only, run_post4;
+    # phase 24: q4_0-q4_0 with rotation off, run_rot4
+    seen.clear()
+    assert main(["run", "--phase", "23", "--run-id", "run_post4"]) == 0
+    monkeypatch.setenv(ROTATION_OFF_VAR, "1")
+    assert main(["run", "--phase", "24", "--run-id", "run_rot4"]) == 0
+    assert [(c, kv) for c, kv, _, _ in seen] == [
+        ("C6", "f16-f16"), ("C6", "q4_0-q4_0"), ("C6", "q4_0-f16"), ("C6", "f16-q4_0"),
+        ("C6", "q4_0-q4_0")]
+    assert [j.out_dir for _, _, _, j in seen[3:]] == [
+        Path("results") / "run_post4" / "phase23", Path("results") / "run_rot4" / "phase24"]
+    for _, _, _, j in seen:
+        assert j.scenarios == (S2, Scenario.S7)
+        assert j.model_path.name == "Qwen2.5-7B-Instruct-Q4_K_M.gguf"
+        # 2 tasks x 4 lengths x 25 cells
+        assert j.cells == cli._cells((S2, Scenario.S7), QWEN_LENGTHS, range(5), range(5))
+        assert len(j.cells) == 2 * 4 * 25 and {c[1] for c in j.cells} == {2048, 4096, 8192, 16384}
+
+
+def test_run_cells_unchanged_but_for_phases_23_24(monkeypatch, tmp_path):
+    # Phase.lengths defaults to LENGTHS: the registered phases and those of batches 1-3 and
+    # batch 4's 21, 22 run the full grid of their scenarios as before; 23 and 24 QWEN_LENGTHS
+    monkeypatch.chdir(tmp_path)
+    args = cli._parser().parse_args(["run", "--phase", "1", "--run-id", "x"])
+    cells = {p.number: cli._phase_job(args, p).cells for p in cli.PHASES}
+    for p in cli.PHASES:
+        lengths = QWEN_LENGTHS if p.number in (23, 24) else LENGTHS
+        assert cells[p.number] == cli._cells(p.scenarios, lengths, range(5), range(5))
+    assert {n: len(c) for n, c in cells.items()} == {
+        1: 800, 2: 800, 3: 200, 4: 200, 5: 200, 6: 200, 7: 200, 8: 400, 9: 400,
+        10: 200, 11: 200, 12: 200, 13: 800, 14: 200, 15: 200, 16: 200,
+        17: 400, 18: 400, 19: 200, 20: 200, 21: 200, 22: 200, 23: 200, 24: 200}
+
+
+def test_run_phase_header_names_the_lengths_of_a_short_phase(monkeypatch, tmp_path, capsys):
+    # the header of a phase gains its lengths only when they are not all of LENGTHS
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    _capture_conditions(monkeypatch)
+    assert main(["run", "--phase", "1"]) == 0
+    assert main(["run", "--phase", "23", "--run-id", "run_post4"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert "phase 1: C1 (llama31-8b-q4km) x f16-f16, q4_0-q4_0 x S1, S2, S3, S3c" in out
+    assert ("phase 23: C6 (qwen25-7b-q4km) x f16-f16, q4_0-q4_0, q4_0-f16, f16-q4_0 x S2, S7 "
+            "x lengths 2048, 4096, 8192, 16384") in out
 
 
 def test_posthoc_phase_refused_under_run1(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     seen = _capture_conditions(monkeypatch)
-    for n in (10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 22):
+    for n in (10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23):
         assert main(["run", "--phase", str(n)]) == 2         # --run-id defaults to run1
         assert (f"error: phase {n} is a post-hoc phase (docs/posthoc_plan.md): run it under "
                 "its own --run-id, not run1") in capsys.readouterr().err
     assert main(["run", "--phase", "11", "--run-id", "run1"]) == 2
     monkeypatch.setenv(ROTATION_OFF_VAR, "1")
-    assert main(["run", "--phase", "13", "--run-id", "run1"]) == 2
-    assert "phase 13 is a post-hoc phase" in capsys.readouterr().err
+    for n in (13, 24):
+        assert main(["run", "--phase", str(n), "--run-id", "run1"]) == 2
+        assert f"phase {n} is a post-hoc phase" in capsys.readouterr().err
     assert seen == [] and not (tmp_path / "results").exists()
     args = cli._parser().parse_args(["run", "--phase", "10"])
     assert (args.run_id, args.tasks_dir) == (REGISTERED_RUN_ID, DEFAULT_TASKS_DIR)
@@ -1236,18 +1299,23 @@ def test_rotation_variable_checked_per_phase(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     seen = _capture_conditions(monkeypatch)
-    # 13 and 14 run with rotation off only
+    # 13, 14 and 24 (batch 4, C6) run with rotation off only
     assert main(["run", "--phase", "13", "--run-id", "run_rot"]) == 2
     assert ("error: phase 13 needs LLAMA_ATTN_ROT_DISABLE=1 (rotation off, "
             "docs/posthoc_plan.md)") in capsys.readouterr().err
+    assert main(["run", "--phase", "24", "--run-id", "run_rot4"]) == 2
+    assert ("error: phase 24 needs LLAMA_ATTN_ROT_DISABLE=1 (rotation off, "
+            "docs/posthoc_plan.md)") in capsys.readouterr().err
     monkeypatch.setenv(ROTATION_OFF_VAR, "0")
-    assert main(["run", "--phase", "14", "--run-id", "run_rot"]) == 2
-    assert "phase 14 needs LLAMA_ATTN_ROT_DISABLE=1" in capsys.readouterr().err
+    for n, run_id in ((14, "run_rot"), (24, "run_rot4")):
+        assert main(["run", "--phase", str(n), "--run-id", run_id]) == 2
+        assert f"phase {n} needs LLAMA_ATTN_ROT_DISABLE=1" in capsys.readouterr().err
     assert seen == []
     # with it set, every other phase (registered or post-hoc) is refused
     monkeypatch.setenv(ROTATION_OFF_VAR, "1")
     for n, run_id in ((10, "run_post"), (1, "run1"), (17, "run_post3"), (18, "run_post3"),
-                      (19, "run_rep3"), (20, "run_rep4"), (21, "run_post4"), (22, "run_post4")):
+                      (19, "run_rep3"), (20, "run_rep4"), (21, "run_post4"), (22, "run_post4"),
+                      (23, "run_post4")):
         assert main(["run", "--phase", str(n), "--run-id", run_id]) == 2
         assert (f"error: phase {n} must run with attention rotation on: unset "
                 "LLAMA_ATTN_ROT_DISABLE") in capsys.readouterr().err
@@ -1255,6 +1323,9 @@ def test_rotation_variable_checked_per_phase(monkeypatch, tmp_path, capsys):
     assert main(["run", "--phase", "13", "--run-id", "run_rot"]) == 0
     assert [(c, kv) for c, kv, _, _ in seen] == [("C1", "q4_0-q4_0")]
     assert seen[0][3].out_dir == Path("results") / "run_rot" / "phase13"
+    assert main(["run", "--phase", "24", "--run-id", "run_rot4"]) == 0
+    assert [(c, kv) for c, kv, _, _ in seen[1:]] == [("C6", "q4_0-q4_0")]
+    assert seen[1][3].out_dir == Path("results") / "run_rot4" / "phase24"
     # =0 counts as unset: phase 1 runs
     seen.clear()
     monkeypatch.setenv(ROTATION_OFF_VAR, "0")
@@ -1549,6 +1620,90 @@ def test_gen_tasks_s7h_adds_only_its_file(gen_env):
         assert t.prompt.rsplit("\n\n", 1)[1] == same.prompt.rsplit("\n\n", 1)[1]
 
 
+def _option(args: list[str], name: str) -> str:
+    return args[args.index(name) + 1]
+
+
+def test_phases_23_24_run_on_the_qwen_tasks_up_to_16k(gen_env, monkeypatch, tmp_path, capsys):
+    # post-hoc batch 4 (docs/posthoc_plan.md): gen-tasks --model-id qwen25-7b-q4km --scenarios
+    # S2,S7 --lengths 2048,4096,8192,16384 builds what phases 23 and 24 need; no longer task
+    w, args, _ = gen_env
+    qwen = COMBOS["C6"].model.id
+    args = [qwen if a == "llama31-8b-q4km" else a for a in args]
+    assert main(args + ["--scenarios", "S2,S7", "--lengths", "2048,4096,8192,16384"]) == 0
+    model_dir = Path(_option(args, "--tasks-dir")) / qwen
+    assert sorted(json.loads((model_dir / "manifest.json").read_text())) == [
+        "S2.jsonl", "S7.jsonl", "generator"]
+    for sc in ("S2", "S7"):
+        built = read_tasks(model_dir / f"{sc}.jsonl")
+        assert len(built) == 4 * 25 and {t.length for t in built} == set(QWEN_LENGTHS)
+    monkeypatch.setattr(cli, "run_condition", w.run_condition)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    common = ["--binary", _option(args, "--binary"), "--model-path", _option(args, "--model-path"),
+              "--tasks-dir", _option(args, "--tasks-dir"),
+              "--results-dir", str(tmp_path / "results")]
+    labels = ["f16-f16", "q4_0-q4_0", "q4_0-f16", "f16-q4_0"]
+    assert main(["run", "--phase", "23", "--run-id", "run_post4", *common]) == 0
+    # phase 24 only with rotation off
+    assert main(["run", "--phase", "24", "--run-id", "run_rot4", *common]) == 2
+    assert "phase 24 needs LLAMA_ATTN_ROT_DISABLE=1" in capsys.readouterr().err
+    monkeypatch.setenv(ROTATION_OFF_VAR, "1")
+    assert main(["run", "--phase", "24", "--run-id", "run_rot4", *common]) == 0
+    for run_id, n, kvs in (("run_post4", 23, labels), ("run_rot4", 24, ["q4_0-q4_0"])):
+        folder = tmp_path / "results" / run_id / f"phase{n}"
+        assert [(s["phase"], s["combo"], s["kv"], s["status"], s["oom_lengths"])
+                for s in map(json.loads, (folder / "status.jsonl").read_text().splitlines())
+                ] == [(n, "C6", kv, "ok", []) for kv in kvs]
+        meta = json.loads((folder / "job_meta.json").read_text())
+        assert meta["tasks"] == {"model_id": qwen, "files": {
+            name: sha for name, sha in json.loads((model_dir / "manifest.json").read_text())
+            .items() if name != "generator"}}
+        for kv in kvs:
+            recs = cli._last_records(folder / f"answers_C6_{kv}.jsonl")
+            assert len(recs) == 200 and all(r["valid"] for r in recs.values())
+            assert {int(k.split("|")[3]) for k in recs} == set(QWEN_LENGTHS)
+    # each condition sent the 200 tasks of 2K-16K, at the experiment's server ctx
+    assert sorted(len(call) for call in w.calls) == [200] * 5
+    assert {n for call in w.calls for n in call} == set(QWEN_LENGTHS)
+    assert {s.ctx for s in w.servers[1:]} == {cli.CTX_SIZE}
+    # run --phases: complete phases are skipped with their trial counts
+    monkeypatch.delenv(ROTATION_OFF_VAR)
+    capsys.readouterr()
+    assert main(["run", "--phases", "23", "--run-id", "run_post4", *common]) == 0
+    assert "phase 23: already complete (800 trials recorded in" in capsys.readouterr().out
+    monkeypatch.setenv(ROTATION_OFF_VAR, "1")
+    assert main(["run", "--phases", "24", "--run-id", "run_rot4", *common]) == 0
+    assert "phase 24: already complete (200 trials recorded in" in capsys.readouterr().out
+    assert len(w.servers) == 6                      # gen-tasks, then one per condition
+
+
+def test_phase_lengths_decide_the_tasks_a_phase_needs(world, monkeypatch, tmp_path, capsys):
+    # phase 23 needs its 4 lengths, and only those; a phase of all lengths (18, C5) still needs
+    # every one of them
+    w = world()
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(cli, "probe_features", lambda b: NO_FEATS)
+    files = _job(tmp_path, [_task(S1, 2048)])            # for its binary and model files
+    common = ["--binary", str(files.binary), "--model-path", str(files.model_path),
+              "--tasks-dir", str(tmp_path / "tasks"), "--results-dir", str(tmp_path / "results")]
+    qwen, llama3b = COMBOS["C6"].model.id, COMBOS["C5"].model.id
+    _write_task_files(tmp_path / "tasks", [
+        _task(sc, n, d, r, model_id=qwen) for sc in (S2, Scenario.S7) for n in (2048, 4096, 8192)
+        for d in range(5) for r in range(5)])
+    _write_task_files(tmp_path / "tasks", [
+        _task(sc, n, d, r, model_id=llama3b) for sc in (S1, Scenario.S7) for n in QWEN_LENGTHS
+        for d in range(5) for r in range(5)])
+    assert main(["run", "--phase", "23", "--run-id", "run_post4", *common]) == 2
+    assert ("50 of the 200 tasks this command needs are not in "
+            f"{tmp_path / 'tasks' / qwen} (e.g. S2 length 16384 depth_idx 0 rep 0)"
+            ) in capsys.readouterr().err
+    assert main(["run", "--phase", "18", "--run-id", "run_post3", *common]) == 2
+    assert ("200 of the 400 tasks this command needs are not in "
+            f"{tmp_path / 'tasks' / llama3b} (e.g. S1 length 32768 depth_idx 0 rep 0)"
+            ) in capsys.readouterr().err
+    assert w.servers == []
+
+
 def test_gen_tasks_s6_needs_log_file(gen_env, tmp_path, capsys):
     w, args, _ = gen_env
     rc = main(args + ["--lengths", "2048", "--reps", "1", "--logs", str(tmp_path / "none.log")])
@@ -1569,6 +1724,8 @@ def test_gen_tasks_always_builds_s1(gen_env, monkeypatch):
     assert cli._model_scenarios("gemma3-12b-q4km") == (S1, S2, S3, Scenario.S7, Scenario.S7H)
     assert cli._model_scenarios("gemma3-4b-q4km") == (S1, Scenario.S7)
     assert cli._model_scenarios("llama32-3b-q4km") == (S1, Scenario.S7, Scenario.S7H)
+    # C6 (phases 23-24): S2 and S7 (the plan builds only these, --lengths up to 16384)
+    assert cli._model_scenarios("qwen25-7b-q4km") == (S1, S2, Scenario.S7)
     # also for a model none of whose phases runs S1 (here: only phase 3 of C3, S3)
     with monkeypatch.context() as m:
         m.setattr(cli, "PHASES", tuple(p for p in cli.PHASES if p.number == 4))
@@ -1610,8 +1767,11 @@ def _memory_tasks(tasks_dir: Path, combo_id: str, lengths=LENGTHS) -> list[Task]
 
 
 # design 12-D: C2 and C3 run f16-f16 and q4_0-q4_0 only (no 8-bit KV), so their curves too;
-# C4 and C5 (post-hoc batch 3, no registered phase) those of their post-hoc phase, the same two
-@pytest.mark.parametrize("combo, n_kvs", [("C1", 6), ("C2", 2), ("C3", 2), ("C4", 2), ("C5", 2)])
+# C4 and C5 (post-hoc batch 3, no registered phase) those of their post-hoc phase, the same two.
+# C6 (batch 4) has no curve in docs/posthoc_plan.md; the command does not refuse it (the 4 KV
+# conditions of phases 23-24; its result is outside the plan)
+@pytest.mark.parametrize("combo, n_kvs", [("C1", 6), ("C2", 2), ("C3", 2), ("C4", 2), ("C5", 2),
+                                          ("C6", 4)])
 def test_memory_curve_kvs_and_ctxs(monkeypatch, tmp_path, combo, n_kvs):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
@@ -2290,8 +2450,7 @@ def test_two_pairs_write_separate_job_folders(world, tmp_path, monkeypatch, caps
     monkeypatch.setattr(memory, "other_gpu_processes", lambda own_pids, indices=None: [])
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     monkeypatch.setattr(cli, "probe_features", lambda b: NO_FEATS)
-    monkeypatch.setattr(cli, "LENGTHS", (2048,))        # a small grid: 1 length, 1 rep
-    monkeypatch.setattr(cli, "REPS", 1)
+    _small_phases(monkeypatch)                           # a small grid: 1 length, 1 rep
     samplers = []
 
     class Sampler(_FakeSampler):
@@ -2487,13 +2646,18 @@ def test_gen_tasks_runs_its_server_on_the_selected_gpus(gen_env, monkeypatch):
 
 
 # ---------------------------------------------------------------- GPU uuids (design 12-B)
+def _small_phases(monkeypatch) -> None:
+    """Every phase on a grid of one length (Phase.lengths) and one rep."""
+    monkeypatch.setattr(cli, "PHASES", tuple(replace(p, lengths=(2048,)) for p in cli.PHASES))
+    monkeypatch.setattr(cli, "REPS", 1)
+
+
 def _small_phase_setup(monkeypatch, tmp_path) -> list[str]:
     """`run --phase N` through main on a grid of one length and one rep (phases 1 and 2 of
     C1); returns the options that point it at this test's files."""
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     monkeypatch.setattr(cli, "probe_features", lambda b: NO_FEATS)
-    monkeypatch.setattr(cli, "LENGTHS", (2048,))
-    monkeypatch.setattr(cli, "REPS", 1)
+    _small_phases(monkeypatch)
     monkeypatch.setattr(cli, "GpuSampler", _FakeSampler)
     _write_task_files(tmp_path / "tasks", _grid((S1, S2, S3, S3C), (2048,), reps=range(1)))
     files = _job(tmp_path, [_task(S1, 2048)])            # for its binary and model files

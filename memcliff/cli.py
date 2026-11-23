@@ -12,9 +12,11 @@ Commands, in the order docs/runbook.md uses them:
                 "generator": tasks.TASKS_GENERATOR), built with the model's own tokenizer
                 through a short-lived llama-server: the scenarios of the model's phases and
                 S1, the memory curve's long request (C1: S1 S2 S3 S3c S6 S7, C2: S1 S3, C3:
-                S1 S2 S3 S7 S7h, C4: S1 S7, C5: S1 S7 S7h; S7 for post-hoc phases 15-18,
-                S7h for 21-22; existing files are kept, so --scenarios S7 adds S7.jsonl and
-                its manifest entry only, --scenarios S7h likewise S7h.jsonl). Every
+                S1 S2 S3 S7 S7h, C4: S1 S7, C5: S1 S7 S7h, C6: S1 S2 S7; S7 for post-hoc
+                phases 15-18 and 23-24, S7h for 21-22; existing files are kept, so
+                --scenarios S7 adds S7.jsonl and its manifest entry only, --scenarios S7h
+                likewise S7h.jsonl). C6's phases 23-24 need only S2 and S7 at --lengths
+                2048,4096,8192,16384 (docs/posthoc_plan.md, 4차 사후 탐색). Every
                 command that reads task files refuses those of an older generator; gen-tasks
                 rebuilds them with --force (and will not keep them under a new manifest
                 without it).
@@ -25,9 +27,10 @@ Commands, in the order docs/runbook.md uses them:
   dry-run       --combo C1 (default) | C2 | C3: that combo's model and phase KV conditions,
                 the model's tasks among S1-S3 (C2: S1, S3), lengths 2048/8192, depth 0.5,
                 rep 0 (C1: 36 trials, C3: 12, C2: 8) into dry_run (C1) or dry_run_<combo>;
-                --combo C4 | C5 (no registered phase): the KV conditions of its post-hoc
-                phases and the scenarios of its first one (f16-f16, q4_0-q4_0 x S1, S7: 8
-                trials);
+                --combo C4 | C5 | C6 (no registered phase): the KV conditions of its post-hoc
+                phases and the scenarios of its first one (C4, C5: f16-f16, q4_0-q4_0 x S1,
+                S7: 8 trials; C6: f16-f16, q4_0-q4_0, q4_0-f16, f16-q4_0 x S2, S7: 16 trials;
+                phase 24's rotation off is not tried);
                 --capture-fallback adds q5_1-q5_1 to capture the FlashAttention fallback
                 warning of the build
   copy-check    design 6-5: C1 f16-f16, 2048 tokens, S1/S2/S3/S3c x 5 depths x 5 reps;
@@ -37,13 +40,14 @@ Commands, in the order docs/runbook.md uses them:
                 --phase N, a phase with every trial recorded skipped as "already complete",
                 one that ends not ok or cannot start followed by the next (Ctrl-C / SIGTERM
                 stop the list), one summary line per phase at the end. Refuses unless
-                docs/preregistration.md is committed and unchanged. Post-hoc phases 10-22
-                (docs/posthoc_plan.md) never run under run1; 13-14 need
+                docs/preregistration.md is committed and unchanged. Post-hoc phases 10-24
+                (docs/posthoc_plan.md) never run under run1; 13, 14 and 24 need
                 LLAMA_ATTN_ROT_DISABLE=1, every other phase needs it unset (or 0); 12, 19
                 and 20 run only on their replication task set (config.REPLICATION_SETS:
                 --tasks-dir tasks_rep2 with manifest seed 20261209, doc_shift 1; tasks_rep3
                 20261210, 2; tasks_rep4 20261211, 3), every other phase only on the default
-                one
+                one. A phase runs the lengths of its Phase.lengths: all eight, but 2048-16384
+                only for C6's 23 and 24 (config.QWEN_LENGTHS; the server ctx stays 131072)
   rerun-subset  design 6-5 reproducibility: C1 x S1-S3 x rep 0, 120 trials per KV condition
                 (--kvs, those of phases 1-2; default f16-f16,q4_0-q4_0: 240) into rerun; on one
                 GPU (--gpus 0) into rerun_1gpu instead (design 12-C: does one GPU give the
@@ -58,7 +62,9 @@ Commands, in the order docs/runbook.md uses them:
                 PLACEMENT_MIN_HEADROOM_MIB (1024) free at its peak (-ts 1,1 splits the layers
                 evenly, not the memory); else exit 1
   memory-curve  design 6-4 memory curve for one combo on one GPU (needs nvidia-smi): the KV
-                conditions of the combo's phases (C1: 6, C2-C5: f16-f16, q4_0-q4_0) at the
+                conditions of the combo's phases (C1: 6, C2-C5: f16-f16, q4_0-q4_0; C6: the 4
+                of phases 23-24, but docs/posthoc_plan.md plans no C6 curve, so one measured
+                is outside the plan, and it needs C6 S1 tasks of every length) at the
                 experiment's server sizes (config.MEMORY_CURVE_CTXS = ctx_ladder); at each
                 point that starts, one real S1 task of ctx - 2048 tokens (depth 0.5, rep 0,
                 from --tasks-dir: gen-tasks first) is processed with GPU memory sampled every
@@ -453,7 +459,7 @@ def _registered_phases() -> tuple[Phase, ...]:
 
 def _combo_phases(combo_id: str) -> tuple[Phase, ...]:
     """The registered phases of a combo; for a combo without any (C4, C5: post-hoc batches 3
-    and 4 only, docs/posthoc_plan.md) its post-hoc phases."""
+    and 4 only; C6: batch 4 only, docs/posthoc_plan.md) its post-hoc phases."""
     registered = tuple(p for p in _registered_phases() if p.combo_id == combo_id)
     return registered or tuple(p for p in PHASES if p.combo_id == combo_id)
 
@@ -461,7 +467,9 @@ def _combo_phases(combo_id: str) -> tuple[Phase, ...]:
 def _combo_kvs(combo_id: str) -> tuple[KVSpec, ...]:
     """KV conditions of the combo's phases (_combo_phases), in phase order, without repeats
     (dry-run, memory-curve): those of its registered phases (the post-hoc phases of C1-C3 add
-    none, docs/posthoc_plan.md); for C4 and C5 those of their post-hoc phases."""
+    none, docs/posthoc_plan.md); for C4-C6 those of their post-hoc phases (C6: f16-f16,
+    q4_0-q4_0, q4_0-f16, f16-q4_0 of phase 23; phase 24's q4_0-q4_0 adds none, and dry-run
+    does not try its rotation off)."""
     return tuple(dict.fromkeys(kv for p in _combo_phases(combo_id) for kv in p.kvs))
 
 
@@ -484,9 +492,10 @@ def _check_scenarios(combo: Combo) -> tuple[Scenario, ...]:
 
 def _dry_run_scenarios(combo: Combo) -> tuple[Scenario, ...]:
     """The scenarios dry-run runs: _check_scenarios for a combo with registered phases (C1-C3);
-    for one without (C4, C5) the scenarios of its first post-hoc phase (17, 18: S1, S7;
-    gen-tasks builds no S2 or S3 for its model). A later phase of the combo adds none (C5's
-    S7h phase 22), so a dry-run folder already run (run_post3/dry_run_C5) stays resumable."""
+    for one without (C4-C6) the scenarios of its first post-hoc phase (17, 18: S1, S7;
+    gen-tasks builds no S2 or S3 for its model; C6's 23: S2, S7). A later phase of the combo
+    adds none (C5's S7h phase 22), so a dry-run folder already run (run_post3/dry_run_C5)
+    stays resumable."""
     if any(p.combo_id == combo.id for p in _registered_phases()):
         return _check_scenarios(combo)
     first = _combo_phases(combo.id)[0]
@@ -1329,8 +1338,9 @@ def _phase(number: int) -> Phase:
 
 
 def _phase_job(args: argparse.Namespace, phase: Phase) -> Job:
-    """The job of a phase: folder phase<N>, the full grid of its scenarios."""
-    cells = _cells(phase.scenarios, LENGTHS, range(len(DEPTHS)), range(REPS))
+    """The job of a phase: folder phase<N>, the full grid of its scenarios at its lengths
+    (Phase.lengths: LENGTHS, or QWEN_LENGTHS for C6's phases 23 and 24)."""
+    cells = _cells(phase.scenarios, phase.lengths, range(len(DEPTHS)), range(REPS))
     return _make_job(args, f"phase{phase.number}", phase.number, COMBOS[phase.combo_id],
                      phase.scenarios, cells)
 
@@ -1400,8 +1410,11 @@ def _run_phase(args: argparse.Namespace, phase: Phase,
         raise SetupError(problem)
     job = _phase_job(args, phase)
     combo = job.combo
+    lengths = ("" if phase.lengths == LENGTHS else
+               f" x lengths {', '.join(map(str, phase.lengths))}")
     _say(f"phase {phase.number}: {combo.id} ({combo.model.id}) x "
-         f"{', '.join(kv.label for kv in phase.kvs)} x {', '.join(s.value for s in phase.scenarios)}")
+         f"{', '.join(kv.label for kv in phase.kvs)} x "
+         f"{', '.join(s.value for s in phase.scenarios)}{lengths}")
     with _sole_writer(job):
         return _run_job(job, phase.kvs, statuses=statuses)
 
@@ -2500,7 +2513,8 @@ def _parser() -> argparse.ArgumentParser:
     g.add_argument("--model-id", required=True,
                    choices=sorted({c.model.id for c in COMBOS.values()}))
     g.add_argument("--lengths", type=_length_list, default=None,
-                   help="comma list (default: all); fewer only for a home check")
+                   help="comma list (default: all); fewer only for a home check, or "
+                        "2048,4096,8192,16384 for C6 (phases 23-24)")
     g.add_argument("--reps", type=int, default=REPS, help=f"default {REPS}; fewer only for a home check")
     g.add_argument("--scenarios", type=_scenario_list, default=None,
                    help="comma list (default: every scenario the model's phases use)")
@@ -2537,7 +2551,7 @@ def _parser() -> argparse.ArgumentParser:
     which = r.add_mutually_exclusive_group(required=True)
     which.add_argument("--phase", type=int, choices=[ph.number for ph in PHASES],
                        help="one phase of config.PHASES (design 12-D: 1-3 core, 4-9 "
-                            "optional tiers; 10-22 post-hoc, docs/posthoc_plan.md)")
+                            "optional tiers; 10-24 post-hoc, docs/posthoc_plan.md)")
     which.add_argument("--phases", type=_phase_list, default=None, metavar="LIST",
                        help="phases in the order to run them, comma-separated, e.g. 2,3: each "
                             "runs as with --phase N; a phase already complete is skipped, one "
@@ -2565,7 +2579,9 @@ def _parser() -> argparse.ArgumentParser:
     pc.set_defaults(func=cmd_placement_check)
 
     m = sub.add_parser("memory-curve", parents=[paths, server], help="memory curve of one combo")
-    m.add_argument("--combo", required=True, choices=sorted(COMBOS))
+    m.add_argument("--combo", required=True, choices=sorted(COMBOS),
+                   help="C6 is not refused, but docs/posthoc_plan.md plans no C6 curve: its "
+                        "result is outside the plan")
     m.add_argument("--gpu", type=_gpu_number, default=None, metavar="N",
                    help="the one GPU to measure on, numbered as nvidia-smi shows it (default 0; "
                         "needed when several GPUs are visible)")

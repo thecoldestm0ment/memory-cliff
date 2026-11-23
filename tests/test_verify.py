@@ -557,15 +557,16 @@ def test_analyze_verify_bad_run_is_an_error(world, tmp_path):
 
 def test_planned_jobs_are_the_plans_test_data():
     # docs/verifier_plan.md 시험 데이터: run_post (10, 11, 15, 16), run_rot (13, 14), run_rep2
-    # (12), derived from config: every post-hoc phase of batches 1-2 once (batch 3, 17-20, is
-    # not test data), run_rot the rotation-off phases, run_rep2 the replication phases (on
-    # tasks_rep2)
+    # (12), derived from config: every post-hoc phase of batches 1-2 once (batches 3 and 4,
+    # 17-24, are not test data), run_rot the rotation-off phases of batches 1-2 (not batch 4's
+    # 24, run_rot4), run_rep2 the replication phases (on tasks_rep2)
     assert PLANNED_JOBS == {"run_post": ("phase10", "phase11", "phase15", "phase16"),
                             "run_rot": ("phase13", "phase14"), "run_rep2": ("phase12",)}
     phases = sorted(int(j[len("phase"):]) for jobs in PLANNED_JOBS.values() for j in jobs)
     assert phases == sorted(POSTHOC_BATCH12_PHASES)
     assert not set(phases) & (set(POSTHOC_PHASES) - set(POSTHOC_BATCH12_PHASES))
-    assert PLANNED_JOBS["run_rot"] == tuple(f"phase{n}" for n in ROTATION_OFF_PHASES)
+    assert PLANNED_JOBS["run_rot"] == tuple(f"phase{n}" for n in ROTATION_OFF_PHASES
+                                            if n in POSTHOC_BATCH12_PHASES)
     assert PLANNED_JOBS["run_rep2"] == tuple(f"phase{n}" for n in REPLICATION_PHASES)
     assert [r for r, _ in verify.DEFAULT_RUNS] == list(PLANNED_JOBS)
     assert dict(verify.DEFAULT_RUNS)["run_rep2"] == REPLICATION_TASKS_DIR

@@ -39,20 +39,25 @@ class Combo:
     model: ModelSpec
 
 
+# Grid
+LENGTHS = (2048, 4096, 8192, 16384, 32768, 65536, 98304, 129024)
+# Qwen2.5-7B (C6, post-hoc batch 4): its default context is 32,768 tokens, so its phases run
+# these lengths only (docs/posthoc_plan.md, 4차 사후 탐색: 새 모델); the server ctx stays CTX_SIZE
+QWEN_LENGTHS = (2048, 4096, 8192, 16384)
+DEPTHS = (0.0, 0.25, 0.5, 0.75, 1.0)
+REPS = 5
+CTX_SIZE = 131072
+CTX_HEADROOM = 2048  # server ctx must exceed document length by this much
+
+
 @dataclass(frozen=True)
 class Phase:
     number: int
     combo_id: str
     kvs: tuple[KVSpec, ...]
     scenarios: tuple[Scenario, ...]
+    lengths: tuple[int, ...] = LENGTHS   # document lengths of its grid (23, 24: QWEN_LENGTHS)
 
-
-# Grid
-LENGTHS = (2048, 4096, 8192, 16384, 32768, 65536, 98304, 129024)
-DEPTHS = (0.0, 0.25, 0.5, 0.75, 1.0)
-REPS = 5
-CTX_SIZE = 131072
-CTX_HEADROOM = 2048  # server ctx must exceed document length by this much
 
 # Generation
 N_PREDICT = 64
@@ -79,6 +84,8 @@ COMBOS: dict[str, Combo] = {
     # post-hoc batch 3 only (no registered phase): Gemma 3 4B IT, Llama 3.2 3B Instruct
     "C4": Combo("C4", ModelSpec("gemma3-4b-q4km", "gemma-3-4b-it-Q4_K_M.gguf", "gemma")),
     "C5": Combo("C5", ModelSpec("llama32-3b-q4km", "Llama-3.2-3B-Instruct-Q4_K_M.gguf", "llama")),
+    # post-hoc batch 4 only (no registered phase): Qwen2.5-7B-Instruct, the positive control
+    "C6": Combo("C6", ModelSpec("qwen25-7b-q4km", "Qwen2.5-7B-Instruct-Q4_K_M.gguf", "qwen")),
 }
 
 _S1_S2 = (Scenario.S1, Scenario.S2)
@@ -119,14 +126,20 @@ PHASES: tuple[Phase, ...] = (
     # Post-hoc batch 4 (docs/posthoc_plan.md, 4차 사후 탐색), rotation on
     Phase(21, "C3", F16_Q4_KVS, (Scenario.S7H,)),      # batch 4, run_post4
     Phase(22, "C5", F16_Q4_KVS, (Scenario.S7H,)),      # batch 4, run_post4
+    # the positive control Qwen2.5-7B (C6) at QWEN_LENGTHS only: 23 rotation on, 24 off
+    Phase(23, "C6", F16_Q4_KVS + K_V_ONLY_KVS, (Scenario.S2, Scenario.S7),
+          QWEN_LENGTHS),                               # batch 4, run_post4
+    Phase(24, "C6", Q4_KVS, (Scenario.S2, Scenario.S7),
+          QWEN_LENGTHS),                               # batch 4, run_rot4 (rotation off)
 )
 CORE_PHASES: tuple[int, ...] = (1, 2, 3)
 REGISTERED_PHASES: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9)
 # post-hoc batches 1-2 (run_post, run_rot, run_rep2): the verifier's test data
 # (verify.PLANNED_JOBS, docs/verifier_plan.md) comes from these only
 POSTHOC_BATCH12_PHASES: tuple[int, ...] = (10, 11, 12, 13, 14, 15, 16)
-POSTHOC_PHASES: tuple[int, ...] = POSTHOC_BATCH12_PHASES + (17, 18, 19, 20, 21, 22)
-ROTATION_OFF_PHASES: tuple[int, ...] = (13, 14)
+POSTHOC_PHASES: tuple[int, ...] = POSTHOC_BATCH12_PHASES + (17, 18, 19, 20, 21, 22, 23, 24)
+# rotation off (ROTATION_OFF_VAR=1): post-hoc 3 (13, 14, run_rot) and batch 4's 24 (run_rot4)
+ROTATION_OFF_PHASES: tuple[int, ...] = (13, 14, 24)
 REGISTERED_RUN_ID = "run1"
 ROTATION_OFF_VAR = "LLAMA_ATTN_ROT_DISABLE"
 # Task folders (--tasks-dir): the default task set (SEED, doc_shift 0) in DEFAULT_TASKS_DIR;
