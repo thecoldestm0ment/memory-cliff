@@ -1375,3 +1375,61 @@ def test_h4_grouping_and_char_match_histogram(): ...
 **내용:** 15단계 절 (한국어, 한 줄씩 붙여 넣으라는 문장 포함): 준비(`git pull`, `git log`, `pytest`), 모델 받기(위 URL 두 개, `curl -fL --retry 3 -O`, 크기 확인), 과제 만들기 4줄 — `gen-tasks --model-id gemma3-4b-q4km --scenarios S1,S7 --gpus 0,1`, `gen-tasks --model-id llama32-3b-q4km --scenarios S1,S7 --gpus 0,1`, `gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261210 --doc-shift 2 --tasks-dir tasks_rep3 --gpus 0,1`, `gen-tasks --model-id gemma3-12b-q4km --scenarios S1 --seed 20261211 --doc-shift 3 --tasks-dir tasks_rep4 --gpus 0,1` (sha256 자리표시 `<집 값 …>` — 집 확인 뒤 채움. Llama 3.2 프롬프트에 생성 날짜가 들어가므로 집도 같은 날 만든다는 주의), 짧은 시험(`dry-run --combo C4 --gpus 2,3 --port 8091 --run-id run_post3`, `--combo C5` 같게, `ok`·`fallback no` 확인), 두 쌍 동시에 (창 A, 차례로: `run --phases 19 --gpus 0,1 --port 8090 --run-id run_rep3 --tasks-dir tasks_rep3` 끝나면 `run --phases 20 --gpus 0,1 --port 8090 --run-id run_rep4 --tasks-dir tasks_rep4`; 창 B: `run --phases 17,18 --gpus 2,3 --port 8091 --run-id run_post3`), 회전 변수 `echo` 확인, 창 B가 끝나면 GPU 2·3에서 메모리 곡선 `memory-curve --combo C4 --gpu 2 --port 8092 --run-id run_post3`, `--combo C5 --gpu 3 --port 8093 --run-id run_post3`, 끝나면 `bundle --run-id run_post3|run_rep3|run_rep4` → 집 새 폴더(`E:\memcliff-results\batch3`). 어림 시간. 명령마다 실제 옵션으로 파싱되는지 테스트
 
 **커밋:** `docs: runbook step 15 (post-hoc batch 3)`
+
+
+---
+
+## 4차 사후 탐색 (2026-11-23, 1~3차와 재분석을 본 뒤)
+
+`docs/posthoc_plan.md`의 "4차 사후 탐색 (2026-11-23)" 절(커밋 `9a46587`, 실행 전에 고정)이 실험·비교·읽기 규칙의 기준이다. "사후 탐색 공통 제약"(Task 24 위)과 3차의 추가 제약이 그대로 적용되고, 다음이 더해진다:
+- **이미 있는 자료와 출력은 바뀌면 안 된다**: 기본 과제(S1~S7)와 재확인 세트의 바이트 고정 테스트, 등록 `analyze`(run1), 사후 1·2차와 3차의 비교 목록·Holm 무리·출력 키, `verify.PLANNED_JOBS`, `scripts/make_figures.py`와 `scripts/reanalyze.py`의 결과
+- 새 시나리오 `S7h`, 새 조합 C6, 단계 21~24, run-id `run_post4`(회전 켬), `run_rot4`(단계 24, 회전 끔)
+- C6 = Qwen2.5-7B-Instruct Q4_K_M (`qwen25-7b-q4km`, 계열 `"qwen"`, 파일 `Qwen2.5-7B-Instruct-Q4_K_M.gguf`, 4,683,074,240 B, sha256 `65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423`, https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf)
+
+### Task 35: S7h 해시 값 시나리오, 단계 21·22
+
+**Files:** `memcliff/config.py`, `memcliff/needles.py`, `memcliff/special_docs.py`, `memcliff/tasks.py`, `memcliff/scoring.py`, `memcliff/posthoc.py`(`DISTRACTOR_SCENARIOS`만), (필요하면 `memcliff/cli.py`), 테스트
+
+**S7h 정의 (값 고정):**
+1. `Scenario.S7H = "S7h"`. 같은 칸(seed, depth_idx, rep, 길이, doc_shift)의 S7과 **목표 키, 방해 키 7개와 그 순서, 방해 깊이, 에세이 시작점이 모두 같다.** 값만 다르다. S7의 기존 코드 경로와 난수 문자열은 바꾸지 않는다(S7 과제 바이트 고정). 방법의 예: S7 목표 바늘과 S7 방해 키를 지금 함수로 만든 뒤, 값만 S7h용 난수(`seed`, `"S7h"`, 칸)로 새로 뽑아 바꾼다
+2. 값: 소문자 32자리 16진수(`getrandbits(128):032x`와 같은 꼴). 방해 값 7개는 목표 값·서로와 다르고, 앞 3글자가 목표 값의 앞 3글자와 다르다
+3. 문장과 질문은 S7과 같다: "The access code for the {key} is {value}." / "What is the access code for the {key}?"
+4. 문서 길이: 프롬프트 토큰 수가 다른 시나리오와 같은 허용 범위(±16). 방해 값 7개를 `Task.distractors`에
+5. 채점: 값 추출은 S3과 같다(32자리 16진수, 없으면 8자리 이상 가장 긴 16진수, 소문자 비교). `char_match`도 S3처럼. `matched_distractor`는 S4·S7·S7h에서. S1~S7 채점 결과는 바뀌지 않는다
+6. 길이 8 × 위치 5 × 반복 5 = 200과제/모델
+
+**내용:**
+1. `config.py`: `Scenario.S7H`, `Phase(21, "C3", F16_Q4_KVS, (Scenario.S7H,))`, `Phase(22, "C5", F16_Q4_KVS, (Scenario.S7H,))` (4차, `run_post4`), `POSTHOC_PHASES`에 21·22. `POSTHOC_BATCH12_PHASES`는 그대로
+2. 생성과 `build_tasks`의 S7h 분기, `gen-tasks --scenarios S7h`가 기존 과제 폴더에 S7h 파일만 더한다(기존 파일 바이트 그대로, manifest에 항목 추가)
+3. `posthoc.DISTRACTOR_SCENARIOS`에 `"S7h"`
+4. 테스트: 같은 칸의 S7과 S7h가 키 8개·키 순서·방해 깊이·에세이 시작이 같고 값만 다름(가짜 토크나이저로 문서에서 문장 8개를 찾아 대조), 값 규칙(32자리, 서로 다름, 앞 3글자), 결정성, 프롬프트 ±16, 채점(정답, 대문자로 답함, 방해 값 → `matched_distractor`, 엉뚱한 해시, 일부만 베낌의 `char_match`, 거절), 기존 바이트 고정 테스트 통과, 단계 표(22행, 사후 시도 수 21: 400, 22: 400)
+5. 확인해서 보고할 것: (a) S7h를 `tasks/`에 더해도 이미 끝난 결과 폴더(run_post 등)의 `job_meta` 과제 기록과 이어서 실행 검사가 영향받지 않는지, (b) `scripts/reanalyze.py`·`scripts/make_figures.py`·`analyze-verify`가 S7h 파일이 있는 폴더에서도 같은 결과를 내는지(그 스크립트들은 시나리오를 골라 읽는다)
+
+**커밋:** `feat: S7h scenario (S7 with 32-hex values), scoring, phases 21-22`
+
+### Task 36: 양성 대조군 C6 (Qwen2.5-7B), 단계별 길이, 단계 23·24
+
+**Files:** `memcliff/config.py`, `memcliff/cli.py`, (필요하면 `memcliff/posthoc.py`), 테스트
+
+**내용:**
+1. `COMBOS`에 C6 (위 값)
+2. `Phase`에 선택 필드 `lengths: tuple[int, ...] = LENGTHS`(기본값이면 지금과 같음). `QWEN_LENGTHS = (2048, 4096, 8192, 16384)`
+3. `PHASES`에 `Phase(23, "C6", F16_Q4_KVS + K_V_ONLY_KVS, (Scenario.S2, Scenario.S7), QWEN_LENGTHS)` (회전 켬, `run_post4`), `Phase(24, "C6", Q4_KVS, (Scenario.S2, Scenario.S7), QWEN_LENGTHS)` (회전 끔, `run_rot4`). `POSTHOC_PHASES`에 23·24, `ROTATION_OFF_PHASES`에 24
+4. 단계의 길이를 쓰는 곳: `run`의 칸 목록과 과제 완전성 확인(지금 `_cells(phase.scenarios, LENGTHS, …)`), 시도 수 표시, 그리고 단계의 길이에 맞춰야 하는 다른 확인. `gen-tasks --model-id qwen25-7b-q4km --scenarios S2,S7 --lengths 2048,4096,8192,16384`로 만든 과제로 단계 23·24가 돌아야 한다. 등록 단계와 1~3차 단계의 동작·문구는 그대로
+5. 등록 단계가 없는 조합의 `dry-run`(Task 32의 규칙): C6은 단계 23의 시나리오 S2·S7 × 길이 2K·8K × 깊이 0.5 × 반복 0, KV는 `_combo_kvs("C6")` = 단계 23·24의 KV(f16-f16, q4_0-q4_0, q4_0-f16, f16-q4_0). 회전 끔 조건은 dry-run에서 따로 하지 않는다
+6. `memory-curve --combo C6`은 이번에 쓰지 않는다. 막을 필요는 없지만, 쓰면 그 결과가 계획에 없다는 것만 문서화
+7. 테스트: 단계 표(24행, 사후 시도 수 23: 800, 24: 200), C6, `Phase.lengths` 기본값, 단계 23 칸 목록(2과제 × 4길이 × 25), 16K까지만 만든 과제로 단계 23 시작 가능·전체 길이를 요구하지 않음, 24가 회전 끔 변수 없이는 거부, `_combo_kvs("C6")`, C6 dry-run 조건·시나리오, 기존 단계의 `run` 칸 목록 불변
+
+**커밋:** `feat: positive control C6 (Qwen2.5-7B), per-phase lengths, phases 23-24`
+
+### Task 37: 4차 비교 무리, 실행 순서서 17단계
+
+**Files:** `memcliff/posthoc.py`, `docs/runbook.md`, `tests/test_posthoc.py`(또는 실행 순서서 테스트가 있는 곳)
+
+**내용:**
+1. `POSTHOC_BATCH4_COMPARISONS`: `docs/posthoc_plan.md` 4차 절의 ID·쪽 그대로 (주 6, 보조 2). Qwen 비교의 쪽은 S2+S7 합침, 길이는 단계 23·24의 4개. `qwen_q4_rotoff_vs_f16`과 `qwen_rotoff_vs_roton`의 A쪽은 `run_rot4` 단계 24(회전 끔 확인), B쪽은 `run_post4` 단계 23(회전 켬 확인)
+2. `analyze-posthoc`가 1·2차, 3차, 4차 무리를 함께 낸다: 4차 Holm(주 6)·interim, `comparisons_batch4.csv`, `success_by_length_batch4.csv`(S7h 방해 값 수 포함), 콘솔 표. 1·2차와 3차 출력의 키와 값은 그대로(테스트)
+3. `docs/runbook.md` 17단계 (한국어, 한 줄씩 붙여 넣으라는 문장, 서버에서): 준비(`git pull`, `git log -1`, `pytest`), C6 모델 받기(`cd ~/models`, 위 URL로 `curl -fL --retry 3 -O`, `ls -l` 크기 확인), `check --gpus 0,1 --run-id run_post4`, 과제 만들기 — `gen-tasks --model-id gemma3-12b-q4km --scenarios S7h --gpus 0,1`, `gen-tasks --model-id llama32-3b-q4km --scenarios S7h --gpus 0,1`(Llama 날짜 주의: `date`도 적기), `gen-tasks --model-id qwen25-7b-q4km --scenarios S2,S7 --lengths 2048,4096,8192,16384 --gpus 0,1` (sha256 자리표시 `<집 값 …>`), 짧은 시험 `dry-run --combo C6 --gpus 2,3 --port 8091 --run-id run_post4`, 창 A `run --phases 21 --gpus 0,1 --port 8090 --run-id run_post4`, 창 B `run --phases 22,23 --gpus 2,3 --port 8091 --run-id run_post4` 뒤 같은 창에서 `export LLAMA_ATTN_ROT_DISABLE=1`, 확인 `echo`, `run --phases 24 --gpus 2,3 --port 8091 --run-id run_rot4`, `unset`, 서버 로그에서 회전 끔 줄 확인, 끝나면 `bundle --run-id run_post4`, `bundle --run-id run_rot4` → 집 `E:\memcliff-results\batch4` (scp 2줄 + `scp -r cpsgpu:~/memory-cliff/tasks/llama32-3b-q4km .`), 집에서 묶음 풀기 줄. 어림 시간(쌍 A 6.5시간, 쌍 B 4시간). 기존 16단계(집, 확인 도우미)는 번호를 바꾸지 않는다
+4. 테스트: 4차 비교의 쪽·짝 수(S7h 200, Qwen 200), 무리별 Holm, 회전 확인, 1~3차 출력 불변, 실행 순서서 17단계 명령이 실제 옵션으로 파싱되는지
+
+**커밋:** `feat: analyze-posthoc batch 4; runbook step 17`
