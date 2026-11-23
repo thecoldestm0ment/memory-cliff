@@ -27,9 +27,10 @@ from memcliff import cli, memory, runner
 from memcliff import tasks as tasks_mod
 from memcliff.cli import main
 from memcliff.config import (
-    COMBOS, DEFAULT_TASKS_DIR, LENGTHS, MEMORY_CURVE_CTXS, QWEN_LENGTHS, REGISTERED_PHASES,
-    REGISTERED_RUN_ID, REPLICATION_DOC_SHIFT, REPLICATION_PHASES, REPLICATION_SEED,
-    REPLICATION_TASKS_DIR, ROTATION_OFF_VAR, SEED, KVSpec, Scenario, ctx_ladder, trial_key,
+    COMBOS, DEFAULT_TASKS_DIR, LENGTHS, MEMORY_CURVE_CTXS, QWEN_CTX, QWEN_LENGTHS,
+    REGISTERED_PHASES, REGISTERED_RUN_ID, REPLICATION_DOC_SHIFT, REPLICATION_PHASES,
+    REPLICATION_SEED, REPLICATION_TASKS_DIR, ROTATION_OFF_VAR, SEED, KVSpec, Scenario, ctx_ladder,
+    trial_key,
 )
 from memcliff.runner import RunAborted, RunSummary
 from memcliff.server import (
@@ -1639,6 +1640,7 @@ def test_phases_23_24_run_on_the_qwen_tasks_up_to_16k(gen_env, monkeypatch, tmp_
         assert len(built) == 4 * 25 and {t.length for t in built} == set(QWEN_LENGTHS)
     monkeypatch.setattr(cli, "run_condition", w.run_condition)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    w.slot_cap = QWEN_CTX       # llama.cpp caps the slot at Qwen2.5-7B's training context
     common = ["--binary", _option(args, "--binary"), "--model-path", _option(args, "--model-path"),
               "--tasks-dir", _option(args, "--tasks-dir"),
               "--results-dir", str(tmp_path / "results")]
@@ -1651,9 +1653,9 @@ def test_phases_23_24_run_on_the_qwen_tasks_up_to_16k(gen_env, monkeypatch, tmp_
     assert main(["run", "--phase", "24", "--run-id", "run_rot4", *common]) == 0
     for run_id, n, kvs in (("run_post4", 23, labels), ("run_rot4", 24, ["q4_0-q4_0"])):
         folder = tmp_path / "results" / run_id / f"phase{n}"
-        assert [(s["phase"], s["combo"], s["kv"], s["status"], s["oom_lengths"])
+        assert [(s["phase"], s["combo"], s["kv"], s["status"], s["ctx_used"], s["oom_lengths"])
                 for s in map(json.loads, (folder / "status.jsonl").read_text().splitlines())
-                ] == [(n, "C6", kv, "ok", []) for kv in kvs]
+                ] == [(n, "C6", kv, "ok", QWEN_CTX, []) for kv in kvs]
         meta = json.loads((folder / "job_meta.json").read_text())
         assert meta["tasks"] == {"model_id": qwen, "files": {
             name: sha for name, sha in json.loads((model_dir / "manifest.json").read_text())
@@ -1662,10 +1664,11 @@ def test_phases_23_24_run_on_the_qwen_tasks_up_to_16k(gen_env, monkeypatch, tmp_
             recs = cli._last_records(folder / f"answers_C6_{kv}.jsonl")
             assert len(recs) == 200 and all(r["valid"] for r in recs.values())
             assert {int(k.split("|")[3]) for k in recs} == set(QWEN_LENGTHS)
-    # each condition sent the 200 tasks of 2K-16K, at the experiment's server ctx
+            assert {r["ctx"] for r in recs.values()} == {QWEN_CTX}
+    # each condition sent the 200 tasks of 2K-16K, at C6's server ctx (its training context)
     assert sorted(len(call) for call in w.calls) == [200] * 5
     assert {n for call in w.calls for n in call} == set(QWEN_LENGTHS)
-    assert {s.ctx for s in w.servers[1:]} == {cli.CTX_SIZE}
+    assert {s.ctx for s in w.servers[1:]} == {QWEN_CTX} and w.tried[1:] == [QWEN_CTX] * 5
     # run --phases: complete phases are skipped with their trial counts
     monkeypatch.delenv(ROTATION_OFF_VAR)
     capsys.readouterr()
@@ -1702,6 +1705,83 @@ def test_phase_lengths_decide_the_tasks_a_phase_needs(world, monkeypatch, tmp_pa
             f"{tmp_path / 'tasks' / llama3b} (e.g. S1 length 32768 depth_idx 0 rep 0)"
             ) in capsys.readouterr().err
     assert w.servers == []
+
+
+def _qwen_setup(monkeypatch, tmp_path) -> list[str]:
+    """C6 task files (S2, S7 x QWEN_LENGTHS x every depth and rep) and the options of a
+    command on them."""
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(cli, "probe_features", lambda b: NO_FEATS)
+    files = _job(tmp_path, [_task(S1, 2048)])            # for its binary and model files
+    _write_task_files(tmp_path / "tasks", [
+        _task(sc, n, d, r, model_id=COMBOS["C6"].model.id) for sc in (S2, Scenario.S7)
+        for n in QWEN_LENGTHS for d in range(5) for r in range(5)])
+    return ["--binary", str(files.binary), "--model-path", str(files.model_path),
+            "--tasks-dir", str(tmp_path / "tasks"), "--results-dir", str(tmp_path / "results")]
+
+
+def _job_status(tmp_path: Path, run_id: str, job: str) -> list[dict]:
+    path = tmp_path / "results" / run_id / job / "status.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_c6_conditions_start_the_server_at_the_combos_ctx(world, monkeypatch, tmp_path):
+    # llama.cpp caps Qwen2.5-7B's slot at its training context: C6's conditions (dry-run and
+    # phases) request that ctx (config.Combo.ctx = QWEN_CTX), so the slot check passes
+    w = world(slot_cap=QWEN_CTX)
+    common = _qwen_setup(monkeypatch, tmp_path)
+    assert main(["dry-run", "--combo", "C6", "--run-id", "run_post4", *common]) == 0
+    assert main(["run", "--phase", "23", "--run-id", "run_post4", *common]) == 0
+    assert w.tried == [QWEN_CTX] * 8
+    for job in ("dry_run_C6", "phase23"):
+        assert [(s["status"], s["ctx_used"]) for s in _job_status(tmp_path, "run_post4", job)
+                ] == [("ok", QWEN_CTX)] * 4
+    # at CTX_SIZE the capped slot would fail the check (what C6 got before Combo.ctx)
+    monkeypatch.setitem(cli.COMBOS, "C6", replace(COMBOS["C6"], ctx=cli.CTX_SIZE))
+    assert main(["run", "--phase", "23", "--run-id", "run_x", *common]) == 1
+    lines = _job_status(tmp_path, "run_x", "phase23")
+    assert [s["status"] for s in lines] == ["error"] * 4
+    assert all(s["detail"].startswith("n_ctx mismatch: requested ctx 131072, the server slot "
+                                      "holds only 32768 tokens") for s in lines)
+
+
+def test_c6_out_of_memory_at_its_ctx_and_its_ladder(world, monkeypatch, tmp_path):
+    # the ladder of --allow-reduced-ctx starts at the combo's ctx (for CTX_SIZE combos it is
+    # config.ctx_ladder() as before)
+    assert cli._combo_ladder(COMBOS["C1"]) == list(ctx_ladder())
+    assert cli._combo_ladder(COMBOS["C6"]) == [QWEN_CTX, 18432, 10240, 6144, 4096]
+    w = world(max_ctx=20000, slot_cap=QWEN_CTX)
+    common = _qwen_setup(monkeypatch, tmp_path)
+    assert main(["run", "--phase", "23", "--run-id", "run_post4", *common]) == 1
+    assert w.tried == [QWEN_CTX] * 4                     # nothing at a smaller ctx
+    lines = _job_status(tmp_path, "run_post4", "phase23")
+    assert {(s["status"], s["ctx_used"]) for s in lines} == {("oom", None)}
+    assert all(s["detail"].startswith("out of memory at ctx 32768: llama-server did not start")
+               for s in lines)
+    w.tried.clear()
+    assert main(["run", "--phase", "23", "--run-id", "run_x", "--allow-reduced-ctx",
+                 *common]) == 0
+    assert w.tried == [QWEN_CTX, 18432] * 4               # 18432 holds 16384 + CTX_HEADROOM
+    assert {(s["status"], s["ctx_used"], tuple(s["oom_lengths"]))
+            for s in _job_status(tmp_path, "run_x", "phase23")} == {("ok", 18432, ())}
+
+
+def test_a_document_longer_than_the_combos_ctx_is_refused(monkeypatch, tmp_path, capsys):
+    # a command whose cells do not fit the combo's server ctx stops before anything is written
+    # (placement-check --combo C6 at its default 129024 tokens, say); CTX_SIZE fits all lengths
+    monkeypatch.chdir(tmp_path)
+    args = cli._parser().parse_args(["dry-run", "--combo", "C6"])
+    with pytest.raises(cli.SetupError, match=re.escape(
+            "C6 runs at server ctx 32768 (config.Combo.ctx), which holds documents of at most "
+            "30720 tokens; this command needs 32768, 129024")):
+        cli._make_job(args, "x", "x", COMBOS["C6"], (S2,),
+                      cli._cells((S2,), (16384, 32768, 129024), (2,), (0,)))
+    assert cli._make_job(args, "x", "x", C1, (S1,), cli._cells((S1,), LENGTHS, (2,), (0,)))
+    seen = _capture_conditions(monkeypatch)
+    monkeypatch.setattr(cli, "DRY_RUN_LENGTHS", (2048, 65536))
+    assert main(["dry-run", "--combo", "C6", "--run-id", "run_post4"]) == 2
+    assert "error: C6 runs at server ctx 32768" in capsys.readouterr().err
+    assert seen == [] and not (tmp_path / "results").exists()
 
 
 def test_gen_tasks_s6_needs_log_file(gen_env, tmp_path, capsys):
@@ -1758,6 +1838,19 @@ def test_memory_curve_needs_nvidia_smi(monkeypatch, tmp_path, capsys):
     assert "nvidia-smi" in capsys.readouterr().err and called == []
 
 
+def test_memory_curve_refuses_c6(monkeypatch, tmp_path, capsys):
+    # its points go up to CTX_SIZE, above C6's server ctx (QWEN_CTX); docs/posthoc_plan.md plans
+    # no C6 curve. Refused before anything is checked or written
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(cli, "measure_memory_curve", lambda *a, **k: pytest.fail("must not start"))
+    assert main(["memory-curve", "--combo", "C6", "--allow-no-gpu"]) == 2
+    assert ("error: memory-curve measures at server ctx up to 131072, but C6 runs at 32768 "
+            "(config.Combo.ctx: llama.cpp caps a larger ctx at the model's training context); "
+            "docs/posthoc_plan.md plans no C6 curve") in capsys.readouterr().err
+    assert not (tmp_path / "results").exists()
+
+
 def _memory_tasks(tasks_dir: Path, combo_id: str, lengths=LENGTHS) -> list[Task]:
     """S1 task files of the combo's model holding the task memory-curve sends at each ctx
     (depth_idx 2, rep 0, length ctx - 2048)."""
@@ -1767,11 +1860,8 @@ def _memory_tasks(tasks_dir: Path, combo_id: str, lengths=LENGTHS) -> list[Task]
 
 
 # design 12-D: C2 and C3 run f16-f16 and q4_0-q4_0 only (no 8-bit KV), so their curves too;
-# C4 and C5 (post-hoc batch 3, no registered phase) those of their post-hoc phase, the same two.
-# C6 (batch 4) has no curve in docs/posthoc_plan.md; the command does not refuse it (the 4 KV
-# conditions of phases 23-24; its result is outside the plan)
-@pytest.mark.parametrize("combo, n_kvs", [("C1", 6), ("C2", 2), ("C3", 2), ("C4", 2), ("C5", 2),
-                                          ("C6", 4)])
+# C4 and C5 (post-hoc batch 3, no registered phase) those of their post-hoc phase, the same two
+@pytest.mark.parametrize("combo, n_kvs", [("C1", 6), ("C2", 2), ("C3", 2), ("C4", 2), ("C5", 2)])
 def test_memory_curve_kvs_and_ctxs(monkeypatch, tmp_path, combo, n_kvs):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)

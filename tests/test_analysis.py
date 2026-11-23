@@ -1252,6 +1252,22 @@ def test_reduced_ctx_trials_flagged(world):
     assert loaded.report["conditions"][0]["n_reduced_ctx"] == 25
 
 
+def test_reduced_ctx_is_below_the_combos_server_ctx(world):
+    # C6 runs at its own server ctx (config.Combo.ctx = QWEN_CTX, 32768): its trials there are
+    # not reduced, one below it is; a combo at CTX_SIZE (C1) at 32768 is, as before
+    results, tasks_dir, files = world
+    recs = [rec(F16, "S2", n, d, r, ANSWERS["S2"], combo=combo, ctx=ctx)
+            for combo, n, ctx in (("C6", 2048, 32768), ("C6", 4096, 18432), ("C1", 2048, 32768))
+            for d in range(len(DEPTHS)) for r in range(REPS)]
+    write_job(results / "run_x", "phase23", recs,
+              [status(F16, combo="C6", phase=23, ctx_used=18432),
+               status(F16, combo="C1", phase=23, ctx_used=32768)], files)
+    df = load_all([results / "run_x"], tasks_dir).df
+    assert {(c, n): bool(g.reduced_ctx.all()) for (c, n), g in df.groupby(["combo", "length"])
+            } == {("C6", 2048): False, ("C6", 4096): True, ("C1", 2048): True}
+    assert not df[(df.combo == "C6") & (df.length == 2048)].reduced_ctx.any()  # any, not all
+
+
 def test_job_meta_task_sha_mismatch_is_an_error(world):
     results, tasks_dir, files = world
     bad = {**files, "S1.jsonl": "0" * 64}

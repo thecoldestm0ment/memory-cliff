@@ -47,7 +47,7 @@ Commands, in the order docs/runbook.md uses them:
                 --tasks-dir tasks_rep2 with manifest seed 20261209, doc_shift 1; tasks_rep3
                 20261210, 2; tasks_rep4 20261211, 3), every other phase only on the default
                 one. A phase runs the lengths of its Phase.lengths: all eight, but 2048-16384
-                only for C6's 23 and 24 (config.QWEN_LENGTHS; the server ctx stays 131072)
+                only for C6's 23 and 24 (config.QWEN_LENGTHS, at C6's server ctx 32768)
   rerun-subset  design 6-5 reproducibility: C1 x S1-S3 x rep 0, 120 trials per KV condition
                 (--kvs, those of phases 1-2; default f16-f16,q4_0-q4_0: 240) into rerun; on one
                 GPU (--gpus 0) into rerun_1gpu instead (design 12-C: does one GPU give the
@@ -62,12 +62,12 @@ Commands, in the order docs/runbook.md uses them:
                 PLACEMENT_MIN_HEADROOM_MIB (1024) free at its peak (-ts 1,1 splits the layers
                 evenly, not the memory); else exit 1
   memory-curve  design 6-4 memory curve for one combo on one GPU (needs nvidia-smi): the KV
-                conditions of the combo's phases (C1: 6, C2-C5: f16-f16, q4_0-q4_0; C6: the 4
-                of phases 23-24, but docs/posthoc_plan.md plans no C6 curve, so one measured
-                is outside the plan, and it needs C6 S1 tasks of every length) at the
-                experiment's server sizes (config.MEMORY_CURVE_CTXS = ctx_ladder); at each
-                point that starts, one real S1 task of ctx - 2048 tokens (depth 0.5, rep 0,
-                from --tasks-dir: gen-tasks first) is processed with GPU memory sampled every
+                conditions of the combo's phases (C1: 6, C2-C5: f16-f16, q4_0-q4_0; refused
+                for C6, whose server ctx 32768 is below the curve's largest point:
+                docs/posthoc_plan.md plans no C6 curve) at the experiment's server sizes
+                (config.MEMORY_CURVE_CTXS = ctx_ladder); at each point that starts, one real
+                S1 task of ctx - 2048 tokens (depth 0.5, rep 0, from --tasks-dir: gen-tasks
+                first) is processed with GPU memory sampled every
                 200 ms for its peak (design 12-B). Exit 1 if a point or a long request ends
                 in "error" or "kv_mismatch" (out of memory is a result). The same command
                 again resumes the curve: settled points ("ok", "oom" or "kv_mismatch", long
@@ -130,8 +130,10 @@ on NFS) gets a one-line warning and the command runs without the lock.
 
 One condition (dry-run, copy-check, run, rerun-subset, placement-check): note other
 processes on its GPUs -> sample GPU memory (when nvidia-smi exists) -> start llama-server
-at config.CTX_SIZE -> check that its slot context is the requested ctx (else status
-"error", detail "n_ctx mismatch ...") and the K/V types in its log -> run the pending
+at the combo's server ctx (config.Combo.ctx: CTX_SIZE; for C6 config.QWEN_CTX, 32768, the
+training context of Qwen2.5-7B, to which llama.cpp would cap a larger one) -> check that its
+slot context is the requested ctx (else status "error", detail "n_ctx mismatch ...") and
+the K/V types in its log -> run the pending
 trials, each request with --request-timeout seconds (default runner.REQUEST_TIMEOUT_S),
 re-checking the log after the first answer (llama.cpp prints the CUDA K/V fallback
 warning only at the first kernel call) and at the end -> stop -> append one line to
@@ -141,16 +143,17 @@ warning only at the first kernel call) and at the end -> stop -> append one line
    "oom_lengths": [...], "shared_gpu", "gpus": [...], "log", "repo_commit", "ts"}
    (+ "detail" when not ok)
 
-Out of memory (llama-server does not start at CTX_SIZE, or dies out of memory during the
-run): the condition ends with status "oom" and nothing is run at a smaller ctx, so every
-trial is measured at CTX_SIZE (a reduced-ctx trial pairs with nothing measured at
-CTX_SIZE: analysis drops such pairs); the trials answered before stay recorded, and the
-next condition runs. "oom_lengths" are the document lengths left unmeasured; "ctx_used"
-is the size of the last server (None if none started). Re-running the command tries the
-condition again: without --allow-reduced-ctx an "oom" is never final.
+Out of memory (llama-server does not start at the combo's ctx, CTX_SIZE but for C6, or dies
+out of memory during the run): the condition ends with status "oom" and nothing is run at a
+smaller ctx, so every trial is measured at the combo's ctx (a reduced-ctx trial pairs with
+nothing measured at that ctx: analysis drops such pairs); the trials answered before stay
+recorded, and the next condition runs. "oom_lengths" are the document lengths left
+unmeasured; "ctx_used" is the size of the last server (None if none started). Re-running
+the command tries the condition again: without --allow-reduced-ctx an "oom" is never final.
 
 --allow-reduced-ctx (the runbook does not use it) keeps the old ladder: start llama-server
-down config.ctx_ladder() while it is out of memory and run the pending trials that fit;
+down config.ctx_ladder() from the combo's ctx (_combo_ladder) while it is out of memory and
+run the pending trials that fit;
 after an out-of-memory death mid-run, restart one ladder step smaller for the trials that
 still fit. "ok" then means the trials that fit a server were run, "oom" that no server
 could start at any size, and the lengths in a condition's most recent "ok" line's
@@ -894,6 +897,14 @@ def _load_job_tasks(job: Job) -> list[Task]:
 
 def _make_job(args: argparse.Namespace, name: str, phase: int | str, combo: Combo,
               scenarios: Sequence[Scenario], cells: frozenset) -> Job:
+    """The job; SetupError (nothing written) if a cell's document does not fit the combo's
+    server ctx with CTX_HEADROOM (Combo.ctx: CTX_SIZE fits every length, C6's QWEN_CTX
+    documents up to 30720 tokens)."""
+    too_long = sorted({c[1] for c in cells if c[1] + CTX_HEADROOM > combo.ctx})
+    if too_long:
+        raise SetupError(f"{combo.id} runs at server ctx {combo.ctx} (config.Combo.ctx), which "
+                         f"holds documents of at most {combo.ctx - CTX_HEADROOM} tokens; this "
+                         f"command needs {', '.join(map(str, too_long))}")
     return Job(name=name, phase=phase, combo=combo, scenarios=tuple(scenarios), cells=cells,
                out_dir=Path(args.results_dir) / args.run_id / name,
                tasks_dir=Path(args.tasks_dir), binary=Path(args.binary).expanduser(),
@@ -933,11 +944,18 @@ def _sole_writer(job: Job) -> Iterator[None]:
 
 
 # ---------------------------------------------------------------- one condition
+def _combo_ladder(combo: Combo) -> list[int]:
+    """The server ctx steps of a condition of `combo` with --allow-reduced-ctx: its ctx
+    (Combo.ctx), then the smaller sizes of config.ctx_ladder() (for a combo at CTX_SIZE
+    exactly ctx_ladder())."""
+    return [combo.ctx] + [c for c in ctx_ladder() if c < combo.ctx]
+
+
 def _start_with_ladder(start: Callable[[int], object],
                        ladder: Sequence[int] | None = None) -> dict:
     """Call `start(ctx)` for each ctx of `ladder` (default config.ctx_ladder(), largest
     first), moving down while it raises ServerOOM; other errors propagate. A condition
-    without --allow-reduced-ctx passes the one-step ladder [CTX_SIZE].
+    without --allow-reduced-ctx passes the one-step ladder [its combo's ctx].
 
     Returns {"status": "ok", "ctx_used", "oom_lengths": LENGTHS that do not fit ctx_used,
     "server": what start returned}, or {"status": "oom", "ctx_used": None,
@@ -1045,7 +1063,7 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
         return "kv_mismatch"
     known_oom: set[int] = set()
     # with the ladder only: an earlier "ok" run already found these lengths do not fit (at
-    # CTX_SIZE alone an "oom" is never final: every unrecorded trial is tried again)
+    # the combo's ctx alone an "oom" is never final: every unrecorded trial is tried again)
     if job.allow_reduced_ctx and not job.retry_oom:
         last_ok = next((r for r in reversed(history) if r.get("status") == "ok"), None)
         if last_ok is not None:
@@ -1079,7 +1097,9 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
     fallback: bool | None = None
     oom: set[int] = set(kept_oom)   # carried into this line so the next resume keeps them
     logs: list[Path] = []
-    ladder: list[int] = list(ctx_ladder()) if job.allow_reduced_ctx else [CTX_SIZE]
+    # the combo's server ctx (config.Combo.ctx: CTX_SIZE, C6 QWEN_CTX); check_ctx compares the
+    # slot with it
+    ladder: list[int] = _combo_ladder(combo) if job.allow_reduced_ctx else [combo.ctx]
     remaining = pending
     sampler = None
     if memory.nvidia_smi_available():
@@ -1097,7 +1117,7 @@ def _run_one_condition(combo: Combo, kv: KVSpec, job: Job, capture: bool = False
                 if ctx_used is None:
                     status, detail = "oom", (
                         "out of memory at every server size" if job.allow_reduced_ctx else
-                        f"out of memory at ctx {CTX_SIZE}: llama-server did not start. Nothing "
+                        f"out of memory at ctx {combo.ctx}: llama-server did not start. Nothing "
                         "is run at a smaller ctx without --allow-reduced-ctx; the same command "
                         "tries this condition again (docs/runbook.md)")
                 break
@@ -1669,6 +1689,11 @@ def cmd_memory_curve(args: argparse.Namespace) -> int:
     if not _require_prereg():
         return 2
     combo = COMBOS[args.combo]
+    if max(MEMORY_CURVE_CTXS) > combo.ctx:
+        _err(f"memory-curve measures at server ctx up to {max(MEMORY_CURVE_CTXS)}, but {combo.id} "
+             f"runs at {combo.ctx} (config.Combo.ctx: llama.cpp caps a larger ctx at the model's "
+             f"training context); docs/posthoc_plan.md plans no {combo.id} curve")
+        return 2
     has_gpu = memory.nvidia_smi_available()
     if not has_gpu and not args.allow_no_gpu:
         _err("memory-curve needs nvidia-smi (an NVIDIA GPU). --allow-no-gpu runs it with "
@@ -2580,8 +2605,8 @@ def _parser() -> argparse.ArgumentParser:
 
     m = sub.add_parser("memory-curve", parents=[paths, server], help="memory curve of one combo")
     m.add_argument("--combo", required=True, choices=sorted(COMBOS),
-                   help="C6 is not refused, but docs/posthoc_plan.md plans no C6 curve: its "
-                        "result is outside the plan")
+                   help="C6 is refused: its server ctx (32768) is below the curve's largest "
+                        "point, and docs/posthoc_plan.md plans no C6 curve")
     m.add_argument("--gpu", type=_gpu_number, default=None, metavar="N",
                    help="the one GPU to measure on, numbered as nvidia-smi shows it (default 0; "
                         "needed when several GPUs are visible)")

@@ -45,7 +45,8 @@ Data rules (preregistration section 6):
 - a (combo, kv, length) cell is out of memory iff it has no valid record and the length
   is in the oom_lengths of any status line of that condition; "error" and "oom" lines
   never drop a condition (they are listed with their detail);
-- trials answered by a server with ctx < CTX_SIZE are flagged reduced_ctx;
+- trials answered by a server with ctx below their combo's server ctx (config.Combo.ctx:
+  CTX_SIZE; C6 QWEN_CTX) are flagged reduced_ctx;
 - the code: each job's job_meta commit is compared with the registered one (phase1), and
   the distinct repo_commit of its answer records and status lines (memory curves: start and
   resumes in job_meta) are listed (versions.jobs[].repo_commits); a folder written by more
@@ -544,10 +545,12 @@ class _RunSet:
             raise AnalysisError(f"record {rec['trial']} and its task {rec['task_key']} disagree on "
                                 "scenario/length/depth/rep")
         ctx = rec.get("ctx")
+        combo = COMBOS.get(rec.get("combo"))
+        full_ctx = CTX_SIZE if combo is None else combo.ctx
         row = {k: rec.get(k) for k in COLUMNS}
         row.update(run_id=rec["run_id"], job=rec["job"], valid=valid, invalid_reason=reason,
                    depth=DEPTHS[d] if 0 <= d < len(DEPTHS) else None, ctx=ctx,
-                   reduced_ctx=ctx is not None and ctx < CTX_SIZE, answer=answer,
+                   reduced_ctx=ctx is not None and ctx < full_ctx, answer=answer,
                    char_units=_char_units(sc, answer))
         if valid:
             s = score(Scenario(sc), answer, rec.get("output") or "", distractors)

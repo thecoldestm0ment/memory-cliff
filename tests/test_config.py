@@ -1,6 +1,9 @@
+from pathlib import Path
+
 from memcliff.config import (
     COMBOS,
     CORE_PHASES,
+    CTX_HEADROOM,
     CTX_SIZE,
     DEFAULT_TASKS_DIR,
     DEPTHS,
@@ -9,6 +12,7 @@ from memcliff.config import (
     PHASES,
     POSTHOC_BATCH12_PHASES,
     POSTHOC_PHASES,
+    QWEN_CTX,
     QWEN_LENGTHS,
     REGISTERED_PHASES,
     REGISTERED_RUN_ID,
@@ -105,6 +109,24 @@ def test_phase_lengths():
     assert QWEN_LENGTHS == (2048, 4096, 8192, 16384) and set(QWEN_LENGTHS) < set(LENGTHS)
     assert {p.number: p.lengths for p in PHASES if p.lengths != LENGTHS} == {
         23: QWEN_LENGTHS, 24: QWEN_LENGTHS}
+
+
+def test_phases_fit_their_combos_server_ctx():
+    # Combo.ctx: the server ctx of a combo's conditions. CTX_SIZE but for C6, which runs at
+    # Qwen2.5-7B's training context (llama.cpp caps a larger server ctx to it)
+    assert QWEN_CTX == 32768
+    assert {c: v.ctx for c, v in COMBOS.items()} == {
+        "C1": CTX_SIZE, "C2": CTX_SIZE, "C3": CTX_SIZE, "C4": CTX_SIZE, "C5": CTX_SIZE,
+        "C6": QWEN_CTX}
+    # every phase's longest document and the headroom fit its combo's server ctx
+    for p in PHASES:
+        assert max(p.lengths) + CTX_HEADROOM <= COMBOS[p.combo_id].ctx, p.number
+    # 16K documents fit Qwen's ctx, 32K ones would not
+    assert 16384 + CTX_HEADROOM <= QWEN_CTX < 32768 + CTX_HEADROOM
+    # as docs/posthoc_plan.md says (4차 사후 탐색, 새 모델: changed before the runs)
+    plan = Path(__file__).resolve().parent.parent / "docs" / "posthoc_plan.md"
+    assert (f"서버 최대 길이는 학습 문맥과 같은 {QWEN_CTX:,}이다 (실행 전 수정, 2026-11-23"
+            in plan.read_text(encoding="utf-8"))
 
 
 def test_core_phases():

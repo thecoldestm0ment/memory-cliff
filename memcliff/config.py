@@ -33,21 +33,24 @@ class ModelSpec:
     family: str
 
 
-@dataclass(frozen=True)
-class Combo:
-    id: str
-    model: ModelSpec
-
-
 # Grid
 LENGTHS = (2048, 4096, 8192, 16384, 32768, 65536, 98304, 129024)
-# Qwen2.5-7B (C6, post-hoc batch 4): its default context is 32,768 tokens, so its phases run
-# these lengths only (docs/posthoc_plan.md, 4차 사후 탐색: 새 모델); the server ctx stays CTX_SIZE
-QWEN_LENGTHS = (2048, 4096, 8192, 16384)
 DEPTHS = (0.0, 0.25, 0.5, 0.75, 1.0)
 REPS = 5
 CTX_SIZE = 131072
 CTX_HEADROOM = 2048  # server ctx must exceed document length by this much
+# Qwen2.5-7B (C6, post-hoc batch 4): its training context is 32,768 tokens, and llama.cpp caps
+# a larger server ctx to it, so C6 runs at server ctx QWEN_CTX and its phases these lengths only
+# (docs/posthoc_plan.md, 4차 사후 탐색: 새 모델)
+QWEN_CTX = 32768
+QWEN_LENGTHS = (2048, 4096, 8192, 16384)
+
+
+@dataclass(frozen=True)
+class Combo:
+    id: str
+    model: ModelSpec
+    ctx: int = CTX_SIZE   # server ctx of its conditions (C6: QWEN_CTX)
 
 
 @dataclass(frozen=True)
@@ -84,8 +87,10 @@ COMBOS: dict[str, Combo] = {
     # post-hoc batch 3 only (no registered phase): Gemma 3 4B IT, Llama 3.2 3B Instruct
     "C4": Combo("C4", ModelSpec("gemma3-4b-q4km", "gemma-3-4b-it-Q4_K_M.gguf", "gemma")),
     "C5": Combo("C5", ModelSpec("llama32-3b-q4km", "Llama-3.2-3B-Instruct-Q4_K_M.gguf", "llama")),
-    # post-hoc batch 4 only (no registered phase): Qwen2.5-7B-Instruct, the positive control
-    "C6": Combo("C6", ModelSpec("qwen25-7b-q4km", "Qwen2.5-7B-Instruct-Q4_K_M.gguf", "qwen")),
+    # post-hoc batch 4 only (no registered phase): Qwen2.5-7B-Instruct, the positive control,
+    # at server ctx QWEN_CTX (its training context)
+    "C6": Combo("C6", ModelSpec("qwen25-7b-q4km", "Qwen2.5-7B-Instruct-Q4_K_M.gguf", "qwen"),
+                QWEN_CTX),
 }
 
 _S1_S2 = (Scenario.S1, Scenario.S2)
@@ -167,7 +172,8 @@ def trial_key(combo_id: str, kv_label: str, scenario: Scenario, length: int,
 
 def ctx_ladder() -> tuple[int, ...]:
     """Server ctx sizes, largest (CTX_SIZE) first: the memory curve's points, and the steps
-    down on OOM of a condition run with --allow-reduced-ctx (without it only CTX_SIZE)."""
+    down on OOM of a condition run with --allow-reduced-ctx (without it only CTX_SIZE; a
+    combo with a smaller Combo.ctx starts there, cli._combo_ladder)."""
     return tuple(sorted({n + CTX_HEADROOM for n in LENGTHS}, reverse=True))
 
 
