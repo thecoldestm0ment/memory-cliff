@@ -537,8 +537,9 @@ class _ChunkTokenizer(WhitespaceTokenizer):
     """ceil(len/3) tokens per word: a 32-hex value is 11 tokens, a 7-digit one 3."""
 
     def tokenize(self, text):
+        base = super().tokenize  # outside the comprehension: zero-arg super() fails there before 3.12
         return [i for word in text.split() for j in range(0, len(word), 3)
-                for i in super().tokenize(word[j:j + 3])]
+                for i in base(word[j:j + 3])]
 
 
 def _places(prompt: str) -> list[float]:
