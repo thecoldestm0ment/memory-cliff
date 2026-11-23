@@ -1010,7 +1010,7 @@ PS> scp -r cpsgpu:~/memory-cliff/tasks/qwen25-7b-q4km .
 ```powershell
 PS> Get-FileHash memcliff_run_*.tar.gz -Algorithm SHA256
 ```
-서버에서 나온 sha256과 같은지 본다. 집의 분석은 이 서버 사본 과제 폴더 셋을 쓴다. 그 과제 파일의 sha256은 결과 폴더마다 `job_meta.json`에 적힌 값과 같아야 한다 (`analyze-posthoc`가 맞대 보고, 다르면 오류로 멈춘다).
+서버에서 나온 sha256과 같은지 본다. 집의 분석은 이 서버 사본 과제 폴더 셋을 쓴다. 그 과제 파일의 sha256은 결과 폴더마다 `job_meta.json`에 적힌 값과 같아야 한다 (`analyze-posthoc`가 맞대 보고, 다르면 그 비교를 `error`로 내고 종료 코드 1로 끝난다).
 
 **묶음 풀기** (16단계처럼 집의 작업 폴더에서): 두 묶음은 `results/run_post4`, `results/run_rot4`로 푼다. 묶음 안의 `tasks/*/manifest.json`은 풀지 않는다(과제는 위의 서버 사본을 쓴다). `/mnt/e/memcliff-results/batch4`는 위에서 받은 `E:\memcliff-results\batch4`다.
 ```bash
