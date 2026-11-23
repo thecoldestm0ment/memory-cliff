@@ -28,6 +28,10 @@ Per scenario
         adjacent to another hex char; if none, the longest hex run of length
         >= 8 (first one on ties, same boundary rule). Compared lowercase.
         (S7h: post-hoc batch 4, added after the registered run.)
+    S8  as S3 with 64 in place of 32: the first run of exactly 64 hex chars
+        (case-insensitive) not adjacent to another hex char; if none, the longest
+        hex run of length >= 8 (first one on ties). Compared lowercase. (Post-hoc
+        batch 5, added after the registered run.)
     S3c correct iff normalize_s3c(output) contains normalize_s3c(answer) as a
         substring. Otherwise the output counts as "extracted" (extracted value
         = normalize_s3c(output)) iff at least one answer word that is not in
@@ -40,7 +44,7 @@ Per scenario
 
 char_match (only when a value was extracted; None otherwise and always for S1;
 1.0 whenever the answer is correct)
-    S2, S3, S4, S6, S7, S7h: max(0, 1 - levenshtein(extracted, answer) / len(answer)),
+    S2, S3, S4, S6, S7, S7h, S8: max(0, 1 - levenshtein(extracted, answer) / len(answer)),
         case-insensitive; levenshtein = unit-cost insert/delete/substitute
         edit distance over characters.
     S3c: LCS(answer words, output words) / number of answer words, where LCS
@@ -53,12 +57,12 @@ Failure shape
     nothing extracted -> "refusal".
     S1 (no extraction): "refusal" if normalize(output) is empty or contains a
         REFUSAL_PATTERNS entry, else "wrong_value".
-    For S2/S3/S4/S6/S7/S7h refusal patterns are not consulted: a value is graded if
+    For S2/S3/S4/S6/S7/S7h/S8 refusal patterns are not consulted: a value is graded if
     present, otherwise the outcome is "refusal".
 
 matched_distractor
-    S4, S7 and S7h (S7, S7h: post-hoc, added after the registered run): True iff the
-    answer is not correct and the extracted value equals one of the task's distractor
+    S4, S7, S7h and S8 (S7, S7h, S8: post-hoc, added after the registered run): True iff
+    the answer is not correct and the extracted value equals one of the task's distractor
     values (compared lowercase). False for every other scenario.
 """
 from __future__ import annotations
@@ -110,6 +114,7 @@ _DIGIT_GROUPS = re.compile(r"(?<!\d)\d{1,4}(?:[, \-]\d{2,4})+(?!\d)")
 _DIGITS7 = re.compile(r"(?<!\d)\d{7}(?!\d)")
 _DIGITS5_9 = re.compile(r"(?<!\d)\d{5,9}(?!\d)")
 _HEX32 = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])")
+_HEX64 = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
 _HEX_RUN = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{8,}(?![0-9a-fA-F])")
 _IPV4 = re.compile(r"(?<!\d)(?<!\d\.)\d{1,3}(?:\.\d{1,3}){3}(?!\d)(?!\.\d)")
 
@@ -171,8 +176,10 @@ def _extract_number(output: str) -> str | None:
     return m.group(0) if m else None
 
 
-def _extract_hex(output: str) -> str | None:
-    m = _HEX32.search(output)
+def _extract_hex(output: str, exact: re.Pattern[str] = _HEX32) -> str | None:
+    """The first match of `exact` (a run of exactly 32, or 64, hex chars), else the longest
+    hex run of >= 8 (the first on ties)."""
+    m = exact.search(output)
     if m:
         return m.group(0)
     best = None
@@ -187,6 +194,8 @@ def _extract(scenario: Scenario, output: str) -> str | None:
         return _extract_number(output)
     if scenario in (Scenario.S3, Scenario.S7H):
         return _extract_hex(output)
+    if scenario is Scenario.S8:
+        return _extract_hex(output, _HEX64)
     if scenario is Scenario.S6:
         m = _IPV4.search(output)
         return m.group(0) if m else None
@@ -195,7 +204,7 @@ def _extract(scenario: Scenario, output: str) -> str | None:
 
 def extract_value(scenario: Scenario | str, output: str) -> str | None:
     """The value score() grades, read from the output alone (no answer needed): S2, S4, S7
-    number, S3 and S7h hex, S6 IPv4 address, lowercased as score() compares them; None if
+    number, S3, S7h and S8 hex, S6 IPv4 address, lowercased as score() compares them; None if
     there is none (score(): "refusal"). S3c: normalize_s3c(output), None if empty (score()
     counts it as extracted only when an answer word is in it, which needs the answer). S1:
     None (no value is extracted)."""
@@ -248,6 +257,6 @@ def score(scenario: Scenario, answer: str, output: str,
     if extracted == ans:
         return Score(True, "correct", extracted, 1.0, False)
     cm = max(0.0, 1 - levenshtein(extracted, ans) / len(ans))
-    distractor = (scenario in (Scenario.S4, Scenario.S7, Scenario.S7H)
+    distractor = (scenario in (Scenario.S4, Scenario.S7, Scenario.S7H, Scenario.S8)
                   and extracted in {d.lower() for d in distractors})
     return Score(False, _shape(cm), extracted, cm, distractor)

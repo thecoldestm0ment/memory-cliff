@@ -4,12 +4,13 @@ import re
 
 import pytest
 
-from conftest import WhitespaceTokenizer
+from conftest import SYSMON_TINY, CharTokenizer, WhitespaceTokenizer, synthetic_sysmon_csv
 from memcliff.config import (
-    REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS, SEED, Scenario,
+    LENGTHS, REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS, SEED, Scenario,
 )
 from memcliff.haystack import Haystack, slot_start
 from memcliff.needles import make_needle
+from memcliff.sysmon import make_s8_needle, parse_sysmon, s8_slot_target
 from memcliff.tasks import (
     Task, _body_builder, _to_json, build_tasks, make_prompt, read_tasks, write_tasks,
 )
@@ -185,17 +186,73 @@ def test_s7_and_replication_bytes_pinned(essays, log_lines):
 
 
 def test_post_hoc_scenarios_leave_the_other_scenarios_unchanged(essays, log_lines):
-    # S7 and S7h (post-hoc) add tasks of their own: built together with every other scenario,
-    # the S1-S6 tasks are still the pinned bytes, then the S7 tasks (pinned above), and the
-    # S7h tasks come last
+    # S7, S7h and S8 (post-hoc) add tasks of their own: built together with every other
+    # scenario, the S1-S6 tasks are still the pinned bytes, then the S7 tasks (pinned above),
+    # and the S7h, then the S8 tasks come last
     assert tuple(Scenario)[:len(PINNED_SCENARIOS)] == PINNED_SCENARIOS
-    assert tuple(Scenario)[len(PINNED_SCENARIOS):] == (Scenario.S7, Scenario.S7H)
-    every = _all_scenario_bytes(essays, log_lines, scenarios=tuple(Scenario))
+    assert tuple(Scenario)[len(PINNED_SCENARIOS):] == (Scenario.S7, Scenario.S7H, Scenario.S8)
+    every = _all_scenario_bytes(essays, log_lines, scenarios=tuple(Scenario),
+                                sysmon=parse_sysmon(synthetic_sysmon_csv(200)))
     pinned = _all_scenario_bytes(essays, log_lines)
     s7 = _all_scenario_bytes(essays, log_lines, scenarios=(Scenario.S7,))
     assert every.startswith(pinned + s7)
-    s7h = every[len(pinned) + len(s7):].decode("utf-8").splitlines()
-    assert len(s7h) == 2 * 25 and all('"scenario": "S7h"' in line for line in s7h)
+    rest = every[len(pinned) + len(s7):].decode("utf-8").splitlines()
+    assert len(rest) == 2 * 2 * 25
+    assert all('"scenario": "S7h"' in line for line in rest[:50])
+    assert all('"scenario": "S8"' in line for line in rest[50:])
+
+
+# ---------------------------------------------------------------- S8 (post-hoc batch 5)
+def _document(prompt: str) -> str:
+    """The document of a prompt made by make_prompt with the test tokenizers' template."""
+    return prompt[len("<user>"):prompt.rindex("\n\n")]
+
+
+def test_s8_without_sysmon_raises(essays, tok):
+    with pytest.raises(ValueError, match="S8 tasks need sysmon"):
+        build_tasks("m", (Scenario.S8,), essays, tok, **SHORT)
+
+
+def test_s8_tasks(essays, tok):
+    log = parse_sysmon(SYSMON_TINY.read_text(encoding="utf-8"))
+    kw = dict(lengths=(96, 160), sysmon=log)
+    ts = build_tasks("m", (Scenario.S8,), essays, tok, **kw)
+    assert len(ts) == 2 * 25 and len({t.key for t in ts}) == len(ts)
+    for t in ts:
+        target = s8_slot_target(log, t.depth_idx, t.rep)
+        needle = make_s8_needle(log, t.depth_idx, t.rep)
+        assert t.key == f"m|S8|{t.length}|{t.depth_idx}|{t.rep}" and t.scenario is Scenario.S8
+        assert abs(t.prompt_tokens - t.length) <= 16
+        assert t.prompt_tokens == len(tok.tokenize(t.prompt))
+        assert t.answer == target.sha256 and re.fullmatch(r"[0-9a-f]{64}", t.answer)
+        assert t.prompt.count(needle.sentence) == 1
+        assert t.prompt.endswith(f"\n\n{needle.question} Answer with the exact value only.</user>")
+        # distractors: the document's other SHA256 values, lowercase, in order, once each
+        values = re.findall(r"SHA256=([0-9A-Fa-f]{64})(?![0-9A-Fa-f])", _document(t.prompt))
+        assert t.distractors == tuple(dict.fromkeys(v.lower() for v in values
+                                                    if v.lower() != t.answer))
+    assert {t.answer for t in ts} == {c.sha256 for c in log.candidates}
+    # deterministic; S8 uses neither the seed nor doc_shift
+    assert build_tasks("m", (Scenario.S8,), essays, tok, **kw) == ts
+    assert build_tasks("m", (Scenario.S8,), essays, tok, seed=REP2_SEED, doc_shift=3, **kw) == ts
+
+
+def test_s8_tasks_at_every_length(essays):
+    # 8 lengths x 25 slots = 200 tasks per model, on a synthetic log long enough for 129,024
+    # tokens on one side of the answer line (CharTokenizer: about 3 characters per token)
+    log = parse_sysmon(synthetic_sysmon_csv(1600))
+    ts = build_tasks("m", (Scenario.S8,), essays, CharTokenizer(), sysmon=log)
+    assert len(ts) == len(LENGTHS) * 25 == 200
+    by = {(t.length, t.depth_idx, t.rep): t for t in ts}
+    assert set(by) == {(n, d, r) for n in LENGTHS for d in range(5) for r in range(5)}
+    for t in ts:
+        assert abs(t.prompt_tokens - t.length) <= 16
+        assert t.answer == by[2048, t.depth_idx, t.rep].answer      # same answer at every length
+    # a slot's longer documents hold its shorter document's whole lines, in one block
+    for d, r in ((1, 3), (2, 1), (3, 0)):
+        docs = [_document(by[n, d, r].prompt) for n in LENGTHS]
+        for short, longer in zip(docs, docs[1:]):
+            assert "\n".join(short.split("\n")[1:-1]) in longer
 
 
 def test_seed_changes_every_needle(essays, tok):

@@ -5,7 +5,9 @@ The needle of a cell depends only on (scenario, depth_idx, rep), and so does the
 start of its document (essay, or log line, `haystack.slot_start(depth_idx, rep,
 number of sources)`): a slot (depth_idx, rep) has the same answer and reads the same
 text from the same place at every length ("same board" principle), while the 25 slots
-start at different places of the corpus.
+start at different places of the corpus. S8 (post-hoc batch 5, `sysmon.py`) keeps the
+principle its own way: a slot's answer line is one real line of the Sysmon log, and its
+documents are the lines around it.
 """
 from __future__ import annotations
 
@@ -23,11 +25,14 @@ from memcliff.special_docs import (
     LogUsage, build_log_document, build_lookalike_document, build_multikey_document,
     build_multikey_hash_document, make_log_needle, make_lookalike_needle, scan_log,
 )
+from memcliff.sysmon import (
+    S8Target, SysmonLog, build_sysmon_document, make_s8_needle, s8_slot_target,
+)
 from memcliff.tokenizer import Tokenizer
 
 BodyBuilder = Callable[[int], tuple[str, tuple[str, ...]]]  # body tokens -> (doc, distractors)
-# scenarios whose documents come from a special_docs builder (through _fit_prompt)
-_BODY_BUILT = (Scenario.S4, Scenario.S6, Scenario.S7, Scenario.S7H)
+# scenarios whose documents come from a special_docs or sysmon builder (through _fit_prompt)
+_BODY_BUILT = (Scenario.S4, Scenario.S6, Scenario.S7, Scenario.S7H, Scenario.S8)
 
 PROMPT_TOLERANCE = 16
 ANSWER_INSTRUCTION = "Answer with the exact value only."
@@ -62,7 +67,7 @@ def make_prompt(document: str, question: str, tok: Tokenizer) -> str:
 def _fit_prompt(build_body: BodyBuilder, question: str, length: int,
                 tok: Tokenizer) -> tuple[str, int, tuple[str, ...]]:
     """Prompt of about `length` tokens around `build_body(body_tokens)`, a call to
-    a public S4/S6/S7/S7h document builder.
+    a public S4/S6/S7/S7h/S8 document builder.
 
     The body target starts at `length` minus the empty prompt's tokens and is
     corrected after each full measure (at most `_MAX_MEASURES`), so the document
@@ -82,11 +87,20 @@ def _fit_prompt(build_body: BodyBuilder, question: str, length: int,
 def _body_builder(sc: Scenario, n: Needle, depth: float, start: int, tok: Tokenizer,
                   essays: list[str], essay_hay: Haystack, log_lines: list[str] | None,
                   log_hay: Haystack | None, seed: int = SEED,
-                  s7_target: Needle | None = None) -> BodyBuilder:
-    """`start`: first essay (S4, S7, S7h) or non-blank log line (S6) of the document;
-    `s7_target`: for S7h, the S7 target of the slot (ValueError without it)."""
+                  s7_target: Needle | None = None, sysmon: SysmonLog | None = None,
+                  s8_target: S8Target | None = None,
+                  line_counts: dict[str, int] | None = None) -> BodyBuilder:
+    """`start`: first essay (S4, S7, S7h) or non-blank log line (S6) of the document (S8: not
+    used); `s7_target`: for S7h, the S7 target of the slot (ValueError without it); `sysmon`,
+    `s8_target`: for S8, the log and the slot's answer line (ValueError without them), and
+    `line_counts` the log's line token counts (sysmon.build_sysmon_document's cache)."""
     if sc is Scenario.S7H and s7_target is None:
         raise ValueError("an S7h document needs s7_target (the S7 target of its slot)")
+    if sc is Scenario.S8:
+        if sysmon is None or s8_target is None:
+            raise ValueError("an S8 document needs sysmon and s8_target (its slot's answer line)")
+        counts = {} if line_counts is None else line_counts
+        return lambda body: build_sysmon_document(sysmon, s8_target, body, depth, tok, counts)
     if sc is Scenario.S4:
         return lambda body: build_lookalike_document(essays, n, body, depth, start, tok,
                                                      seed=seed, hay=essay_hay)
@@ -101,7 +115,9 @@ def _body_builder(sc: Scenario, n: Needle, depth: float, start: int, tok: Tokeni
 
 
 def _needle(scenario: Scenario, depth_idx: int, rep: int, tok: Tokenizer,
-            used: LogUsage | None, seed: int = SEED) -> Needle:
+            used: LogUsage | None, seed: int = SEED, sysmon: SysmonLog | None = None) -> Needle:
+    if scenario is Scenario.S8:
+        return make_s8_needle(sysmon, depth_idx, rep)
     if scenario is Scenario.S3C:
         # control for S3: phrase with as many tokens as the S3 hash of the same slot
         target = len(tok.tokenize(make_needle(Scenario.S3, depth_idx, rep, seed=seed).value))
@@ -116,7 +132,8 @@ def _needle(scenario: Scenario, depth_idx: int, rep: int, tok: Tokenizer,
 def build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str],
                 tok: Tokenizer, lengths: tuple[int, ...] = LENGTHS,
                 reps: int = REPS, log_lines: list[str] | None = None,
-                seed: int = SEED, doc_shift: int = 0) -> list[Task]:
+                seed: int = SEED, doc_shift: int = 0,
+                sysmon: SysmonLog | None = None) -> list[Task]:
     """Tasks for every (scenario, length, depth, rep); each prompt has `length`
     tokens within ±PROMPT_TOLERANCE.
 
@@ -130,12 +147,20 @@ def build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str
     S7h) or at non-blank log line `slot_start(d, r, non-blank lines)` (S6: `doc_shift` does
     not move it), at every length.
 
+    S8 (post-hoc batch 5) needs `sysmon` (sysmon.load_sysmon of the pinned Sysmon CSV): the
+    slot's answer line `s8_slot_target(sysmon, d, r)` (`make_s8_needle`), its document from
+    `build_sysmon_document` (one line token cache for the scenario), `Task.answer` the line's
+    SHA256 in lowercase and `Task.distractors` the document's other SHA256 values. S8 uses
+    neither `seed` nor `doc_shift` nor slot_start.
+
     `seed` goes to every needle maker (and the S4, S7, S7h distractors); `seed=SEED, doc_shift=0`
     (the defaults) build the registered tasks. A replication task set changes them
     (in its own --tasks-dir); `Task.rep` stays 0..reps-1 either way."""
     scenarios = tuple(Scenario(s) for s in scenarios)
     if Scenario.S6 in scenarios and log_lines is None:
         raise ValueError("S6 tasks need log_lines")
+    if Scenario.S8 in scenarios and sysmon is None:
+        raise ValueError("S8 tasks need sysmon")
     essay_hay = Haystack(essays, tok)
     tasks: list[Task] = []
     for sc in scenarios:
@@ -144,11 +169,15 @@ def build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str
         log_hay = Haystack.from_lines(log_lines, tok) if is_log else None
         n_sources = len((log_hay if is_log else essay_hay).sources)
         shift = 0 if is_log else doc_shift
-        needles = {(d, r): _needle(sc, d, r, tok, used, seed)
+        needles = {(d, r): _needle(sc, d, r, tok, used, seed, sysmon)
                    for d in range(len(DEPTHS)) for r in range(reps)}
         # S7h: the S7 target of each slot gives its document's distractor keys
         s7_targets = ({slot: make_needle(Scenario.S7, *slot, seed=seed) for slot in needles}
                       if sc is Scenario.S7H else {})
+        # S8: each slot's answer line, and the log's line token counts for all its documents
+        s8_targets = ({slot: s8_slot_target(sysmon, *slot) for slot in needles}
+                      if sc is Scenario.S8 else {})
+        line_counts: dict[str, int] = {}
         for length in lengths:
             for d, depth in enumerate(DEPTHS):
                 for r in range(reps):
@@ -159,7 +188,8 @@ def build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str
                     if sc in _BODY_BUILT:
                         build_body = _body_builder(sc, n, depth, start, tok, essays,
                                                    essay_hay, log_lines, log_hay, seed,
-                                                   s7_targets.get((d, r)))
+                                                   s7_targets.get((d, r)), sysmon,
+                                                   s8_targets.get((d, r)), line_counts)
                         prompt, n_tokens, distractors = _fit_prompt(
                             build_body, n.question, length, tok)
                     else:

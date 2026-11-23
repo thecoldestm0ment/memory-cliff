@@ -249,6 +249,69 @@ def test_s7h_extraction_and_grade_equal_s3(output):
     assert extract_value(Scenario.S7H, output) == extract_value(Scenario.S3, output)
 
 
+# --- S8 (post-hoc batch 5): a real SHA256 --------------------------------------------
+
+S8_ANSWER = "9f2c4e6a8b0d1f3e" "5a7c9b2d4f6e8a0c" "1b3d5f7e9a2c4e6b" "8d0f1a3c5e7b9d2f"
+S8_SHA1 = "1E2D3C4B5A69788796A5B4C3D2E1F00112233445"
+S8_MD5 = "00112233445566778899AABBCCDDEEFF"
+S8_IMPHASH = "FFEEDDCCBBAA99887766554433221100"
+S8_DISTRACTORS = ("0a1b2c3d4e5f6071" * 4, "f0e1d2c3b4a59687" * 4)
+
+
+@pytest.mark.parametrize("output", [
+    S8_ANSWER, S8_ANSWER.upper(), f"`{S8_ANSWER.upper()}`", f"The SHA256 hash is {S8_ANSWER}.",
+    # review focus 2: the value with its "SHA256=", and the whole Hashes field of the line
+    f"SHA256={S8_ANSWER.upper()}",
+    f"SHA1={S8_SHA1},MD5={S8_MD5},SHA256={S8_ANSWER.upper()},IMPHASH={S8_IMPHASH}",
+])
+def test_s8_correct_answers(output):
+    s = score(Scenario.S8, S8_ANSWER, output, distractors=S8_DISTRACTORS)
+    assert s == Score(True, "correct", S8_ANSWER, 1.0, False)
+
+
+@pytest.mark.parametrize("upper", [False, True])
+def test_s8_answering_a_distractor_value(upper):
+    other = S8_DISTRACTORS[1]
+    s = score(Scenario.S8, S8_ANSWER, f"SHA256={other.upper() if upper else other}",
+              distractors=S8_DISTRACTORS)
+    assert not s.correct and s.extracted == other and s.matched_distractor
+    assert s.char_match == pytest.approx(1 - levenshtein(other, S8_ANSWER) / 64)
+    assert s.failure == "wrong_value"
+
+
+def test_s8_first_32_characters_are_partial():
+    # review focus 3: half of the hash copied is a near miss (char_match 0.5)
+    s = score(Scenario.S8, S8_ANSWER, S8_ANSWER[:32].upper(), distractors=S8_DISTRACTORS)
+    assert s == Score(False, "partial", S8_ANSWER[:32], 0.5, False)
+
+
+def test_s8_another_64_digit_value():
+    other = "0123456789abcdef" * 4
+    s = score(Scenario.S8, S8_ANSWER, other, distractors=S8_DISTRACTORS)
+    assert not s.correct and s.extracted == other and not s.matched_distractor
+    assert s.char_match == pytest.approx(1 - levenshtein(other, S8_ANSWER) / 64)
+    assert s.failure == "wrong_value"
+
+
+def test_s8_refusal():
+    s = score(Scenario.S8, S8_ANSWER, "The log does not show that process.",
+              distractors=S8_DISTRACTORS)
+    assert s == Score(False, "refusal", None, None, False)
+
+
+def test_s8_extraction():
+    # the first run of exactly 64 hex digits, even after a longer or a shorter run
+    assert extract_value(Scenario.S8, f"{S8_SHA1} then {S8_ANSWER}") == S8_ANSWER
+    assert extract_value(Scenario.S8, f"{S8_ANSWER}00 or {S8_ANSWER}") == S8_ANSWER
+    # else the longest run of 8 or more (the first on ties), as S3
+    assert extract_value(Scenario.S8, f"{S8_ANSWER}0 and {S8_MD5}") == S8_ANSWER + "0"
+    assert extract_value(Scenario.S8, f"{S8_MD5} {S8_SHA1}") == S8_SHA1.lower()
+    assert extract_value(Scenario.S8, "abcdef12 and 3f9a0c1d") == "abcdef12"
+    assert extract_value(Scenario.S8, "The value is abc123.") is None
+    # S3 still takes the first 32-digit run
+    assert extract_value(Scenario.S3, f"{S8_ANSWER} {S8_MD5}") == S8_MD5.lower()
+
+
 # --- S3 hash extraction ------------------------------------------------
 
 def test_hash_40_char_run_falls_back_to_longest():

@@ -23,7 +23,8 @@ from pathlib import Path
 import pytest
 import requests
 
-from memcliff import cli, memory, runner
+from conftest import SYSMON_TINY, synthetic_sysmon_csv
+from memcliff import cli, memory, runner, sysmon
 from memcliff import tasks as tasks_mod
 from memcliff.cli import main
 from memcliff.config import (
@@ -1788,6 +1789,55 @@ def test_gen_tasks_s6_needs_log_file(gen_env, tmp_path, capsys):
     w, args, _ = gen_env
     rc = main(args + ["--lengths", "2048", "--reps", "1", "--logs", str(tmp_path / "none.log")])
     assert rc != 0 and "S6" in capsys.readouterr().err and w.servers == []
+
+
+def test_gen_tasks_sysmon_option(capsys):
+    g = cli._parser().parse_args(["gen-tasks", "--model-id", "llama31-8b-q4km"])
+    assert g.sysmon == "data/sysmon/evtx_data.csv" == sysmon.SYSMON_PATH
+    assert cli._parser().parse_args(["gen-tasks", "--model-id", "llama31-8b-q4km",
+                                     "--sysmon", "x.csv"]).sysmon == "x.csv"
+    assert main(["gen-tasks", "--help"]) == 0
+    out = capsys.readouterr().out
+    assert "--sysmon" in out and "Sysmon CSV for S8" in out
+
+
+def test_gen_tasks_s8_needs_the_sysmon_file(gen_env, tmp_path, capsys):
+    w, args, model_dir = gen_env
+    missing = tmp_path / "none.csv"
+    rc = main(args + ["--lengths", "2048", "--reps", "1", "--scenarios", "S8",
+                      "--sysmon", str(missing)])
+    err = capsys.readouterr().err
+    assert rc == 2 and "S8" in err and str(missing) in err
+    assert "run scripts/fetch_data.sh sysmon" in err and "Traceback" not in err
+    assert w.servers == [] and not (model_dir / "S8.jsonl").exists()
+
+
+def test_gen_tasks_s8_refuses_a_sysmon_file_of_another_sha256(gen_env, capsys):
+    w, args, model_dir = gen_env
+    rc = main(args + ["--lengths", "2048", "--reps", "1", "--scenarios", "S8",
+                      "--sysmon", str(SYSMON_TINY)])
+    err = capsys.readouterr().err
+    assert rc == 2 and err.startswith("error: ") and "Traceback" not in err
+    assert hashlib.sha256(SYSMON_TINY.read_bytes()).hexdigest() in err
+    assert sysmon.SYSMON_SHA256 in err and "scripts/fetch_data.sh sysmon" in err
+    assert w.servers == [] and not (model_dir / "S8.jsonl").exists()
+
+
+def test_gen_tasks_s8_builds_from_the_sysmon_file(gen_env, monkeypatch, tmp_path, capsys):
+    # post-hoc batch 5: gen-tasks --scenarios S8 adds S8.jsonl (here from a synthetic log,
+    # accepted as the pinned file)
+    w, args, model_dir = gen_env
+    path = tmp_path / "evtx_data.csv"
+    path.write_bytes(synthetic_sysmon_csv(400).encode("utf-8"))
+    monkeypatch.setattr(sysmon, "SYSMON_SHA256", hashlib.sha256(path.read_bytes()).hexdigest())
+    assert main(args + ["--lengths", "2048", "--reps", "1", "--scenarios", "S8",
+                        "--sysmon", str(path)]) == 0
+    tasks = read_tasks(model_dir / "S8.jsonl")
+    assert len(tasks) == 5 and {t.scenario for t in tasks} == {Scenario.S8}
+    assert all(re.fullmatch(r"[0-9a-f]{64}", t.answer) and t.distractors for t in tasks)
+    sha = hashlib.sha256((model_dir / "S8.jsonl").read_bytes()).hexdigest()
+    assert f"{model_dir / 'S8.jsonl'}: 5 tasks, sha256 {sha[:16]}, " in capsys.readouterr().out
+    assert json.loads((model_dir / "manifest.json").read_text())["S8.jsonl"] == sha
 
 
 def test_gen_tasks_always_builds_s1(gen_env, monkeypatch):

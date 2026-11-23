@@ -16,7 +16,10 @@ Commands, in the order docs/runbook.md uses them:
                 phases 15-18 and 23-24, S7h for 21-22; existing files are kept, so
                 --scenarios S7 adds S7.jsonl and its manifest entry only, --scenarios S7h
                 likewise S7h.jsonl). C6's phases 23-24 need only S2 and S7 at --lengths
-                2048,4096,8192,16384 (docs/posthoc_plan.md, 4차 사후 탐색). Every
+                2048,4096,8192,16384 (docs/posthoc_plan.md, 4차 사후 탐색). --scenarios
+                S8 (post-hoc batch 5) adds S8.jsonl from the pinned Sysmon CSV --sysmon
+                (default data/sysmon/evtx_data.csv, scripts/fetch_data.sh sysmon; a file of
+                another sha256 is refused). Every
                 command that reads task files refuses those of an older generator; gen-tasks
                 rebuilds them with --force (and will not keep them under a new manifest
                 without it).
@@ -247,6 +250,7 @@ from memcliff.server import (
     ServerOOM, ServerStartError, _is_oom, check_ctx, check_kv, parse_server_log, probe_features,
     server_command, server_env,
 )
+from memcliff.sysmon import SYSMON_PATH, load_sysmon
 from memcliff.tasks import TASKS_GENERATOR, Task, build_tasks, read_tasks, write_tasks
 from memcliff.tokenizer import ServerTokenizer
 
@@ -2151,7 +2155,18 @@ def cmd_gen_tasks(args: argparse.Namespace) -> int:
             log_lines = load_log_lines(log_path, args.log_lines)
             if not log_lines:
                 raise SetupError(f"{log_path} has no lines")
-        essays = load_corpus(Path(args.essays))   # S6 documents need none, build_tasks does
+        sysmon_log = None
+        if Scenario.S8 in todo:
+            sysmon_path = Path(args.sysmon)
+            fetch = "run scripts/fetch_data.sh sysmon"
+            if not sysmon_path.is_file():
+                raise SetupError(f"S8 needs the Sysmon CSV: {sysmon_path} not found ({fetch}, "
+                                 "pass --sysmon PATH, or leave S8 out with --scenarios)")
+            try:
+                sysmon_log = load_sysmon(sysmon_path)
+            except ValueError as e:   # not the pinned file
+                raise SetupError(f"{e}; {fetch} for the pinned file") from None
+        essays = load_corpus(Path(args.essays))   # S6, S8 documents need none, build_tasks does
         if not essays:
             raise SetupError(f"no essays (*.txt) in {args.essays}: run scripts/fetch_data.sh essays")
         binary = Path(args.binary).expanduser()
@@ -2174,7 +2189,7 @@ def cmd_gen_tasks(args: argparse.Namespace) -> int:
                      f"{len(DEPTHS)} depths, {args.reps} reps")
                 tasks = build_tasks(args.model_id, (sc,), essays, tok, lengths=lengths,
                                     reps=args.reps, log_lines=log_lines, seed=args.seed,
-                                    doc_shift=args.doc_shift)
+                                    doc_shift=args.doc_shift, sysmon=sysmon_log)
                 path = model_dir / f"{sc.value}.jsonl"
                 part = path.with_name(path.name + ".part")
                 sha = write_tasks(tasks, part)
@@ -2555,6 +2570,7 @@ def _parser() -> argparse.ArgumentParser:
     g.add_argument("--logs", default="data/logs/openssh.log", help="log file for S6")
     g.add_argument("--log-lines", type=int, default=DEFAULT_LOG_LINES,
                    help=f"use the first N lines of the log (default: {DEFAULT_LOG_LINES})")
+    g.add_argument("--sysmon", default=SYSMON_PATH, help="Sysmon CSV for S8")
     g.add_argument("--force", action="store_true", help="rebuild existing scenario files")
     g.add_argument("--seed", type=int, default=SEED,
                    help=f"needle seed (default {SEED}); another one only for a replication "

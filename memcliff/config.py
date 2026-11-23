@@ -14,6 +14,7 @@ class Scenario(str, Enum):
     S6 = "S6"    # log document
     S7 = "S7"    # multi-key: the S2 needle among 7 distractors of its format (post-hoc 5)
     S7H = "S7h"  # S7 with 32-char lowercase hex values (post-hoc batch 4)
+    S8 = "S8"    # the SHA256 of a process record in a real Sysmon log (post-hoc batch 5)
 
 
 @dataclass(frozen=True)

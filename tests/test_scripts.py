@@ -1,10 +1,12 @@
-"""Tests for the server shell scripts (scripts/setup_server_env.sh, scripts/build_llamacpp.sh).
+"""Tests for the shell scripts (scripts/setup_server_env.sh, scripts/build_llamacpp.sh, and the
+sysmon target of scripts/fetch_data.sh).
 
-conda, nvidia-smi, compilers and cmake are fakes in temporary directories on PATH:
-nothing is installed and llama.cpp is never built.
+conda, nvidia-smi, compilers, cmake and curl are fakes in temporary directories on PATH:
+nothing is installed or downloaded and llama.cpp is never built.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -14,9 +16,12 @@ from pathlib import Path
 
 import pytest
 
+from memcliff import sysmon
+
 REPO = Path(__file__).resolve().parent.parent
 SETUP = REPO / "scripts" / "setup_server_env.sh"
 BUILD = REPO / "scripts" / "build_llamacpp.sh"
+FETCH = REPO / "scripts" / "fetch_data.sh"
 BASH = shutil.which("bash")
 
 
@@ -345,3 +350,124 @@ def test_setup_without_conda_says_so(tmp_path):
     assert proc.returncode != 0
     assert "conda" in out and "not found" in out
     assert not (tmp_path / "env").exists()
+
+
+# --- fetch_data.sh sysmon (S8, post-hoc batch 5) ----------------------------------------------
+
+# Logs its arguments and writes $FAKE_DOWNLOAD to the -o file: no network.
+FAKE_CURL = r'''
+echo "curl $*" >> "$CURL_LOG"
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; fi
+  shift
+done
+cp "$FAKE_DOWNLOAD" "$out"
+'''
+FETCH_TOOLS = ("dirname", "mktemp", "rm", "mkdir", "wc", "tr", "sha256sum", "cut", "mv", "cat",
+               "sed", "cp")
+DOWNLOAD = b",EventID,Image\n0,1,C:\\Tools\\made-up.exe\n"   # stands in for the real CSV
+
+
+def _fetch_repo(tmp_path: Path, pin_size: bool = True, pin_sha: bool = True) -> Path:
+    """A copy of fetch_data.sh in a repository layout, its pinned sysmon size and/or sha256
+    replaced by those of DOWNLOAD (the fake curl's download)."""
+    text = FETCH.read_text()
+    swaps = []
+    if pin_size:
+        swaps.append((f"SYSMON_BYTES={sysmon.SYSMON_BYTES}\n", f"SYSMON_BYTES={len(DOWNLOAD)}\n"))
+    if pin_sha:
+        swaps.append((f'SYSMON_SHA256="{sysmon.SYSMON_SHA256}"',
+                      f'SYSMON_SHA256="{hashlib.sha256(DOWNLOAD).hexdigest()}"'))
+    for old, new in swaps:
+        assert text.count(old) == 1
+        text = text.replace(old, new)
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True, exist_ok=True)
+    (repo / "scripts" / "fetch_data.sh").write_text(text)
+    return repo
+
+
+def _fetch(tmp_path: Path, repo: Path, *args: str) -> subprocess.CompletedProcess:
+    src = tmp_path / "download.bin"
+    src.write_bytes(DOWNLOAD)
+    return _run([str(repo / "scripts" / "fetch_data.sh"), *args],
+                [_fake_bin(tmp_path, "curl", FAKE_CURL), _tools(tmp_path, FETCH_TOOLS)],
+                {"CURL_LOG": str(tmp_path / "curl.log"), "FAKE_DOWNLOAD": str(src)})
+
+
+def _curl_calls(tmp_path: Path) -> list[str]:
+    log = tmp_path / "curl.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_fetch_script_parses_and_pins_the_sysmon_file():
+    proc = subprocess.run([BASH, "-n", str(FETCH)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    text = FETCH.read_text()
+    assert "set -euo pipefail" in text and b"\r" not in FETCH.read_bytes()
+    # the same file as memcliff/sysmon.py, at the same place
+    assert f'SYSMON_URL="{sysmon.SYSMON_URL}"' in text
+    assert f"SYSMON_BYTES={sysmon.SYSMON_BYTES}\n" in text
+    assert f'SYSMON_SHA256="{sysmon.SYSMON_SHA256}"' in text
+    assert f'"$REPO_ROOT/{sysmon.SYSMON_PATH}"' in text
+    assert "  all) fetch_essays; fetch_logs; fetch_sysmon ;;" in text
+
+
+def test_fetch_usage_names_sysmon(tmp_path):
+    repo = _fetch_repo(tmp_path)
+    proc = _fetch(tmp_path, repo, "-h")
+    out = _out(proc)
+    assert proc.returncode == 0, out
+    assert "Usage: scripts/fetch_data.sh [essays|logs|sysmon|all]" in out
+    assert "sysmon  " in out and "EVTX-ATTACK-SAMPLES" in out and "GPL-3.0" in out
+    assert "set -euo" not in out                       # the comment block only
+    proc = _fetch(tmp_path, repo, "nonsense")
+    assert proc.returncode != 0 and "[essays|logs|sysmon|all]" in _out(proc)
+    assert _curl_calls(tmp_path) == []
+
+
+def test_fetch_sysmon_downloads_checks_and_keeps_the_file(tmp_path):
+    repo = _fetch_repo(tmp_path)
+    dest = repo / sysmon.SYSMON_PATH
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes(b"half a file")            # a stale file is replaced
+    proc = _fetch(tmp_path, repo, "sysmon")
+    out = _out(proc)
+    assert proc.returncode == 0, out
+    assert dest.read_bytes() == DOWNLOAD
+    # the notice (source, license, nothing committed) comes before the download
+    (call,) = _curl_calls(tmp_path)
+    assert call.startswith("curl -fL --retry 3 -o ") and call.endswith(f" {sysmon.SYSMON_URL}")
+    notice = out[out.index("NOTICE"):out.index(f"sysmon: {dest} (")]
+    assert sysmon.SYSMON_URL in notice and "EVTX-ATTACK-SAMPLES" in notice
+    assert "GPL-3.0" in notice and "not committed" in notice
+    sha = hashlib.sha256(DOWNLOAD).hexdigest()
+    assert f"sysmon: {dest} ({len(DOWNLOAD)} bytes, sha256 {sha})" in out
+    # a second run finds the file complete and downloads nothing
+    proc = _fetch(tmp_path, repo, "sysmon")
+    assert proc.returncode == 0, _out(proc)
+    assert f"sysmon: {dest} is already complete" in _out(proc)
+    assert len(_curl_calls(tmp_path)) == 1 and dest.read_bytes() == DOWNLOAD
+
+
+@pytest.mark.parametrize("pin_size, what", [(False, "bytes"), (True, "sha256")])
+@pytest.mark.parametrize("stale", [False, True])
+def test_fetch_sysmon_stops_on_a_wrong_download(tmp_path, pin_size, what, stale):
+    # the real pinned values (pin_size=False: size and sha256; True: sha256 only) against the
+    # fake download: the script stops and leaves nothing at the destination (a stale file
+    # that does not match either is removed first)
+    repo = _fetch_repo(tmp_path, pin_size=pin_size, pin_sha=False)
+    dest = repo / sysmon.SYSMON_PATH
+    if stale:
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"half a file")
+    proc = _fetch(tmp_path, repo, "sysmon")
+    out = _out(proc)
+    assert proc.returncode != 0 and "error: sysmon:" in out and what in out
+    if what == "sha256":
+        assert hashlib.sha256(DOWNLOAD).hexdigest() in out and sysmon.SYSMON_SHA256 in out
+    else:
+        assert f"{len(DOWNLOAD)} bytes" in out and str(sysmon.SYSMON_BYTES) in out
+    assert len(_curl_calls(tmp_path)) == 1
+    assert not dest.exists()

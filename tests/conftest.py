@@ -1,7 +1,55 @@
 """Shared test helpers."""
 from __future__ import annotations
 
+import csv
+import io
+import random
+from pathlib import Path
+
 import pytest
+
+# Synthetic Sysmon CSV (made-up values; the real data is GPL-3.0 and never committed)
+SYSMON_TINY = Path(__file__).parent / "fixtures" / "sysmon_tiny.csv"
+
+
+class CharTokenizer:
+    """Fake tokenizer: one token per 3 characters (rounded up), fast on long documents."""
+
+    def tokenize(self, text: str) -> list[int]:
+        return [0] * ((len(text) + 2) // 3)
+
+    def detokenize(self, ids: list[int]) -> str:
+        raise NotImplementedError
+
+    def apply_template(self, user_text: str) -> str:
+        return f"<user>{user_text}</user>"
+
+
+def synthetic_sysmon_csv(n_rows: int) -> str:
+    """A made-up Sysmon CSV of `n_rows` events: process creations (EventID 1, even rows) and
+    image loads of the same process (EventID 7, odd rows), every SHA256 and every
+    (UtcTime, ProcessId, Image) different, so each process creation is an S8 candidate."""
+    rng = random.Random(f"synthetic sysmon {n_rows}")
+
+    def hx(n: int) -> str:
+        return f"{rng.getrandbits(4 * n):0{n}X}"
+
+    out = io.StringIO()
+    w = csv.writer(out, lineterminator="\n")
+    w.writerow(["", "Channel", "CommandLine", "Computer", "EVTX_FileName", "EventID", "Hashes",
+                "Image", "ImageLoaded", "ProcessID", "ProcessId", "SystemTime", "User",
+                "UtcTime"])
+    for i in range(n_rows):
+        utc = f"2021-05-04 {i // 3600 % 24:02d}:{i // 60 % 60:02d}:{i % 60:02d}.{i % 1000:03d}"
+        hashes = f"SHA1={hx(40)},MD5={hx(32)},SHA256={hx(64)},IMPHASH={hx(32)}"
+        if i % 2 == 0:
+            event_id, loaded, cmd = "1", "", f"tool{i // 2}.exe --job {i} --verbose"
+        else:
+            event_id, loaded, cmd = "7", f"C:\\Lab\\lib{i}.dll", ""
+        w.writerow([str(i), "Microsoft-Windows-Sysmon/Operational", cmd, "WS02.lab.test",
+                    "lab_synthetic.evtx", event_id, hashes, f"C:\\Lab\\tool{i // 2}.exe",
+                    loaded, "1904", str(4000 + i // 2), f"{utc}100", "LAB\\erin", utc])
+    return out.getvalue()
 
 
 class WhitespaceTokenizer:

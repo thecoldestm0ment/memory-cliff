@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Download the experiment's text data into data/ (data/ is not committed).
 #
-# Usage: scripts/fetch_data.sh [essays|logs|all]      (default: all)
+# Usage: scripts/fetch_data.sh [essays|logs|sysmon|all]      (default: all)
 #
 #   essays  Paul Graham essays, the haystack of the needle-in-a-haystack tests, from
 #           github.com/gkamradt/needle-in-a-haystack (formerly LLMTest_NeedleInAHaystack),
@@ -11,6 +11,10 @@
 #           Default source: the Loghub "SSH" dataset on Zenodo (a .tar.gz with SSH.log).
 #           Override with MEMCLIFF_LOGS_URL=<url of a .log, .gz or .tar.gz file>.
 #           Confirm the dataset's usage terms before using it (printed below).
+#   sysmon  real Windows event logs (Sysmon and others) for S8 (post-hoc batch 5):
+#           evtx_data.csv of EVTX-ATTACK-SAMPLES (github.com/sbousseaden/EVTX-ATTACK-SAMPLES,
+#           GPL-3.0) at a pinned commit -> data/sysmon/evtx_data.csv. Size and sha256 are
+#           checked against pinned values. Neither the file nor tasks made from it are committed.
 #
 # Needs only curl, tar, gzip and sha256sum. No sudo, no apt.
 set -euo pipefail
@@ -26,6 +30,11 @@ ESSAYS_FILES=49
 ESSAYS_SHA256="448488d48eb2ed441385ae9fa1df4e0e081f674ec593cfed252a9ababefbe4e4"
 
 LOGS_URL="${MEMCLIFF_LOGS_URL:-https://zenodo.org/records/8196385/files/SSH.tar.gz?download=1}"
+
+# at the commit that last changed the file (2021-08-23); the same values as memcliff/sysmon.py
+SYSMON_URL="https://raw.githubusercontent.com/sbousseaden/EVTX-ATTACK-SAMPLES/ed4832530e363c153535100047db8e4b05546d3d/evtx_data.csv"
+SYSMON_BYTES=4262506
+SYSMON_SHA256="9220b0725221244a6b61dff8dabbf382831c0fcc2ad9d261ae60cb1f2b082fff"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -99,10 +108,46 @@ EOF
   echo "      write the source URL and this sha256 into your notes"
 }
 
+file_bytes() { wc -c < "$1" | tr -d ' '; }
+
+file_sha256() { sha256sum "$1" | cut -d' ' -f1; }
+
+fetch_sysmon() {
+  local dest="$REPO_ROOT/data/sysmon/evtx_data.csv"
+  cat <<EOF
+NOTICE (S8 Sysmon data): source $SYSMON_URL
+  evtx_data.csv of EVTX-ATTACK-SAMPLES (github.com/sbousseaden/EVTX-ATTACK-SAMPLES), licensed
+  GPL-3.0. The file and the task files made from it are not committed (data/ and tasks/ are
+  git-ignored); if task files are ever published, give GPL-3.0 and this source with them.
+EOF
+  if [ -f "$dest" ]; then
+    if [ "$(file_bytes "$dest")" = "$SYSMON_BYTES" ] \
+        && [ "$(file_sha256 "$dest")" = "$SYSMON_SHA256" ]; then
+      echo "sysmon: $dest is already complete ($SYSMON_BYTES bytes, sha256 $SYSMON_SHA256)"
+      return
+    fi
+    echo "sysmon: $dest is not the pinned file; removing it and downloading again"
+    rm -f "$dest"
+  fi
+  mkdir -p "$TMP/sysmon"
+  local f="$TMP/sysmon/evtx_data.csv" n sha
+  curl -fL --retry 3 -o "$f" "$SYSMON_URL"
+  n="$(file_bytes "$f")"
+  [ "$n" = "$SYSMON_BYTES" ] \
+    || die "sysmon: the download has $n bytes, not the pinned $SYSMON_BYTES; nothing kept"
+  sha="$(file_sha256 "$f")"
+  [ "$sha" = "$SYSMON_SHA256" ] \
+    || die "sysmon: the download has sha256 $sha, not the pinned $SYSMON_SHA256; nothing kept"
+  mkdir -p "$(dirname "$dest")"
+  mv "$f" "$dest"
+  echo "sysmon: $dest ($n bytes, sha256 $sha)"
+}
+
 case "${1:-all}" in
   essays) fetch_essays ;;
   logs) fetch_logs ;;
-  all) fetch_essays; fetch_logs ;;
-  -h|--help) sed -n '2,16p' "$0" ;;
-  *) die "usage: $0 [essays|logs|all]" ;;
+  sysmon) fetch_sysmon ;;
+  all) fetch_essays; fetch_logs; fetch_sysmon ;;
+  -h|--help) sed -n '2,19p' "$0" ;;
+  *) die "usage: $0 [essays|logs|sysmon|all]" ;;
 esac
