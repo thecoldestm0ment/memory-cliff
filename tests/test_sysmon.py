@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import SYSMON_TINY, CharTokenizer
+from conftest import SYSMON_TINY, CharTokenizer, synthetic_sysmon_csv
 from memcliff.config import DEPTHS, REPS, Scenario
 from memcliff.needles import Needle
 from memcliff.sysmon import (
@@ -219,8 +219,9 @@ def _split(doc: str, answer_line: str) -> tuple[list[str], list[str]]:
     return lines[:i], lines[i + 1:]
 
 
-def _tokens(tok, lines: list[str]) -> int:
-    return sum(len(tok.tokenize(line)) for line in lines)
+def _cost(tok, lines: list[str]) -> int:
+    """Tokens of `lines` counted one by one, each with its '\\n' separator."""
+    return sum(len(tok.tokenize(line)) + len(tok.tokenize("\n")) for line in lines)
 
 
 @pytest.mark.parametrize("depth", DEPTHS)
@@ -236,10 +237,11 @@ def test_answer_line_whole_once_at_its_depth(ring, depth, body):
         assert front == []
     if depth == 1.0:
         assert back == []
-    # the lines before it hold round(depth * (body - t)) tokens, the lines after it the rest
+    # the lines before it (with their separators) hold round(depth * (body - t)) tokens, the
+    # lines after it the rest
     before = round(depth * max(body - t, 0))
-    assert abs(_tokens(tok, front) - before) <= 1
-    assert abs(_tokens(tok, back) - max(body - t - before, 0)) <= 1
+    assert abs(_cost(tok, front) - before) <= 1
+    assert abs(_cost(tok, back) - max(body - t - before, 0)) <= 1
 
 
 def test_only_the_edge_lines_are_cut(ring):
@@ -289,15 +291,21 @@ def test_lines_wrap_around_the_end_of_the_log(ring):
     assert front == [] and back[:3] == [ring.lines[29], ring.lines[0], ring.lines[1]]
 
 
+def _whole_log_body(tok, log: SysmonLog, idx: int) -> int:
+    """The body that every line of `log` but answer line `idx` just fills on one side."""
+    others = [line for i, line in enumerate(log.lines) if i != idx]
+    return len(tok.tokenize(log.lines[idx])) + _cost(tok, others)
+
+
 def test_a_full_circle_is_an_error(ring):
     tok = CharTokenizer()
-    total = _tokens(tok, list(ring.lines))
+    body = _whole_log_body(tok, ring, 5)
     # every other line just fits on one side: the whole log, ending with the answer line
-    doc, _ = build_sysmon_document(ring, ring.candidates[5], total, 1.0, tok)
+    doc, _ = build_sysmon_document(ring, ring.candidates[5], body, 1.0, tok)
     assert doc.split("\n") == [ring.lines[(5 + k) % 30] for k in range(1, 31)]
     for depth in (0.0, 1.0):
         with pytest.raises(ValueError, match="full circle"):
-            build_sysmon_document(ring, ring.candidates[5], total + 1, depth, tok)
+            build_sysmon_document(ring, ring.candidates[5], body + 1, depth, tok)
 
 
 class DenseTokenizer(CharTokenizer):
@@ -307,14 +315,18 @@ class DenseTokenizer(CharTokenizer):
         return [0] * (4 * len(text))
 
 
-def test_no_fragment_of_zero_characters():
+@pytest.mark.parametrize("room, depth, doc", [
+    (1, 1.0, "TTTTT"), (4, 1.0, "TTTTT"),           # nothing is nearest (4: a tie, the shorter)
+    (5, 1.0, "b\nTTTTT"), (7, 1.0, "b\nTTTTT"),     # 1 character of the line before
+    (10, 1.0, "b\nTTTTT"), (11, 1.0, "bb\nTTTTT"),  # 10: a tie between 1 and 2 characters
+    (5, 0.0, "TTTTT\na"),                            # the start of the line after
+])
+def test_the_cut_part_is_the_one_nearest_the_room_left(room, depth, doc):
+    # 4 tokens per character: the answer line has 20 tokens, and a part of k characters costs
+    # 4k + 4 (its '\n'); no part (k = 0) costs nothing
     log = SysmonLog(("a" * 10, "b" * 10, "T" * 5), ())
     target = S8Target(2, "", "", "", "")
-    # the answer line has 20 tokens; room for 1 or 2 more: round(g * 10 / 40) = 0 characters
-    for room in (1, 2):
-        assert build_sysmon_document(log, target, 20 + room, 1.0, DenseTokenizer())[0] == "T" * 5
-    # 3 tokens of room: round(0.75) = 1 character, the end of the line before
-    assert build_sysmon_document(log, target, 23, 1.0, DenseTokenizer())[0] == "b\n" + "T" * 5
+    assert build_sysmon_document(log, target, 20 + room, depth, DenseTokenizer())[0] == doc
 
 
 def test_distractors_are_the_other_sha256_values_in_document_order():
@@ -331,10 +343,65 @@ def test_distractors_are_the_other_sha256_values_in_document_order():
              f"EventID=7 Hashes=SHA256={answer}")                   # the answer again
     log = SysmonLog(lines, (S8Target(0, "C:\\a.exe", "t", "1", answer.lower()),))
     tok = CharTokenizer()
-    total = _tokens(tok, list(lines))
-    doc, distractors = build_sysmon_document(log, log.candidates[0], total, 0.0, tok)
+    body = _whole_log_body(tok, log, 0)
+    doc, distractors = build_sysmon_document(log, log.candidates[0], body, 0.0, tok)
     assert doc == "\n".join(lines)
     assert distractors == (x1.lower(), x2.lower(), x4.lower())
+
+
+class HexHeavyTokenizer(CharTokenizer):
+    """Every digit and uppercase A-F costs a token, every other run of characters one token per
+    4 (rounded up): hashes, GUIDs and times are far denser than the text around them, as with
+    real tokenizers that split digits (Qwen2.5)."""
+
+    def tokenize(self, text):
+        light = re.findall(r"[^0-9A-F]+", text)
+        dense = len(text) - sum(len(run) for run in light)
+        return [0] * (dense + sum(-(-len(run) // 4) for run in light))
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_an_edge_line_is_cut_by_its_own_token_count(depth):
+    # fix round 1 (real tokenizer): the cut line's part is sized by counting its tokens, not by
+    # the line's average characters per token, and the separators are counted, so each side
+    # holds its share of the body within a token however dense the part where the cut falls
+    log = parse_sysmon(synthetic_sysmon_csv(60))
+    tok = HexHeavyTokenizer()
+    target = log.candidates[10]
+    answer_line = log.lines[target.line_idx]
+    t = len(tok.tokenize(answer_line))
+    for body in range(t + 7, t + 2400, 41):
+        doc, _ = build_sysmon_document(log, target, body, depth, tok)
+        front, back = _split(doc, answer_line)
+        before = round(depth * (body - t))
+        assert abs(_cost(tok, front) - before) <= 1, body
+        assert abs(_cost(tok, back) - (body - t - before)) <= 1, body
+
+
+_HEX_RUN8 = re.compile(r"[0-9A-Fa-f]{8,}")
+
+
+class HexRunWordTokenizer(CharTokenizer):
+    """A hex run of 8 or more characters costs one token per character, other text one token
+    per whitespace-separated word: the density changes many times over inside a line."""
+
+    def tokenize(self, text):
+        n, pos = 0, 0
+        for m in _HEX_RUN8.finditer(text):
+            n += len(text[pos:m.start()].split()) + len(m.group(0))
+            pos = m.end()
+        return [0] * (n + len(text[pos:].split()))
+
+
+def test_prompts_fit_with_a_tokenizer_dense_in_places(essays):
+    # fix round 1: with a real tokenizer (Qwen2.5) a prompt missed 2048±16 because the cut fell
+    # in a hash (here, before the fix: 79 tokens off at 8192); every slot fits at every length
+    # tried, and nothing raises
+    log = parse_sysmon(synthetic_sysmon_csv(400))
+    tasks = build_tasks("m", (Scenario.S8,), essays, HexRunWordTokenizer(),
+                        lengths=(2048, 4096, 8192), sysmon=log)
+    assert len(tasks) == 75
+    assert max(abs(t.prompt_tokens - t.length) for t in tasks) <= PROMPT_TOLERANCE
 
 
 def test_a_longer_document_holds_the_shorter_one(ring):
@@ -362,8 +429,9 @@ def test_line_counts_are_cached(ring):
 
     tok, counts = Counting(), {}
     first = build_sysmon_document(ring, ring.candidates[3], 500, 0.5, tok, counts)
-    assert counts and set(counts) <= set(ring.lines)
-    assert all(n == len(CharTokenizer().tokenize(line)) for line, n in counts.items())
+    # the document's whole lines, '\n' and the parts tried when cutting an edge line
+    assert set(first[0].split("\n")[1:-1]) | {"\n"} <= set(counts)
+    assert all(n == len(CharTokenizer().tokenize(text)) for text, n in counts.items())
     calls.clear()
     assert build_sysmon_document(ring, ring.candidates[3], 500, 0.5, tok, counts) == first
     assert calls == []

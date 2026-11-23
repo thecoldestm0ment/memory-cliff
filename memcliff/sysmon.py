@@ -167,22 +167,48 @@ def make_s8_needle(log: SysmonLog, depth_idx: int, rep: int) -> Needle:
     return Needle(Scenario.S8, t.image, t.sha256, log.lines[t.line_idx], s8_question(t))
 
 
+def _part(line: str, chars: int, step: int) -> str:
+    """The `chars` characters of `line` next to the answer line: its end on the side before
+    it (step -1), its start on the side after it."""
+    return line[len(line) - chars:] if step < 0 else line[:chars]
+
+
+def _cut(line: str, gap: int, step: int, cost: Callable[[str], int]) -> str:
+    """The part of `line` (_part) whose cost is nearest `gap`, the shorter on a tie; '' if no
+    part is nearer than nothing (cost 0). `cost(line)` must exceed `gap` (the whole line does
+    not fit). A part's cost is counted, not estimated from the line's average characters per
+    token: hashes and GUIDs take many more tokens per character than the text around them, so
+    an estimate can miss by tens of tokens and the prompt then misses its length. Bisection on
+    the length assumes a longer part never costs less (true but for rare merges)."""
+    lo, hi = 0, len(line)          # cost of lo <= gap < cost of hi
+    lo_cost, hi_cost = 0, cost(line)
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        c = cost(_part(line, mid, step))
+        if c <= gap:
+            lo, lo_cost = mid, c
+        else:
+            hi, hi_cost = mid, c
+    chars = hi if hi_cost - gap < gap - lo_cost else lo
+    return _part(line, chars, step) if chars else ""
+
+
 def _fill(lines: tuple[str, ...], start: int, step: int, budget: int,
-          count: Callable[[str], int]) -> list[str]:
-    """Lines start+step, start+2*step, ... (a ring), nearest first, whole while their token
-    counts total at most `budget`; then the part of the next line that fills the gap g (its
-    end going backwards, its start going forwards) of round(g * len(line) / count(line))
-    characters, none if that is 0. ValueError if the gap would need line `start` itself."""
+          cost: Callable[[str], int]) -> list[str]:
+    """Lines start+step, start+2*step, ... (a ring), nearest first, whole while their costs
+    total at most `budget`; then the part of the next line that fills the gap best (_cut: its
+    end going backwards, its start going forwards), none if nothing is nearer. ValueError if
+    the gap would need line `start` itself."""
     n = len(lines)
     out: list[str] = []
     total = 0
     for i in range(1, n):
         line = lines[(start + step * i) % n]
-        c = count(line)
+        c = cost(line)
         if total + c > budget:
-            chars = round((budget - total) * len(line) / c)
-            if chars > 0:
-                out.append(line[-chars:] if step < 0 else line[:chars])
+            part = _cut(line, budget - total, step, cost)
+            if part:
+                out.append(part)
             return out
         out.append(line)
         total += c
@@ -200,27 +226,35 @@ def build_sysmon_document(log: SysmonLog, target: S8Target, body_tokens: int, de
     answer line (whole) at `depth`: round(depth * (body_tokens - t)) tokens of the lines before
     it and the rest of the lines after it (t: the answer line's tokens), each side read in the
     log's order from the answer line outwards, past either end of the log to the other (a
-    ring), only its outermost line cut (the end of the first line, the start of the last).
-    Neither side goes round to the answer line (ValueError). Lines are joined by '\\n'; the
-    separators are not counted (build_tasks' _fit_prompt corrects for them by measuring).
+    ring), only its outermost line cut (the end of the first line, the start of the last) to
+    the part whose counted tokens fill the side best. Neither side goes round to the answer
+    line (ValueError). Lines are joined by '\\n', and each line besides the answer line costs
+    its tokens plus those of '\\n' (its separator); build_tasks' _fit_prompt measures the
+    prompt and corrects the rest (tokens merging across lines).
 
     Returns (document, distractors): the document's SHA256= values other than the answer,
-    lowercase, in document order, each once. `counts` caches line token counts across calls
-    on the same log and tokenizer (build_tasks passes one per scenario)."""
+    lowercase, in document order, each once. `counts` caches the token counts of the lines,
+    of the parts tried when cutting one and of '\\n' across calls on the same log and
+    tokenizer (build_tasks passes one per scenario)."""
     counts = {} if counts is None else counts
 
-    def count(line: str) -> int:
-        n = counts.get(line)
+    def count(text: str) -> int:
+        n = counts.get(text)
         if n is None:
-            n = counts[line] = len(tok.tokenize(line))
+            n = counts[text] = len(tok.tokenize(text))
         return n
+
+    sep = count("\n")
+
+    def cost(line: str) -> int:
+        return count(line) + sep
 
     answer_line = log.lines[target.line_idx]
     t = count(answer_line)
     before = round(depth * max(body_tokens - t, 0))
     after = max(body_tokens - t - before, 0)
-    front = _fill(log.lines, target.line_idx, -1, before, count)
-    back = _fill(log.lines, target.line_idx, 1, after, count)
+    front = _fill(log.lines, target.line_idx, -1, before, cost)
+    back = _fill(log.lines, target.line_idx, 1, after, cost)
     doc = "\n".join([*reversed(front), answer_line, *back])
     distractors: dict[str, None] = {}
     for m in _SHA256.finditer(doc):
