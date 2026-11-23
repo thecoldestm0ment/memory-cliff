@@ -22,7 +22,7 @@ the method of the registered confirmatory tests:
   without correction (no holm_p). The summary is "interim" while a primary comparison is
   not "ok" or has fewer pairs than the design (n_pairs < n_expected).
 - n_matched_distractor (described, not tested): the valid trials that answered a distractor
-  value (scoring.matched_distractor, S4 and S7; 0 elsewhere), per side in summary.json and
+  value (scoring.matched_distractor, S4, S7 and S7h; 0 elsewhere), per side in summary.json and
   per length in success_by_length.csv.
 
 Status of a comparison: "not run" while a side has no result folder or no trial of its
@@ -118,7 +118,7 @@ COMPARISON_COLS = ("id", "family", "status", "detail", "cond_a", "cond_b", "rota
 LENGTH_COLS = ("run_id", "job", "combo", "kv", "scenario", "length", "k", "n", "rate",
                "n_matched_distractor")
 # scenarios with distractor values (scoring.matched_distractor); counted as 0 elsewhere
-DISTRACTOR_SCENARIOS = ("S4", "S7")
+DISTRACTOR_SCENARIOS = ("S4", "S7", "S7h")
 # columns of the two sides' trials that run_comparison reads
 PAIR_COLS = ("run_id", "job", *TRIAL_COLS, "correct", "ctx", "reduced_ctx")
 # comparisons_batch3.csv: the batch 1-2 columns, then the task sets a comparison reads
@@ -497,13 +497,14 @@ def _cond(side: Side) -> dict:
 
 
 def _matched_distractor(df: pd.DataFrame) -> pd.Series:
-    """Per trial: answered a distractor value (scoring.matched_distractor; S4 and S7 only)."""
+    """Per trial: answered a distractor value (scoring.matched_distractor; DISTRACTOR_SCENARIOS
+    only)."""
     return df["scenario"].isin(DISTRACTOR_SCENARIOS) & df["matched_distractor"].astype(bool)
 
 
 def _side_info(side: Side, data: _SideData) -> dict:
     """n_matched_distractor: valid trials of the side's condition that answered a distractor
-    value (0 without trials, and for scenarios other than S4 and S7)."""
+    value (0 without trials, and for scenarios other than DISTRACTOR_SCENARIOS)."""
     n_matched = (int(_matched_distractor(data.df).sum())
                  if data.df is not None and len(data.df) else 0)
     return {"run_id": side.run_id, "job": side.job, "combo": side.combo, "kv": side.kv,
@@ -848,7 +849,7 @@ def _repo() -> dict:
 def _length_table(reader: _Reader, sides: Sequence[Side]) -> pd.DataFrame:
     """Success rate per length of each side read without problem (analysis.success_table),
     with n_matched_distractor: the trials of that length that answered a distractor value
-    (S4 and S7; 0 for the other scenarios)."""
+    (DISTRACTOR_SCENARIOS; 0 for the other scenarios)."""
     keys = ["combo", "kv", "scenario", "length"]
     frames = []
     for side in dict.fromkeys(sides):

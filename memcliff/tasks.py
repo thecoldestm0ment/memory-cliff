@@ -21,13 +21,13 @@ from memcliff.haystack import _CLOSE_ENOUGH, _MAX_MEASURES, Haystack, slot_start
 from memcliff.needles import Needle, make_needle, make_phrase_needle
 from memcliff.special_docs import (
     LogUsage, build_log_document, build_lookalike_document, build_multikey_document,
-    make_log_needle, make_lookalike_needle, scan_log,
+    build_multikey_hash_document, make_log_needle, make_lookalike_needle, scan_log,
 )
 from memcliff.tokenizer import Tokenizer
 
 BodyBuilder = Callable[[int], tuple[str, tuple[str, ...]]]  # body tokens -> (doc, distractors)
 # scenarios whose documents come from a special_docs builder (through _fit_prompt)
-_BODY_BUILT = (Scenario.S4, Scenario.S6, Scenario.S7)
+_BODY_BUILT = (Scenario.S4, Scenario.S6, Scenario.S7, Scenario.S7H)
 
 PROMPT_TOLERANCE = 16
 ANSWER_INSTRUCTION = "Answer with the exact value only."
@@ -62,7 +62,7 @@ def make_prompt(document: str, question: str, tok: Tokenizer) -> str:
 def _fit_prompt(build_body: BodyBuilder, question: str, length: int,
                 tok: Tokenizer) -> tuple[str, int, tuple[str, ...]]:
     """Prompt of about `length` tokens around `build_body(body_tokens)`, a call to
-    a public S4/S6/S7 document builder.
+    a public S4/S6/S7/S7h document builder.
 
     The body target starts at `length` minus the empty prompt's tokens and is
     corrected after each full measure (at most `_MAX_MEASURES`), so the document
@@ -81,14 +81,19 @@ def _fit_prompt(build_body: BodyBuilder, question: str, length: int,
 
 def _body_builder(sc: Scenario, n: Needle, depth: float, start: int, tok: Tokenizer,
                   essays: list[str], essay_hay: Haystack, log_lines: list[str] | None,
-                  log_hay: Haystack | None, seed: int = SEED) -> BodyBuilder:
-    """`start`: first essay (S4, S7) or non-blank log line (S6) of the document."""
+                  log_hay: Haystack | None, seed: int = SEED,
+                  s7_target: Needle | None = None) -> BodyBuilder:
+    """`start`: first essay (S4, S7, S7h) or non-blank log line (S6) of the document;
+    `s7_target`: for S7h, the S7 target of the slot."""
     if sc is Scenario.S4:
         return lambda body: build_lookalike_document(essays, n, body, depth, start, tok,
                                                      seed=seed, hay=essay_hay)
     if sc is Scenario.S7:
         return lambda body: build_multikey_document(essays, n, body, depth, start, tok,
                                                     seed=seed, hay=essay_hay)
+    if sc is Scenario.S7H:
+        return lambda body: build_multikey_hash_document(essays, n, s7_target, body, depth,
+                                                         start, tok, seed=seed, hay=essay_hay)
     return lambda body: (build_log_document(log_lines, n.sentence, body, depth, start, tok,
                                             hay=log_hay), ())
 
@@ -113,15 +118,17 @@ def build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str
     """Tasks for every (scenario, length, depth, rep); each prompt has `length`
     tokens within ±PROMPT_TOLERANCE.
 
-    S4 documents come from `build_lookalike_document` and S7 documents (the S2-format
-    target `make_needle(S7, ...)` and 7 distractors) from `build_multikey_document`
-    (distractor values go to `Task.distractors`), S6 documents from `build_log_document`
-    over `log_lines` (required then; scanned once for users/IPs to avoid). The document of
-    slot (d, r) starts at essay `(slot_start(d, r, len(essays)) + doc_shift) % len(essays)`
-    (S1, S2, S3, S3c, S4, S7) or at non-blank log line `slot_start(d, r, non-blank lines)`
-    (S6: `doc_shift` does not move it), at every length.
+    S4 documents come from `build_lookalike_document`, S7 documents (the S2-format
+    target `make_needle(S7, ...)` and 7 distractors) from `build_multikey_document` and S7h
+    documents (S7's with 32-hex values: `make_needle(S7h, ...)` and the slot's S7 target)
+    from `build_multikey_hash_document` (distractor values go to `Task.distractors`), S6
+    documents from `build_log_document` over `log_lines` (required then; scanned once for
+    users/IPs to avoid). The document of slot (d, r) starts at essay
+    `(slot_start(d, r, len(essays)) + doc_shift) % len(essays)` (S1, S2, S3, S3c, S4, S7,
+    S7h) or at non-blank log line `slot_start(d, r, non-blank lines)` (S6: `doc_shift` does
+    not move it), at every length.
 
-    `seed` goes to every needle maker (and the S4, S7 distractors); `seed=SEED, doc_shift=0`
+    `seed` goes to every needle maker (and the S4, S7, S7h distractors); `seed=SEED, doc_shift=0`
     (the defaults) build the registered tasks. A replication task set changes them
     (in its own --tasks-dir); `Task.rep` stays 0..reps-1 either way."""
     scenarios = tuple(Scenario(s) for s in scenarios)
@@ -137,6 +144,9 @@ def build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str
         shift = 0 if is_log else doc_shift
         needles = {(d, r): _needle(sc, d, r, tok, used, seed)
                    for d in range(len(DEPTHS)) for r in range(reps)}
+        # S7h: the S7 target of each slot gives its document's distractor keys
+        s7_targets = ({slot: make_needle(Scenario.S7, *slot, seed=seed) for slot in needles}
+                      if sc is Scenario.S7H else {})
         for length in lengths:
             for d, depth in enumerate(DEPTHS):
                 for r in range(reps):
@@ -146,7 +156,8 @@ def build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str
                         start = (start + shift) % n_sources
                     if sc in _BODY_BUILT:
                         build_body = _body_builder(sc, n, depth, start, tok, essays,
-                                                   essay_hay, log_lines, log_hay, seed)
+                                                   essay_hay, log_lines, log_hay, seed,
+                                                   s7_targets.get((d, r)))
                         prompt, n_tokens, distractors = _fit_prompt(
                             build_body, n.question, length, tok)
                     else:

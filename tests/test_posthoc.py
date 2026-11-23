@@ -8,6 +8,7 @@ import shlex
 from dataclasses import asdict
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from memcliff import cli, posthoc
@@ -144,8 +145,9 @@ def test_batch_3_plan_matches_config():
     # config.PHASES and config.REPLICATION_SETS give them
     rows = [[c.strip() for c in line.strip("|").split("|")]
             for line in _batch_3_part("실험").splitlines() if re.match(r"\| \d+ \|", line)]
-    assert [int(r[0]) for r in rows] == [n for n in POSTHOC_PHASES
-                                         if n not in POSTHOC_BATCH12_PHASES] == [17, 18, 19, 20]
+    # batch 3 is phases 17-20 (batch 4, from phase 21, has a section of its own)
+    assert [int(r[0]) for r in rows] == [17, 18, 19, 20]
+    assert {17, 18, 19, 20} <= set(POSTHOC_PHASES) - set(POSTHOC_BATCH12_PHASES)
     phases = {p.number: p for p in PHASES}
     for number, model, condition, folder, run_id in rows:
         ph = phases[int(number)]
@@ -1394,6 +1396,15 @@ def test_distractor_counts_per_length_and_side(world, tmp_path):
     assert by_key[("phase16", Q4, "S7", LENGTHS[-1])]["k"] == "10"     # 25 - 15 wrong
     assert {x["n_matched_distractor"] for x in lengths if x["kv"] == F16} == {"0"}
     assert by_key[("phase9", F16, "S1", first)]["k"] == "20"            # wrong, not counted
+
+
+def test_distractor_scenarios_include_s7h():
+    # S4, S7 and (batch 4) S7h have distractor values (scoring.matched_distractor); a trial of
+    # any other scenario counts 0 even if flagged
+    assert posthoc.DISTRACTOR_SCENARIOS == ("S4", "S7", "S7h")
+    df = pd.DataFrame({"scenario": ["S7h", "S7h", "S7", "S3", "S1"],
+                       "matched_distractor": [True, False, True, True, True]})
+    assert posthoc._matched_distractor(df).tolist() == [True, False, True, False, False]
 
 
 # ---------------------------------------------------------------- command line

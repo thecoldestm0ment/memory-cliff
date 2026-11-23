@@ -12,8 +12,9 @@ Commands, in the order docs/runbook.md uses them:
                 "generator": tasks.TASKS_GENERATOR), built with the model's own tokenizer
                 through a short-lived llama-server: the scenarios of the model's phases and
                 S1, the memory curve's long request (C1: S1 S2 S3 S3c S6 S7, C2: S1 S3, C3:
-                S1 S2 S3 S7, C4 and C5: S1 S7; S7 for post-hoc phases 15-18; existing files
-                are kept, so --scenarios S7 adds S7.jsonl and its manifest entry only). Every
+                S1 S2 S3 S7 S7h, C4: S1 S7, C5: S1 S7 S7h; S7 for post-hoc phases 15-18,
+                S7h for 21-22; existing files are kept, so --scenarios S7 adds S7.jsonl and
+                its manifest entry only, --scenarios S7h likewise S7h.jsonl). Every
                 command that reads task files refuses those of an older generator; gen-tasks
                 rebuilds them with --force (and will not keep them under a new manifest
                 without it).
@@ -24,8 +25,9 @@ Commands, in the order docs/runbook.md uses them:
   dry-run       --combo C1 (default) | C2 | C3: that combo's model and phase KV conditions,
                 the model's tasks among S1-S3 (C2: S1, S3), lengths 2048/8192, depth 0.5,
                 rep 0 (C1: 36 trials, C3: 12, C2: 8) into dry_run (C1) or dry_run_<combo>;
-                --combo C4 | C5 (no registered phase): the KV conditions and scenarios of
-                its post-hoc phase (f16-f16, q4_0-q4_0 x S1, S7: 8 trials);
+                --combo C4 | C5 (no registered phase): the KV conditions of its post-hoc
+                phases and the scenarios of its first one (f16-f16, q4_0-q4_0 x S1, S7: 8
+                trials);
                 --capture-fallback adds q5_1-q5_1 to capture the FlashAttention fallback
                 warning of the build
   copy-check    design 6-5: C1 f16-f16, 2048 tokens, S1/S2/S3/S3c x 5 depths x 5 reps;
@@ -35,7 +37,7 @@ Commands, in the order docs/runbook.md uses them:
                 --phase N, a phase with every trial recorded skipped as "already complete",
                 one that ends not ok or cannot start followed by the next (Ctrl-C / SIGTERM
                 stop the list), one summary line per phase at the end. Refuses unless
-                docs/preregistration.md is committed and unchanged. Post-hoc phases 10-20
+                docs/preregistration.md is committed and unchanged. Post-hoc phases 10-22
                 (docs/posthoc_plan.md) never run under run1; 13-14 need
                 LLAMA_ATTN_ROT_DISABLE=1, every other phase needs it unset (or 0); 12, 19
                 and 20 run only on their replication task set (config.REPLICATION_SETS:
@@ -450,8 +452,8 @@ def _registered_phases() -> tuple[Phase, ...]:
 
 
 def _combo_phases(combo_id: str) -> tuple[Phase, ...]:
-    """The registered phases of a combo; for a combo without any (C4, C5: post-hoc batch 3
-    only, docs/posthoc_plan.md) its post-hoc phases."""
+    """The registered phases of a combo; for a combo without any (C4, C5: post-hoc batches 3
+    and 4 only, docs/posthoc_plan.md) its post-hoc phases."""
     registered = tuple(p for p in _registered_phases() if p.combo_id == combo_id)
     return registered or tuple(p for p in PHASES if p.combo_id == combo_id)
 
@@ -482,12 +484,13 @@ def _check_scenarios(combo: Combo) -> tuple[Scenario, ...]:
 
 def _dry_run_scenarios(combo: Combo) -> tuple[Scenario, ...]:
     """The scenarios dry-run runs: _check_scenarios for a combo with registered phases (C1-C3);
-    for one without (C4, C5) the scenarios of its post-hoc phases (S1, S7: gen-tasks builds
-    no S2 or S3 for its model)."""
+    for one without (C4, C5) the scenarios of its first post-hoc phase (17, 18: S1, S7;
+    gen-tasks builds no S2 or S3 for its model). A later phase of the combo adds none (C5's
+    S7h phase 22), so a dry-run folder already run (run_post3/dry_run_C5) stays resumable."""
     if any(p.combo_id == combo.id for p in _registered_phases()):
         return _check_scenarios(combo)
-    used = {sc for p in _combo_phases(combo.id) for sc in p.scenarios}
-    return tuple(sc for sc in Scenario if sc in used)
+    first = _combo_phases(combo.id)[0]
+    return tuple(sc for sc in Scenario if sc in first.scenarios)
 
 
 def _rerun_kvs(combo_id: str) -> tuple[KVSpec, ...]:
@@ -2534,7 +2537,7 @@ def _parser() -> argparse.ArgumentParser:
     which = r.add_mutually_exclusive_group(required=True)
     which.add_argument("--phase", type=int, choices=[ph.number for ph in PHASES],
                        help="one phase of config.PHASES (design 12-D: 1-3 core, 4-9 "
-                            "optional tiers; 10-20 post-hoc, docs/posthoc_plan.md)")
+                            "optional tiers; 10-22 post-hoc, docs/posthoc_plan.md)")
     which.add_argument("--phases", type=_phase_list, default=None, metavar="LIST",
                        help="phases in the order to run them, comma-separated, e.g. 2,3: each "
                             "runs as with --phase N; a phase already complete is skipped, one "

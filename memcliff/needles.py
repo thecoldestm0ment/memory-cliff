@@ -1,4 +1,4 @@
-"""Needle (hidden fact) generators for scenarios S1, S2, S3 and S3c, and the S7 target.
+"""Needle (hidden fact) generators for scenarios S1, S2, S3 and S3c, and the S7 and S7h targets.
 
 All randomness comes from `random.Random` seeded with a *string* built from
 (seed, scenario, depth_idx, rep), so results are identical across Python runs
@@ -11,6 +11,10 @@ a key or an S1 answer.
 The S7 (multi-key) target is an S2 needle drawn under Scenario.S7: the same sentence,
 question and key/value rules, but other keys and values, since the scenario is part of
 every random string. Its distractors are made in `special_docs`.
+
+The S7h (post-hoc batch 4) target is the S7 target of the same slot (its key, sentence
+format and question) with a lowercase 32-hex value, as S3's, drawn under Scenario.S7H in
+place of the 7-digit one. Its distractors (special_docs) are S7's with such values too.
 """
 from __future__ import annotations
 
@@ -144,7 +148,12 @@ def make_needle(scenario: Scenario, depth_idx: int, rep: int, seed: int = SEED) 
         return Needle(scenario, key, value,
                       f"The checksum of {key} is {value}.",
                       f"What is the checksum of {key}?")
-    raise ValueError(f"make_needle supports S1, S2, S3, S7 only, not {scenario.value}")
+    if scenario is Scenario.S7H:   # the S7 target of the slot, its value redrawn under S7h
+        s7 = make_needle(Scenario.S7, depth_idx, rep, seed)
+        value = f"{rng.getrandbits(128):032x}"
+        return Needle(scenario, s7.key, value,
+                      f"The access code for the {s7.key} is {value}.", s7.question)
+    raise ValueError(f"make_needle supports S1, S2, S3, S7, S7h only, not {scenario.value}")
 
 
 # ---------------------------------------------------------------- S3c phrase

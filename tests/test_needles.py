@@ -68,7 +68,8 @@ def test_seed_changes_needles():
     assert make_needle(Scenario.S3, 0, 0, seed=1) != make_needle(Scenario.S3, 0, 0, seed=2)
 
 
-@pytest.mark.parametrize("scenario", [Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S7])
+@pytest.mark.parametrize("scenario", [Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S7,
+                                      Scenario.S7H])
 def test_values_and_keys_distinct_and_no_leaks(scenario):
     needles = [make_needle(scenario, d, r) for d, r in SLOTS]
     assert len({n.value for n in needles}) == 25
@@ -180,3 +181,20 @@ def test_s7_target_has_the_s2_format_and_its_own_values(seed):
         assert n.question == f"What is the access code for the {n.key}?"
         assert n.value != s2.value
         assert make_needle(Scenario.S7, d, r, **kw) == n
+
+
+# ---------------------------------------------------------------- S7h target
+@pytest.mark.parametrize("seed", [None, REPLICATION_SEED])
+def test_s7h_target_is_the_s7_target_with_a_hash_value(seed):
+    # S7h (post-hoc batch 4): the S7 target of the slot (same key, sentence and question
+    # format) with a lowercase 32-hex value drawn under Scenario.S7h
+    kw = {} if seed is None else {"seed": seed}
+    for d, r in SLOTS:
+        n, s7 = make_needle(Scenario.S7H, d, r, **kw), make_needle(Scenario.S7, d, r, **kw)
+        assert n.scenario is Scenario.S7H and n.key == s7.key
+        assert re.fullmatch(r"[0-9a-f]{32}", n.value)
+        assert n.sentence == f"The access code for the {n.key} is {n.value}."
+        assert n.question == s7.question == f"What is the access code for the {n.key}?"
+        assert n.value != make_needle(Scenario.S3, d, r, **kw).value
+        assert make_needle(Scenario.S7H, d, r, **kw) == n
+    assert Scenario.S7H.value == "S7h"

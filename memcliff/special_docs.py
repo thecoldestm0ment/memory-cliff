@@ -1,16 +1,20 @@
-"""Special documents: S4 look-alike distractors, S7 multi-key distractors and S6 system logs.
+"""Special documents: S4 look-alike distractors, S7 and S7h multi-key distractors and S6
+system logs.
 
 S4 hides one "The access code for server-NNNN is DDDDDDD." sentence among many
 sentences of the identical format (one per 256 body tokens, at least 4) spread
 evenly through essay filler. S7 (multi-key, post-hoc) hides the S2-format target
 "The access code for the <area> <room> is DDDDDDD." (needles.make_needle(Scenario.S7,
 ...)) in essay filler at its depth, and 7 sentences of the same format (other places,
-unlike values) at the grid points k/7 (k = 0..7) other than the one nearest it. S6 hides
-one sshd "Accepted publickey" line in a public system log; the answer is the client IP
-address. The builders take the first source to read, `start` (S4, S7: essay index, S6:
-non-blank log line); build_tasks passes `haystack.slot_start(depth_idx, rep, number of
-sources)` (plus doc_shift for essays), so the 25 slots read different parts of the essays
-or of the log, each slot the same part at every length.
+unlike values) at the grid points k/7 (k = 0..7) other than the one nearest it. S7h
+(post-hoc batch 4) is the S7 document of the same slot with lowercase 32-hex values in
+place of the numbers: the same target key, distractor keys in the same order and depths,
+and the same essays from the same start. S6 hides one sshd "Accepted publickey" line in a
+public system log; the answer is the client IP address. The builders take the first
+source to read, `start` (S4, S7, S7h: essay index, S6: non-blank log line); build_tasks
+passes `haystack.slot_start(depth_idx, rep, number of sources)` (plus doc_shift for
+essays), so the 25 slots read different parts of the essays or of the log, each slot the
+same part at every length.
 
 Like `needles.py`, all randomness comes from string-seeded `random.Random`, and
 target keys/values are distinct across the 25 (depth_idx, rep) slots.
@@ -135,6 +139,52 @@ def build_multikey_document(essays: list[str], target: Needle, body_tokens: int,
     distractor values in document order). `hay` as in build_lookalike_document."""
     hay = hay if hay is not None else Haystack(essays, tok)
     inserts, values = multikey_distractors(target, depth, seed)
+    doc, _ = hay.build(target.sentence, body_tokens, depth, start, extra=inserts)
+    return doc, values
+
+
+# ---------------------------------------------------------------- S7h
+def _with_value(sentence: str, old: str, new: str) -> str:
+    """`sentence` (_multikey_sentence(key, old)) with its value `old` replaced by `new`."""
+    tail = f" is {old}."
+    if not sentence.endswith(tail):
+        raise ValueError(f"{sentence!r} does not end with the value {old}")
+    return sentence[:-len(tail)] + f" is {new}."
+
+
+def multikey_hash_distractors(target: Needle, s7_target: Needle, depth: float,
+                              seed: int = SEED) -> tuple[list[Insert], tuple[str, ...]]:
+    """(inserts, values) of S7h: the distractors of `s7_target`, the S7 target of the S7h
+    `target`'s slot (multikey_distractors: their keys, in that order, at those depths), each
+    with a lowercase 32-hex value in place of its number, and these values in the same order.
+    The values differ from each other and none starts with the target value's first
+    MULTIKEY_PREFIX characters (so none is the target's). Drawn from the seed and the target
+    alone, as S7's, so a slot has the same distractors at every length."""
+    if target.key != s7_target.key:
+        raise ValueError(f"the S7h target for the {target.key} needs the S7 target of its slot, "
+                         f"not the one for the {s7_target.key}")
+    s7_inserts, s7_values = multikey_distractors(s7_target, depth, seed)
+    rng = random.Random(f"{seed}|{Scenario.S7H.value}|distractors|{target.key}|{target.value}")
+    values: list[str] = []
+    while len(values) < MULTIKEY_DISTRACTORS:
+        v = f"{rng.getrandbits(128):032x}"
+        if v[:MULTIKEY_PREFIX] != target.value[:MULTIKEY_PREFIX] and v not in values:
+            values.append(v)
+    inserts = [(_with_value(sentence, old, new), d)
+               for (sentence, d), old, new in zip(s7_inserts, s7_values, values)]
+    return inserts, tuple(values)
+
+
+def build_multikey_hash_document(essays: list[str], target: Needle, s7_target: Needle,
+                                 body_tokens: int, depth: float, start: int, tok: Tokenizer,
+                                 seed: int = SEED,
+                                 hay: Haystack | None = None) -> tuple[str, tuple[str, ...]]:
+    """build_multikey_document for S7h: essay filler of about `body_tokens` from essay `start`
+    (cycling) with the S7h target sentence at `depth` and multikey_hash_distractors(target,
+    s7_target, depth) at the other grid points. Returns (document, distractor values in
+    document order). `hay` as in build_lookalike_document."""
+    hay = hay if hay is not None else Haystack(essays, tok)
+    inserts, values = multikey_hash_distractors(target, s7_target, depth, seed)
     doc, _ = hay.build(target.sentence, body_tokens, depth, start, extra=inserts)
     return doc, values
 

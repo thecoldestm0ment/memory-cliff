@@ -5,7 +5,9 @@ import re
 import pytest
 
 from conftest import WhitespaceTokenizer
-from memcliff.config import REPLICATION_DOC_SHIFT, REPLICATION_SEED, SEED, Scenario
+from memcliff.config import (
+    REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS, SEED, Scenario,
+)
 from memcliff.haystack import slot_start
 from memcliff.needles import make_needle
 from memcliff.tasks import Task, _to_json, build_tasks, make_prompt, read_tasks, write_tasks
@@ -155,16 +157,32 @@ def test_default_tasks_bytes_pinned(essays, log_lines):
     assert _all_scenario_bytes(essays, log_lines, seed=SEED, doc_shift=0) == data
 
 
-def test_s7_leaves_the_other_scenarios_unchanged(essays, log_lines):
-    # S7 (post-hoc) adds tasks of its own: built together with every other scenario, the
-    # S1-S6 tasks are still the pinned bytes, and the S7 tasks come last
+def test_s7_and_replication_bytes_pinned(essays, log_lines):
+    # sha256 computed with the code before S7h existed (Task 35, commit 68dc6c2): S7 of the
+    # default task set, and S1 and S7 of the three replication task sets (config.REPLICATION_SETS),
+    # stay byte-identical, so the task files in use keep their sha256
+    s7 = _all_scenario_bytes(essays, log_lines, scenarios=(Scenario.S7,))
+    assert hashlib.sha256(s7).hexdigest() == (
+        "b9cc30521d852f16f1d15bbd6c175e73cab08afe11443be469e7d12a0a6325c4")
+    sets = b"".join(_all_scenario_bytes(essays, log_lines, scenarios=(Scenario.S1, Scenario.S7),
+                                        seed=seed, doc_shift=shift)
+                    for _, seed, shift in REPLICATION_SETS.values())
+    assert hashlib.sha256(sets).hexdigest() == (
+        "a304e9dd41cd8666c5c3010148893bb712b39fad4032e5e472e1346e3dfe12fa")
+
+
+def test_post_hoc_scenarios_leave_the_other_scenarios_unchanged(essays, log_lines):
+    # S7 and S7h (post-hoc) add tasks of their own: built together with every other scenario,
+    # the S1-S6 tasks are still the pinned bytes, then the S7 tasks (pinned above), and the
+    # S7h tasks come last
     assert tuple(Scenario)[:len(PINNED_SCENARIOS)] == PINNED_SCENARIOS
-    assert tuple(Scenario)[len(PINNED_SCENARIOS):] == (Scenario.S7,)
+    assert tuple(Scenario)[len(PINNED_SCENARIOS):] == (Scenario.S7, Scenario.S7H)
     every = _all_scenario_bytes(essays, log_lines, scenarios=tuple(Scenario))
     pinned = _all_scenario_bytes(essays, log_lines)
-    assert every.startswith(pinned)
-    s7 = every[len(pinned):].decode("utf-8").splitlines()
-    assert len(s7) == 2 * 25 and all('"scenario": "S7"' in line for line in s7)
+    s7 = _all_scenario_bytes(essays, log_lines, scenarios=(Scenario.S7,))
+    assert every.startswith(pinned + s7)
+    s7h = every[len(pinned) + len(s7):].decode("utf-8").splitlines()
+    assert len(s7h) == 2 * 25 and all('"scenario": "S7h"' in line for line in s7h)
 
 
 def test_seed_changes_every_needle(essays, tok):

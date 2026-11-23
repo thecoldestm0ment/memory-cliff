@@ -9,8 +9,9 @@ from memcliff.config import DEPTHS, REPLICATION_SEED, REPS, SEED, Scenario
 from memcliff.haystack import slot_start
 from memcliff.needles import _S2_AREAS, _S2_ROOMS, make_needle
 from memcliff.special_docs import (
-    build_log_document, build_lookalike_document, build_multikey_document, make_log_needle,
-    make_lookalike_needle, multikey_depths, multikey_distractors, scan_log,
+    build_log_document, build_lookalike_document, build_multikey_document,
+    build_multikey_hash_document, make_log_needle, make_lookalike_needle, multikey_depths,
+    multikey_distractors, multikey_hash_distractors, scan_log,
 )
 from memcliff.tasks import build_tasks, make_prompt
 
@@ -155,6 +156,51 @@ def test_multikey_document_has_the_eight_sentences_once_in_order(essays, tok, d)
     assert abs(len(tok.tokenize(doc)) - 2048) <= 16
 
 
+# ------------------------------------------------------------------ S7h
+# S7h (post-hoc batch 4): the S7 document of the slot with lowercase 32-hex values
+_S7H_SENTENCE = re.compile(r"The access code for the (.+?) is ([0-9a-f]{32})\.")
+_ANY_ACCESS_SENTENCE = re.compile(r"The access code for the (.+?) is (\w+)\.")
+
+
+@pytest.mark.parametrize("seed", [SEED, REPLICATION_SEED])
+def test_multikey_hash_distractors_are_the_s7_ones_with_hash_values(seed):
+    for d, r in _SLOTS:
+        s7 = make_needle(Scenario.S7, d, r, seed=seed)
+        target = make_needle(Scenario.S7H, d, r, seed=seed)
+        inserts, values = multikey_hash_distractors(target, s7, DEPTHS[d], seed)
+        s7_inserts, s7_values = multikey_distractors(s7, DEPTHS[d], seed)
+        # the keys of the S7 distractors, in their order, at their depths
+        pairs = [_S7H_SENTENCE.fullmatch(sent).groups() for sent, _ in inserts]
+        assert [k for k, _ in pairs] == [_S7_SENTENCE.fullmatch(sent).group(1)
+                                         for sent, _ in s7_inserts]
+        assert ([depth for _, depth in inserts] == [depth for _, depth in s7_inserts]
+                == list(multikey_depths(DEPTHS[d])))
+        # 7 different values (lowercase 32-hex, by the pattern), none the target's or starting
+        # with its first 3 characters
+        assert [v for _, v in pairs] == list(values) and len(set(values)) == 7
+        assert target.value not in values and not set(values) & set(s7_values)
+        assert all(v[:3] != target.value[:3] for v in values)
+
+
+def test_multikey_hash_deterministic(essays, tok):
+    def pair(seed=SEED):
+        return make_needle(Scenario.S7H, 3, 4, seed=seed), make_needle(Scenario.S7, 3, 4, seed=seed)
+    a = multikey_hash_distractors(*pair(), DEPTHS[3])
+    assert multikey_hash_distractors(*pair(), DEPTHS[3]) == a
+    assert multikey_hash_distractors(*pair(REPLICATION_SEED), DEPTHS[3],
+                                     REPLICATION_SEED)[1] != a[1]
+    doc = build_multikey_hash_document(essays, *pair(), 2048, DEPTHS[3], 4, tok)
+    assert build_multikey_hash_document(essays, *pair(), 2048, DEPTHS[3], 4,
+                                        WhitespaceTokenizer()) == doc
+    assert doc[1] == a[1]
+
+
+def test_multikey_hash_needs_the_s7_target_of_its_slot():
+    with pytest.raises(ValueError, match="S7 target"):
+        multikey_hash_distractors(make_needle(Scenario.S7H, 0, 0), make_needle(Scenario.S7, 0, 1),
+                                  DEPTHS[0])
+
+
 # ------------------------------------------------------------------ S6
 def test_log_needle_format():
     n = make_log_needle(0, 1)
@@ -295,14 +341,15 @@ def test_build_tasks_s6(essays, tok, log_lines):
         assert t.prompt_tokens == len(tok.tokenize(t.prompt))
 
 
-def _spy(monkeypatch, name):
-    """Record (body_tokens, result) of each call build_tasks makes to a builder."""
+def _spy(monkeypatch, name, body_arg=2):
+    """Record (body_tokens, result) of each call build_tasks makes to a builder (body_tokens:
+    its positional argument `body_arg`)."""
     calls = []
     real = getattr(tasks_mod, name)
 
     def wrapper(*args, **kwargs):
         out = real(*args, **kwargs)
-        calls.append((args[2], out))
+        calls.append((args[body_arg], out))
         return out
     monkeypatch.setattr(tasks_mod, name, wrapper)
     return calls
@@ -405,3 +452,118 @@ def test_build_tasks_s7_seed_and_doc_shift(tok):
         first = {(t.depth_idx, t.rep): int(re.search(r"Essay (\d+) opens here",
                                                      t.prompt).group(1)) for t in ts}
         assert first == {(d, r): (slot_start(d, r, 49) + shift) % 49 for d, r in _SLOTS}
+
+
+def test_build_tasks_s7h(essays, tok):
+    ts = build_tasks("m", (Scenario.S7H,), essays, tok, lengths=(512, 1024, 2048), reps=REPS)
+    assert len(ts) == 3 * len(DEPTHS) * REPS
+    by_slot = {}
+    for t in ts:
+        target = make_needle(Scenario.S7H, t.depth_idx, t.rep)
+        s7 = make_needle(Scenario.S7, t.depth_idx, t.rep)
+        _, values = multikey_hash_distractors(target, s7, DEPTHS[t.depth_idx])
+        assert t.key == f"m|S7h|{t.length}|{t.depth_idx}|{t.rep}" and t.scenario is Scenario.S7H
+        assert t.answer == target.value and t.distractors == values
+        assert t.prompt.count(target.sentence) == 1
+        assert t.prompt.count("The access code for the ") == 8
+        assert t.prompt.endswith(f"\n\n{target.question} Answer with the exact value only.</user>")
+        assert abs(t.prompt_tokens - t.length) <= 16
+        assert t.prompt_tokens == len(tok.tokenize(t.prompt))
+        by_slot.setdefault((t.depth_idx, t.rep), set()).add(t.distractors)
+    # a slot has the same target and distractors at every length
+    assert len(by_slot) == 25 and all(len(v) == 1 for v in by_slot.values())
+    # deterministic: built again (another tokenizer object), the same tasks
+    assert build_tasks("m", (Scenario.S7H,), essays, WhitespaceTokenizer(),
+                       lengths=(512, 1024, 2048), reps=REPS) == ts
+
+
+def test_build_tasks_s7h_uses_public_builder(monkeypatch, essays, tok):
+    calls = _spy(monkeypatch, "build_multikey_hash_document", body_arg=3)
+    ts = build_tasks("m", (Scenario.S7H,), essays, tok, lengths=(1024,), reps=1)
+    for t in ts:
+        target = make_needle(Scenario.S7H, t.depth_idx, t.rep)
+        s7 = make_needle(Scenario.S7, t.depth_idx, t.rep)
+        body, (doc, distractors) = [c for c in calls if target.sentence in c[1][0]][-1]
+        assert t.prompt == make_prompt(doc, target.question, tok)
+        assert t.distractors == distractors
+        start = slot_start(t.depth_idx, t.rep, len(essays))
+        assert build_multikey_hash_document(essays, target, s7, body, DEPTHS[t.depth_idx], start,
+                                            tok) == (doc, distractors)
+
+
+_NUMBERED_ESSAYS = [f"Essay {i} opens here. " + "It has a few ordinary words in it. " * 20
+                    for i in range(49)]
+
+
+def _first_essay(prompt: str) -> int:
+    return int(re.search(r"Essay (\d+) opens here", prompt).group(1))
+
+
+def _by_cell(tasks) -> dict:
+    return {(t.length, t.depth_idx, t.rep): t for t in tasks}
+
+
+def test_build_tasks_s7h_is_s7_with_other_values(tok):
+    # the same cell (seed, depth, rep, length, doc_shift) of S7 and S7h: the 8 sentences found
+    # in the document have the same keys in the same order, the target among them at the same
+    # place, at the same depths of the same essays; only the values differ. One token per word:
+    # a 32-hex value is as long as a 7-digit one, so putting the S7 values back into the S7h
+    # prompt gives the S7 prompt exactly
+    for seed, shift in ((SEED, 0), (REPLICATION_SEED, 1)):
+        kw = dict(lengths=(1024, 2048), reps=REPS, seed=seed, doc_shift=shift)
+        s7 = _by_cell(build_tasks("m", (Scenario.S7,), _NUMBERED_ESSAYS, tok, **kw))
+        s7h = _by_cell(build_tasks("m", (Scenario.S7H,), _NUMBERED_ESSAYS, tok, **kw))
+        assert s7.keys() == s7h.keys() and len(s7) == 2 * 25
+        for cell, a in s7.items():
+            b = s7h[cell]
+            pa = _ANY_ACCESS_SENTENCE.findall(a.prompt)
+            pb = _ANY_ACCESS_SENTENCE.findall(b.prompt)
+            assert len(pa) == len(pb) == 8
+            assert [k for k, _ in pa] == [k for k, _ in pb]
+            va, vb = [v for _, v in pa], [v for _, v in pb]
+            assert all(re.fullmatch(r"[1-9]\d{6}", v) for v in va)
+            assert all(re.fullmatch(r"[0-9a-f]{32}", v) for v in vb)
+            assert va.index(a.answer) == vb.index(b.answer)
+            assert [v for v in vb if v != b.answer] == list(b.distractors)
+            assert len(set(vb)) == 8 and not set(va) & set(vb)
+            back = b.prompt
+            for old, new in zip(vb, va):
+                back = back.replace(old, new)
+            assert back == a.prompt and a.prompt_tokens == b.prompt_tokens
+            assert _first_essay(b.prompt) == (slot_start(cell[1], cell[2], 49) + shift) % 49
+
+
+class _ChunkTokenizer(WhitespaceTokenizer):
+    """ceil(len/3) tokens per word: a 32-hex value is 11 tokens, a 7-digit one 3."""
+
+    def tokenize(self, text):
+        return [i for word in text.split() for j in range(0, len(word), 3)
+                for i in super().tokenize(word[j:j + 3])]
+
+
+def _places(prompt: str) -> list[float]:
+    """Share of the document's other words before each access-code sentence."""
+    doc = prompt[len("<user>"):prompt.rindex("\n\n")]
+    sentences = [m.group(0) for m in _ANY_ACCESS_SENTENCE.finditer(doc)]
+    filler = len(doc.split()) - sum(len(s.split()) for s in sentences)
+    return [(len(doc[:m.start()].split())
+             - sum(len(s.split()) for s in sentences if s in doc[:m.start()])) / filler
+            for m in _ANY_ACCESS_SENTENCE.finditer(doc)]
+
+
+def test_build_tasks_s7h_with_longer_values_keeps_keys_depths_and_start():
+    # a tokenizer that makes a hash longer than a 7-digit number: the S7h document has less
+    # filler, but the same keys, order, depths and first essay as S7, within ±16 tokens
+    tok = _ChunkTokenizer()
+    kw = dict(lengths=(2048,), reps=REPS)
+    s7 = _by_cell(build_tasks("m", (Scenario.S7,), _NUMBERED_ESSAYS, tok, **kw))
+    s7h = _by_cell(build_tasks("m", (Scenario.S7H,), _NUMBERED_ESSAYS, tok, **kw))
+    assert len(tok.tokenize(s7h[2048, 0, 0].answer)) == 11
+    for cell, a in s7.items():
+        b = s7h[cell]
+        assert abs(b.prompt_tokens - 2048) <= 16 and b.prompt_tokens == len(tok.tokenize(b.prompt))
+        assert ([k for k, _ in _ANY_ACCESS_SENTENCE.findall(a.prompt)]
+                == [k for k, _ in _ANY_ACCESS_SENTENCE.findall(b.prompt)])
+        assert _first_essay(a.prompt) == _first_essay(b.prompt)
+        assert all(abs(x - y) < 0.02 for x, y in zip(_places(a.prompt), _places(b.prompt)))
+        assert len(_places(b.prompt)) == 8

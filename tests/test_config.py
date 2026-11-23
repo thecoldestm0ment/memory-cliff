@@ -27,7 +27,7 @@ from memcliff.config import (
 )
 
 S1, S2, S3, S3C, S6 = Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S3C, Scenario.S6
-S7 = Scenario.S7
+S7, S7H = Scenario.S7, Scenario.S7H
 
 
 def _rows():
@@ -62,6 +62,10 @@ def test_phases_follow_12d_priority():
         (18, "C5", ["f16-f16", "q4_0-q4_0"], (S1, S7)),
         (19, "C3", ["f16-f16", "q4_0-q4_0"], (S1,)),
         (20, "C3", ["f16-f16", "q4_0-q4_0"], (S1,)),
+        # post-hoc batch 4 (docs/posthoc_plan.md, 4차 사후 탐색): S7h on Gemma 12B and
+        # Llama 3.2 3B (run_post4)
+        (21, "C3", ["f16-f16", "q4_0-q4_0"], (S7H,)),
+        (22, "C5", ["f16-f16", "q4_0-q4_0"], (S7H,)),
     ]
     # 12-D does not run: S4 (12-C), 8-bit KV of C2 and C3, S1/S2 of C2
     assert all(Scenario.S4 not in p.scenarios for p in PHASES)
@@ -69,13 +73,18 @@ def test_phases_follow_12d_priority():
     assert all(kv.label != "q8_0-q8_0" for p in PHASES if p.combo_id != "C1"
                and p.number not in POSTHOC_PHASES for kv in p.kvs)
     assert {sc for p in PHASES if p.combo_id == "C2" for sc in p.scenarios} == {S3}
-    # S7 (multi-key) is post-hoc only: phases 15 and 16, and 17 and 18 of batch 3
+    # S7 (multi-key) is post-hoc only: phases 15 and 16, and 17 and 18 of batch 3; S7h (its
+    # hash-value form) phases 21 and 22 of batch 4
     assert [p.number for p in PHASES if S7 in p.scenarios] == [15, 16, 17, 18]
-    assert all(S7 not in p.scenarios for p in PHASES if p.number in REGISTERED_PHASES)
-    # C4 and C5 have post-hoc phases only (batch 3), with the KV conditions of phase 1
-    for combo in ("C4", "C5"):
+    assert [p.number for p in PHASES if S7H in p.scenarios] == [21, 22]
+    assert all(not {S7, S7H} & set(p.scenarios) for p in PHASES
+               if p.number in REGISTERED_PHASES)
+    assert Scenario.S7H.value == "S7h"
+    # C4 and C5 have post-hoc phases only (batch 3, and C5's S7h of batch 4), with the KV
+    # conditions of phase 1
+    for combo, numbers in (("C4", [17]), ("C5", [18, 22])):
         mine = [p for p in PHASES if p.combo_id == combo]
-        assert [p.number for p in mine] == [17 if combo == "C4" else 18]
+        assert [p.number for p in mine] == numbers
         assert all(p.number in POSTHOC_PHASES and p.kvs == F16_Q4_KVS for p in mine)
 
 
@@ -102,23 +111,24 @@ def test_trial_counts():
     assert sum(trials(p) for p in PHASES if p.number in CORE_PHASES) == 2800
     assert sum(trials(p) for p in registered) == 5800
     assert [trials(p) for p in posthoc] == [200, 400, 400, 800, 200, 400, 400,
-                                            800, 800, 400, 400]
+                                            800, 800, 400, 400, 400, 400]
     assert sum(trials(p) for p in posthoc if p.number in POSTHOC_BATCH12_PHASES) == 2800
     assert {p.number: trials(p) for p in posthoc if p.number not in POSTHOC_BATCH12_PHASES} == {
-        17: 800, 18: 800, 19: 400, 20: 400}
-    assert sum(trials(p) for p in posthoc) == 5200
-    # S7: 8 lengths x 5 depths x 5 reps = 200 tasks per model, under 2 KV conditions (17, 18:
-    # and as many S1 tasks)
+        17: 800, 18: 800, 19: 400, 20: 400, 21: 400, 22: 400}
+    assert sum(trials(p) for p in posthoc) == 6000
+    # S7 and S7h: 8 lengths x 5 depths x 5 reps = 200 tasks per model, under 2 KV conditions
+    # (17, 18: and as many S1 tasks)
     assert {p.number: trials(p) // len(p.kvs) // len(p.scenarios) for p in posthoc
-            if S7 in p.scenarios} == {15: 200, 16: 200, 17: 200, 18: 200}
+            if {S7, S7H} & set(p.scenarios)} == {15: 200, 16: 200, 17: 200, 18: 200,
+                                                  21: 200, 22: 200}
 
 
 def test_registered_and_posthoc_phases_split_the_table():
     numbers = [p.number for p in PHASES]
-    assert REGISTERED_PHASES == tuple(range(1, 10)) and POSTHOC_PHASES == tuple(range(10, 21))
-    # batches 1-2 (the verifier's test data) apart from batch 3 (17-20)
+    assert REGISTERED_PHASES == tuple(range(1, 10)) and POSTHOC_PHASES == tuple(range(10, 23))
+    # batches 1-2 (the verifier's test data) apart from batch 3 (17-20) and batch 4 (21, 22)
     assert POSTHOC_BATCH12_PHASES == tuple(range(10, 17))
-    assert POSTHOC_PHASES == POSTHOC_BATCH12_PHASES + (17, 18, 19, 20)
+    assert POSTHOC_PHASES == POSTHOC_BATCH12_PHASES + (17, 18, 19, 20, 21, 22)
     assert not set(REGISTERED_PHASES) & set(POSTHOC_PHASES)
     assert sorted(REGISTERED_PHASES + POSTHOC_PHASES) == sorted(numbers)
     assert set(ROTATION_OFF_PHASES) <= set(POSTHOC_PHASES) and ROTATION_OFF_PHASES == (13, 14)

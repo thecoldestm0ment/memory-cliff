@@ -24,9 +24,10 @@ Per scenario
         Then extract the first run of exactly 7 digits not adjacent to another
         digit; if none, the first run of 5-9 digits not adjacent to another
         digit. Correct iff the extracted value equals the answer.
-    S3  extract the first run of exactly 32 hex chars (case-insensitive) not
+    S3, S7h  extract the first run of exactly 32 hex chars (case-insensitive) not
         adjacent to another hex char; if none, the longest hex run of length
         >= 8 (first one on ties, same boundary rule). Compared lowercase.
+        (S7h: post-hoc batch 4, added after the registered run.)
     S3c correct iff normalize_s3c(output) contains normalize_s3c(answer) as a
         substring. Otherwise the output counts as "extracted" (extracted value
         = normalize_s3c(output)) iff at least one answer word that is not in
@@ -39,7 +40,7 @@ Per scenario
 
 char_match (only when a value was extracted; None otherwise and always for S1;
 1.0 whenever the answer is correct)
-    S2, S3, S4, S6, S7: max(0, 1 - levenshtein(extracted, answer) / len(answer)),
+    S2, S3, S4, S6, S7, S7h: max(0, 1 - levenshtein(extracted, answer) / len(answer)),
         case-insensitive; levenshtein = unit-cost insert/delete/substitute
         edit distance over characters.
     S3c: LCS(answer words, output words) / number of answer words, where LCS
@@ -52,13 +53,13 @@ Failure shape
     nothing extracted -> "refusal".
     S1 (no extraction): "refusal" if normalize(output) is empty or contains a
         REFUSAL_PATTERNS entry, else "wrong_value".
-    For S2/S3/S4/S6/S7 refusal patterns are not consulted: a value is graded if
+    For S2/S3/S4/S6/S7/S7h refusal patterns are not consulted: a value is graded if
     present, otherwise the outcome is "refusal".
 
 matched_distractor
-    S4 and S7 (S7: post-hoc, added after the registered run): True iff the answer
-    is not correct and the extracted value equals one of the task's distractor
-    values. False for every other scenario.
+    S4, S7 and S7h (S7, S7h: post-hoc, added after the registered run): True iff the
+    answer is not correct and the extracted value equals one of the task's distractor
+    values (compared lowercase). False for every other scenario.
 """
 from __future__ import annotations
 
@@ -184,7 +185,7 @@ def _extract_hex(output: str) -> str | None:
 def _extract(scenario: Scenario, output: str) -> str | None:
     if scenario in (Scenario.S2, Scenario.S4, Scenario.S7):
         return _extract_number(output)
-    if scenario is Scenario.S3:
+    if scenario in (Scenario.S3, Scenario.S7H):
         return _extract_hex(output)
     if scenario is Scenario.S6:
         m = _IPV4.search(output)
@@ -194,10 +195,10 @@ def _extract(scenario: Scenario, output: str) -> str | None:
 
 def extract_value(scenario: Scenario | str, output: str) -> str | None:
     """The value score() grades, read from the output alone (no answer needed): S2, S4, S7
-    number, S3 hex, S6 IPv4 address, lowercased as score() compares them; None if there is
-    none (score(): "refusal"). S3c: normalize_s3c(output), None if empty (score() counts it as
-    extracted only when an answer word is in it, which needs the answer). S1: None (no value
-    is extracted)."""
+    number, S3 and S7h hex, S6 IPv4 address, lowercased as score() compares them; None if
+    there is none (score(): "refusal"). S3c: normalize_s3c(output), None if empty (score()
+    counts it as extracted only when an answer word is in it, which needs the answer). S1:
+    None (no value is extracted)."""
     scenario = Scenario(scenario)
     if scenario is Scenario.S1:
         return None
@@ -247,6 +248,6 @@ def score(scenario: Scenario, answer: str, output: str,
     if extracted == ans:
         return Score(True, "correct", extracted, 1.0, False)
     cm = max(0.0, 1 - levenshtein(extracted, ans) / len(ans))
-    distractor = (scenario in (Scenario.S4, Scenario.S7)
+    distractor = (scenario in (Scenario.S4, Scenario.S7, Scenario.S7H)
                   and extracted in {d.lower() for d in distractors})
     return Score(False, _shape(cm), extracted, cm, distractor)

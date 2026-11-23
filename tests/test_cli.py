@@ -9,6 +9,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -822,10 +823,11 @@ def test_job_meta_refuses_rebuilt_tasks(world, tmp_path):
         cli._run_one_condition(C1, KVSpec("q8_0", "q8_0"), again)
 
 
-def test_job_meta_resumes_after_another_scenario_is_added(world, tmp_path):
-    # gen-tasks --scenarios S7 (post-hoc phases 15-16) adds S7.jsonl and its manifest entry to
-    # a task folder whose phases have started: job_meta records the phase's own scenario
-    # files only, so a started phase still resumes, and its job_meta stays as it was
+@pytest.mark.parametrize("added", [Scenario.S7, Scenario.S7H])
+def test_job_meta_resumes_after_another_scenario_is_added(world, tmp_path, added):
+    # gen-tasks --scenarios S7 (post-hoc phases 15-16) or S7h (21-22) adds its file and its
+    # manifest entry to a task folder whose phases have started: job_meta records the phase's
+    # own scenario files only, so a started phase still resumes, and its job_meta stays as it was
     world()
     tasks = _grid((S1,), (2048,), depths=(2,), reps=(0,))
     model_dir = _write_task_files(tmp_path / "tasks", tasks)
@@ -833,10 +835,10 @@ def test_job_meta_resumes_after_another_scenario_is_added(world, tmp_path):
     job._tasks = None
     assert cli._run_one_condition(C1, F16, job) == "ok"
     meta = (job.out_dir / "job_meta.json").read_text()
-    write_tasks([_task(Scenario.S7, 2048, 2, 0)], model_dir / "S7.jsonl")
+    write_tasks([_task(added, 2048, 2, 0)], model_dir / f"{added.value}.jsonl")
     cli._write_manifest(model_dir)
     assert set(json.loads((model_dir / "manifest.json").read_text())) == {
-        "S1.jsonl", "S7.jsonl", "generator"}
+        "S1.jsonl", f"{added.value}.jsonl", "generator"}
     again = _job(tmp_path, tasks)
     again._tasks = None
     assert cli._run_one_condition(C1, KVSpec("q4_0", "q4_0"), again) == "ok"
@@ -912,7 +914,10 @@ def test_combo_kvs_and_dry_run_scenarios():
     # C4 and C5 (post-hoc batch 3 only): their post-hoc phase's
     assert labels("C4") == labels("C5") == ["f16-f16", "q4_0-q4_0"]
     assert [p.number for p in cli._combo_phases("C4")] == [17]
+    assert [p.number for p in cli._combo_phases("C5")] == [18, 22]
     assert [p.number for p in cli._combo_phases("C3")] == [4, 9]
+    # C5's dry-run stays that of its first phase (18: S1, S7), as run_post3/dry_run_C5 ran it;
+    # its S7h phase 22 (batch 4) adds no scenario to it
     assert {c: cli._dry_run_scenarios(COMBOS[c]) for c in COMBOS} == {
         "C1": (S1, S2, S3), "C2": (S1, S3), "C3": (S1, S2, S3),
         "C4": (S1, Scenario.S7), "C5": (S1, Scenario.S7)}
@@ -995,7 +1000,7 @@ def test_run_phase_numbers(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     seen = _capture_conditions(monkeypatch)
-    assert main(["run", "--phase", "21"]) == 2 and seen == []
+    assert main(["run", "--phase", "99"]) == 2 and seen == []
     assert "invalid choice" in capsys.readouterr().err
     assert main(["run", "--phase", "7"]) == 0        # design 12-D: C1 q8_0-q4_0 x S3
     assert [(c, kv) for c, kv, _, _ in seen] == [("C1", "q8_0-q4_0")]
@@ -1023,13 +1028,24 @@ def test_run_phase_numbers(monkeypatch, tmp_path, capsys):
         assert j.scenarios == (S1, Scenario.S7)
         assert j.model_path.name == COMBOS[j.combo.id].model.gguf_file
         assert len(j.cells) == 2 * len(LENGTHS) * 5 * 5
+    # post-hoc batch 4: phase 21 on C3, 22 on C5, f16-f16 and q4_0-q4_0 x S7h, run_post4
+    seen.clear()
+    assert main(["run", "--phases", "21,22", "--run-id", "run_post4"]) == 0
+    assert [(c, kv) for c, kv, _, _ in seen] == [
+        ("C3", "f16-f16"), ("C3", "q4_0-q4_0"), ("C5", "f16-f16"), ("C5", "q4_0-q4_0")]
+    assert [j.out_dir for _, _, _, j in seen[::2]] == [
+        Path("results") / "run_post4" / "phase21", Path("results") / "run_post4" / "phase22"]
+    for _, _, _, j in seen:
+        assert j.scenarios == (Scenario.S7H,)
+        assert j.cells == cli._cells((Scenario.S7H,), LENGTHS, range(5), range(5))
+        assert len(j.cells) == len(LENGTHS) * 5 * 5
 
 
 def test_posthoc_phase_refused_under_run1(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     seen = _capture_conditions(monkeypatch)
-    for n in (10, 11, 12, 15, 16, 17, 18, 19, 20):
+    for n in (10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 22):
         assert main(["run", "--phase", str(n)]) == 2         # --run-id defaults to run1
         assert (f"error: phase {n} is a post-hoc phase (docs/posthoc_plan.md): run it under "
                 "its own --run-id, not run1") in capsys.readouterr().err
@@ -1231,7 +1247,7 @@ def test_rotation_variable_checked_per_phase(monkeypatch, tmp_path, capsys):
     # with it set, every other phase (registered or post-hoc) is refused
     monkeypatch.setenv(ROTATION_OFF_VAR, "1")
     for n, run_id in ((10, "run_post"), (1, "run1"), (17, "run_post3"), (18, "run_post3"),
-                      (19, "run_rep3"), (20, "run_rep4")):
+                      (19, "run_rep3"), (20, "run_rep4"), (21, "run_post4"), (22, "run_post4")):
         assert main(["run", "--phase", str(n), "--run-id", run_id]) == 2
         assert (f"error: phase {n} must run with attention rotation on: unset "
                 "LLAMA_ATTN_ROT_DISABLE") in capsys.readouterr().err
@@ -1508,6 +1524,31 @@ def test_gen_tasks_s7_adds_only_its_file(gen_env):
                                 for t in s7)
 
 
+def test_gen_tasks_s7h_adds_only_its_file(gen_env):
+    # post-hoc phases 21-22: gen-tasks --scenarios S7h into a task folder in use (S1, S7)
+    # adds S7h.jsonl and its manifest entry; the other task files and entries stay byte for byte
+    w, args, model_dir = gen_env
+    small = args + ["--lengths", "2048", "--reps", "1"]
+    assert main(small + ["--scenarios", "S1,S7"]) == 0
+    before = {p.name: p.read_bytes() for p in model_dir.glob("*.jsonl")}
+    manifest = json.loads((model_dir / "manifest.json").read_text())
+    assert main(small + ["--scenarios", "S7h"]) == 0
+    assert {p.name: p.read_bytes() for p in model_dir.glob("*.jsonl")
+            if p.name != "S7h.jsonl"} == before
+    sha = hashlib.sha256((model_dir / "S7h.jsonl").read_bytes()).hexdigest()
+    assert json.loads((model_dir / "manifest.json").read_text()) == {**manifest,
+                                                                       "S7h.jsonl": sha}
+    s7h = read_tasks(model_dir / "S7h.jsonl")
+    s7 = {(t.depth_idx, t.rep): t for t in read_tasks(model_dir / "S7.jsonl")}
+    assert len(s7h) == 5 and all(t.scenario is Scenario.S7H and len(t.distractors) == 7
+                                 for t in s7h)
+    for t in s7h:
+        same = s7[t.depth_idx, t.rep]
+        assert re.fullmatch(r"[0-9a-f]{32}", t.answer) and t.answer not in same.prompt
+        # the same question (the text after the document)
+        assert t.prompt.rsplit("\n\n", 1)[1] == same.prompt.rsplit("\n\n", 1)[1]
+
+
 def test_gen_tasks_s6_needs_log_file(gen_env, tmp_path, capsys):
     w, args, _ = gen_env
     rc = main(args + ["--lengths", "2048", "--reps", "1", "--logs", str(tmp_path / "none.log")])
@@ -1523,11 +1564,11 @@ def test_gen_tasks_always_builds_s1(gen_env, monkeypatch):
     assert cli._model_scenarios("llama31-8b-q4km") == (S1, S2, S3, S3C, Scenario.S6,
                                                        Scenario.S7)
     assert cli._model_scenarios("llama31-8b-q8") == (S1, S3)
-    assert cli._model_scenarios("gemma3-12b-q4km") == (S1, S2, S3, Scenario.S7)
     # post-hoc batch 3: C4 and C5 (phases 17, 18) S1 and S7; the replication phases 19, 20
-    # add nothing to C3
+    # add nothing to C3; batch 4: S7h on C3 and C5 (phases 21, 22)
+    assert cli._model_scenarios("gemma3-12b-q4km") == (S1, S2, S3, Scenario.S7, Scenario.S7H)
     assert cli._model_scenarios("gemma3-4b-q4km") == (S1, Scenario.S7)
-    assert cli._model_scenarios("llama32-3b-q4km") == (S1, Scenario.S7)
+    assert cli._model_scenarios("llama32-3b-q4km") == (S1, Scenario.S7, Scenario.S7H)
     # also for a model none of whose phases runs S1 (here: only phase 3 of C3, S3)
     with monkeypatch.context() as m:
         m.setattr(cli, "PHASES", tuple(p for p in cli.PHASES if p.number == 4))
@@ -3274,7 +3315,7 @@ def test_run_phase_and_phases_exclusive(monkeypatch, tmp_path, capsys):
     assert "not allowed with argument" in capsys.readouterr().err
     assert main(["run"]) == 2
     assert "one of the arguments --phase --phases is required" in capsys.readouterr().err
-    for bad in ("1,1", "21", "0,2", "2,,3", "two", ""):
+    for bad in ("1,1", "99", "0,2", "2,,3", "two", ""):
         assert main(["run", "--phases", bad]) == 2
         assert "--phases" in capsys.readouterr().err
     assert seen == [] and not (tmp_path / "results").exists()

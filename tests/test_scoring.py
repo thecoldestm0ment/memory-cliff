@@ -2,7 +2,8 @@ import pytest
 
 from memcliff.config import Scenario
 from memcliff.scoring import (
-    REFUSAL_PATTERNS, STOPWORDS, Score, levenshtein, normalize, normalize_s3c, score,
+    REFUSAL_PATTERNS, STOPWORDS, Score, extract_value, levenshtein, normalize, normalize_s3c,
+    score,
 )
 
 H = "3f9a0c1d2e4b5a6978c0d1e2f3a4b5c6"
@@ -177,6 +178,75 @@ def test_s7_refusal():
 def test_s7_extraction_and_grade_equal_s2(output):
     # without distractors S7 is graded exactly as S2
     assert score(Scenario.S7, "4817305", output) == score(Scenario.S2, "4817305", output)
+
+
+# --- S7h (post-hoc batch 4): S7 with 32-hex values, S3 extraction, distractor flag ----
+
+S7H_ANSWER = "c41d7e0a9b3f5a28e6d0c7b19f4a2e53"
+S7H_DISTRACTORS = ("0f3b9a1c5d7e2f4a6b8c0d1e3f5a7b9c", "7e2d4c6b8a0f1e3d5c7b9a2f4e6d8c0b",
+                   "a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4", "2c4e6a8b0d1f3e5c7a9b2d4f6e8c0a1b",
+                   "5b7d9f1e3c5a7e9d1b3f5c7e9a1d3b5f", "e8f6d4b2a0c9e7d5b3f1a8c6e4d2b0f9",
+                   "38a1c9e5f7b3d2a4c6e8f0b1d3a5c7e9")
+
+
+def test_s7h_correct():
+    s = score(Scenario.S7H, S7H_ANSWER,
+              f"The access code for the upper gatehouse is {S7H_ANSWER}.",
+              distractors=S7H_DISTRACTORS)
+    assert s == Score(True, "correct", S7H_ANSWER, 1.0, False)
+
+
+def test_s7h_answer_in_capitals_is_correct():
+    s = score(Scenario.S7H, S7H_ANSWER, f"`{S7H_ANSWER.upper()}`", distractors=S7H_DISTRACTORS)
+    assert s == Score(True, "correct", S7H_ANSWER, 1.0, False)
+
+
+@pytest.mark.parametrize("upper", [False, True])
+def test_s7h_answering_a_distractor_value(upper):
+    other = S7H_DISTRACTORS[3]
+    s = score(Scenario.S7H, S7H_ANSWER, f"It is {other.upper() if upper else other}.",
+              distractors=S7H_DISTRACTORS)
+    assert not s.correct and s.extracted == other and s.matched_distractor
+    assert s.char_match == pytest.approx(1 - levenshtein(other, S7H_ANSWER) / 32)
+    assert s.failure == "wrong_value"
+
+
+def test_s7h_other_hash_is_not_a_distractor():
+    other = "d2a3f4b5c6e7d8f9a0b1c2d3e4f5a6b7"
+    s = score(Scenario.S7H, S7H_ANSWER, other, distractors=S7H_DISTRACTORS)
+    assert not s.correct and s.extracted == other and not s.matched_distractor
+    assert s.char_match == pytest.approx(1 - levenshtein(other, S7H_ANSWER) / 32)
+    assert s.failure == "wrong_value"
+
+
+def test_s7h_part_copied_char_match():
+    # the first 20 characters only (the longest hex run of >= 8 characters is graded)
+    s = score(Scenario.S7H, S7H_ANSWER, S7H_ANSWER[:20], distractors=S7H_DISTRACTORS)
+    assert not s.correct and not s.matched_distractor
+    assert s.char_match == pytest.approx(20 / 32) and s.failure == "partial"
+    # one character wrong
+    s = score(Scenario.S7H, S7H_ANSWER, S7H_ANSWER[:-1] + "0", distractors=S7H_DISTRACTORS)
+    assert s.char_match == pytest.approx(31 / 32) and s.failure == "partial"
+    # a distractor copied with one character wrong is not that distractor
+    s = score(Scenario.S7H, S7H_ANSWER, S7H_DISTRACTORS[0][:-1] + "0",
+              distractors=S7H_DISTRACTORS)
+    assert not s.matched_distractor
+
+
+def test_s7h_refusal():
+    s = score(Scenario.S7H, S7H_ANSWER, "The document does not mention the upper gatehouse.",
+              distractors=S7H_DISTRACTORS)
+    assert s == Score(False, "refusal", None, None, False)
+
+
+@pytest.mark.parametrize("output", [
+    H, H.upper(), f'The checksum is "{H}".', H[:-1] + "0", H + "abcdef01", H[:20],
+    "x" + "a" * 40 + " " + H, "abcdef12 and 3f9a0c1d2e4b", "The value is abc123.", "", "4817305",
+])
+def test_s7h_extraction_and_grade_equal_s3(output):
+    # without distractors S7h is graded exactly as S3
+    assert score(Scenario.S7H, H, output) == score(Scenario.S3, H, output)
+    assert extract_value(Scenario.S7H, output) == extract_value(Scenario.S3, output)
 
 
 # --- S3 hash extraction ------------------------------------------------
