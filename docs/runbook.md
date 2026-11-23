@@ -1073,6 +1073,25 @@ $ bash scripts/fetch_data.sh sysmon
 ```
 - 약 4.3 MB를 받는다. 먼저 **NOTICE**가 나온다: 자료는 EVTX-ATTACK-SAMPLES의 `evtx_data.csv`이고 GPL-3.0이다 (위의 GPL-3.0 안내를 지킨다).
 - 기대: `sysmon: .../data/sysmon/evtx_data.csv (4262506 bytes, sha256 9220b0725221244a6b61dff8dabbf382831c0fcc2ad9d261ae60cb1f2b082fff)`. 스크립트가 크기와 sha256을 고정값과 대조하고, 다르면 `error: sysmon: the download has ...`로 멈추며 아무것도 남기지 않는다. 그러면 멈추고 그 줄을 집으로 보낸다.
+- 이미 받은 파일이 맞으면 `sysmon: .../data/sysmon/evtx_data.csv is already complete (4262506 bytes, sha256 9220b0725221244a6b61dff8dabbf382831c0fcc2ad9d261ae60cb1f2b082fff)`가 나온다. 이것도 통과다 (같은 크기와 sha256을 대조했다).
+- 받기 자체가 안 되면(`curl: (6) Could not resolve host` 같은 `curl:` 줄로 끝남. 서버에서 `raw.githubusercontent.com`에 닿지 않는 경우) 집에서 확인한 사본을 보낸다. 서버에서 폴더를 만들고:
+```bash
+$ mkdir -p data/sysmon
+```
+- 집 PowerShell에서 (집 WSL의 사본을 `E:\memcliff-results\sysmon`에 복사한 뒤 그 폴더에서 보낸다. GPL-3.0 자료이므로 이 폴더도 공개하는 곳에 두지 않는다):
+```powershell
+PS> mkdir E:\memcliff-results\sysmon -Force
+```
+```powershell
+PS> cd E:\memcliff-results\sysmon
+```
+```powershell
+PS> Copy-Item \\wsl.localhost\Ubuntu\root\memory-cliff\data\sysmon\evtx_data.csv .
+```
+```powershell
+PS> scp evtx_data.csv cpsgpu:~/memory-cliff/data/sysmon/
+```
+- 그다음 서버에서 위의 `bash scripts/fetch_data.sh sysmon`을 다시 친다. 이번에는 받지 않고 `... is already complete (4262506 bytes, sha256 9220b0725221244a6b61dff8dabbf382831c0fcc2ad9d261ae60cb1f2b082fff)`가 나와야 한다. `is not the pinned file`이 나오면(사본이 다름) 멈추고 그 출력을 집으로 보낸다.
 ```bash
 $ ls -l data/logs/openssh.log
 ```
@@ -1094,13 +1113,19 @@ $ python -m memcliff check --gpus 0,1 --run-id run_post5
 
 **과제 만들기** (두 창을 시작하기 전에, 원래 `tasks/`에):
 - `manifest.json`은 그 자리에서 다시 쓰이므로, `gen-tasks`는 어떤 `run`도 시작하거나 이어서 돌고 있지 않을 때만 돌린다. `--scenarios` 없이 돌리지 않는다 (없으면 그 모델의 다른 과제까지 만들려 한다).
-- Gemma 줄은 `tasks/gemma3-12b-q4km/`에 `S6.jsonl`, `S8.jsonl`을, Llama 줄은 `tasks/llama31-8b-q4km/`에 `S8.jsonl`을 더한다 (8길이, 파일마다 200과제). 기존 과제 파일은 바이트 그대로이고, `manifest.json`에 항목만 더해진다.
+- Gemma 두 줄은 `tasks/gemma3-12b-q4km/`에 `S6.jsonl`, `S8.jsonl`을 하나씩, Llama 줄은 `tasks/llama31-8b-q4km/`에 `S8.jsonl`을 더한다 (8길이, 파일마다 200과제). 기존 과제 파일은 바이트 그대로이고, `manifest.json`에 항목만 더해진다.
+- Gemma의 S6과 S8은 따로 만든다. `gen-tasks`는 한 명령의 과제를 모두 만든 뒤에야 `manifest.json`을 쓰므로, 한 명령으로 만들다 S8에서 멈추면 이미 만든 S6도 목록에 오르지 않아 단계 25까지 시작하지 못한다.
 - S6은 `--logs`의 기본값 `data/logs/openssh.log`의 앞 20,000줄(`--log-lines` 기본값)로 만든다 (1차와 같은 생성기·줄 수). S8은 `--sysmon`의 기본값 `data/sysmon/evtx_data.csv`로 만든다.
 - 5차는 집에서 미리 만든 값이 없다. 줄마다 출력의 sha256 값을 적고(아래), `date` 출력 두 개와 함께 집으로 보낸 뒤 계속한다(멈추지 않는다). 집은 서버의 과제 폴더를 가져가 분석한다(맨 아래).
+- 어느 `gen-tasks` 줄이 `error:`로 끝나면 그 메시지를 집으로 보내고, 같은 줄을 무작정 다시 돌리지 않는다. 나머지 `gen-tasks` 줄은 그대로 돌리고, 과제 파일이 만들어진 단계만 시작한다. 창 A는 단계 25(Gemma S6)와 27(Llama 3.1 S8), 창 B는 단계 26(Gemma S8)이다. 예: Gemma S8만 실패했으면 창 A는 그대로 `--phases 25,27`로 돌리고 창 B는 시작하지 않고 집의 답을 기다린다. Llama S8이 실패했으면 창 A는 `--phases 25`로만 돌린다 (창 B는 그대로). Gemma S6이 실패했으면 창 A는 `--phases 27`로만 돌린다.
 ```bash
-$ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S6,S8 --gpus 0,1
+$ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S6 --gpus 0,1
 ```
-- 출력 줄 `tasks/gemma3-12b-q4km/S6.jsonl: 200 tasks, sha256 <앞 16자리>, ...`와 `S8.jsonl`의 같은 줄, 두 sha256 값을 적는다.
+- 출력 줄 `tasks/gemma3-12b-q4km/S6.jsonl: 200 tasks, sha256 <앞 16자리>, ...`의 sha256 값을 적는다.
+```bash
+$ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S8 --gpus 0,1
+```
+- 출력 줄 `tasks/gemma3-12b-q4km/S8.jsonl: 200 tasks, sha256 <앞 16자리>, ...`의 sha256 값을 적는다.
 ```bash
 $ date
 ```
@@ -1130,6 +1155,11 @@ $ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
 ```bash
 $ python -m memcliff run --phases 26 --gpus 2,3 --port 8091 --run-id run_post5 2>&1 | tee -ai results/console_post5_B.log
 ```
+- **10분쯤 뒤 S8 답 모양 확인** (짧은 문서부터 돌므로 이때 이미 기록이 있다). 창 B를 멈추지 않고 다른 셸에서(셸 설정 줄부터) 단계 26의 f16-f16 요청 기록 마지막 두 줄을 본다:
+```bash
+$ tail -n 2 results/run_post5/phase26/answers_C3_f16-f16.jsonl
+```
+- 줄마다 `"valid": true`, `"n_predict": 160`이 있고, `"output"`에 64자리 16진수 값이 들어 있어야 한다 (맞는 답인지는 여기서 보지 않는다). `"output"`이 비었거나, 중간에 잘렸거나, 16진수가 아니면 창 B를 멈추고(`Ctrl-C`) 이 두 줄을 집으로 보낸다. 파일이 아직 없으면 몇 분 뒤 다시 본다.
 - 두 창 모두 확인은 9단계와 같다: 단계별 요약 줄이 `ok`, 요약표의 `status`가 모두 `ok`, `ctx`가 모두 `131072`(C1·C3), `oom_lengths`가 `-`, `STOP: kv_mismatch` 없음. 멈추기·이어서 하기(같은 명령 다시)도 9단계와 같다.
 - 실제 로그 줄은 16진수가 많아 같은 토큰 수라도 시간이 더 걸릴 수 있다 (위 시간은 어림).
 

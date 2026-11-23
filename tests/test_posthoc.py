@@ -28,7 +28,8 @@ from memcliff.config import (
 )
 from memcliff.memory import MemPoint
 from memcliff.runner import run_condition
-from memcliff.sysmon import S8_ERROR_KINDS, SYSMON_PATH, s8_error_kind
+from memcliff.sysmon import (
+    S8_ERROR_KINDS, SYSMON_BYTES, SYSMON_PATH, SYSMON_SHA256, s8_error_kind)
 from memcliff.posthoc import (
     ERROR, NOT_RUN, OK, POSTHOC_BATCH3_COMPARISONS, POSTHOC_BATCH4_COMPARISONS,
     POSTHOC_COMPARISONS, PooledComparison, PosthocComparison, Side, analyze_posthoc,
@@ -2465,7 +2466,8 @@ def test_runbook_step_18_commands_parse():
                 for line in _step_18_commands("$ python -m memcliff ")]
     assert commands == [
         "check --gpus 0,1 --run-id run_post5",
-        "gen-tasks --model-id gemma3-12b-q4km --scenarios S6,S8 --gpus 0,1",
+        "gen-tasks --model-id gemma3-12b-q4km --scenarios S6 --gpus 0,1",
+        "gen-tasks --model-id gemma3-12b-q4km --scenarios S8 --gpus 0,1",
         "gen-tasks --model-id llama31-8b-q4km --scenarios S8 --gpus 0,1",
         "run --phases 25,27 --gpus 0,1 --port 8090 --run-id run_post5",
         "run --phases 26 --gpus 2,3 --port 8091 --run-id run_post5",
@@ -2473,10 +2475,12 @@ def test_runbook_step_18_commands_parse():
         "analyze-posthoc"]
     p = [cli._parser().parse_args(shlex.split(c)) for c in commands]
     assert (p[0].command, p[0].gpus, p[0].run_id) == ("check", cli._gpu_list("0,1"), "run_post5")
-    # gen-tasks on the default task set: each model's batch-5 scenarios at every length; S6
-    # from the default log and line count (as run1), S8 from the pinned Sysmon CSV
+    # gen-tasks on the default task set: one scenario per command (the manifest is written
+    # only after a command's last scenario, so a failed S8 must not hold back Gemma's S6), at
+    # every length; S6 from the default log and line count (as run1), S8 from the pinned CSV
     phases = {ph.number: ph for ph in PHASES}
-    for args, combo, numbers in ((p[1], "C3", (25, 26)), (p[2], "C1", (27,))):
+    for args, combo, numbers in ((p[1], "C3", (25,)), (p[2], "C3", (26,)), (p[3], "C1", (27,))):
+        assert len(args.scenarios) == 1
         assert (args.command, args.model_id, args.gpus) == (
             "gen-tasks", COMBOS[combo].model.id, cli._gpu_list("0,1"))
         assert {phases[n].combo_id for n in numbers} == {combo}
@@ -2487,13 +2491,13 @@ def test_runbook_step_18_commands_parse():
             "data/logs/openssh.log", cli.DEFAULT_LOG_LINES, SYSMON_PATH)
     assert cli.DEFAULT_LOG_LINES == 20000
     # the runs: window A 25 then 27 on 0,1 / 8090; window B 26 on 2,3 / 8091; one run-id
-    for args, phases_, gpus, port in ((p[3], "25,27", "0,1", 8090), (p[4], "26", "2,3", 8091)):
+    for args, phases_, gpus, port in ((p[4], "25,27", "0,1", 8090), (p[5], "26", "2,3", 8091)):
         assert (args.command, args.phases, args.gpus, args.port, args.run_id, args.tasks_dir) == (
             "run", cli._phase_list(phases_), cli._gpu_list(gpus), port, "run_post5", "tasks")
-    assert sorted(p[3].phases + p[4].phases) == [25, 26, 27]
-    assert not set(p[3].phases + p[4].phases) & set(ROTATION_OFF_PHASES)
-    assert (p[5].command, p[5].run_id, p[5].tasks_dir) == ("bundle", "run_post5", "tasks")
-    assert (p[6].command, p[6].results_dir, p[6].out) == (
+    assert sorted(p[4].phases + p[5].phases) == [25, 26, 27]
+    assert not set(p[4].phases + p[5].phases) & set(ROTATION_OFF_PHASES)
+    assert (p[6].command, p[6].run_id, p[6].tasks_dir) == ("bundle", "run_post5", "tasks")
+    assert (p[7].command, p[7].results_dir, p[7].out) == (
         "analyze-posthoc", "results", "analysis/posthoc")
 
 
@@ -2524,6 +2528,29 @@ def test_runbook_step_18_text():
         assert needed in step, needed
     sha = step.index("$ sha256sum data/logs/openssh.log")
     assert "다르면 멈추고" in step[sha:step.index("$ python -m pytest -q")]
+    # the Sysmon fetch: "already complete" (the script's own line, pinned size and sha256) is a
+    # pass; if the host is unreachable, the home copy goes over scp and the fetch runs again
+    script = (ROOT / "scripts" / "fetch_data.sh").read_text(encoding="utf-8")
+    assert 'echo "sysmon: $dest is already complete ($SYSMON_BYTES bytes, sha256 $SYSMON_SHA256)"' \
+        in script
+    assert f'SYSMON_BYTES={SYSMON_BYTES}' in script and f'SYSMON_SHA256="{SYSMON_SHA256}"' in script
+    done = f"is already complete ({SYSMON_BYTES} bytes, sha256 {SYSMON_SHA256})"
+    assert step.count(done) == 2 and "이것도 통과다" in step
+    fetch = cmds.index("$ bash scripts/fetch_data.sh sysmon")
+    assert cmds[fetch + 1] == "$ mkdir -p data/sysmon"
+    assert cmds[fetch + 2] == "$ ls -l data/logs/openssh.log"
+    pre = step[:step.index("$ ls -l data/logs/openssh.log")]
+    assert [ln for ln in pre.splitlines() if ln.startswith("PS> ")] == [
+        r"PS> mkdir E:\memcliff-results\sysmon -Force",
+        r"PS> cd E:\memcliff-results\sysmon",
+        r"PS> Copy-Item \\wsl.localhost\Ubuntu\root\memory-cliff\data\sysmon\evtx_data.csv .",
+        "PS> scp evtx_data.csv cpsgpu:~/memory-cliff/data/sysmon/"]
+    assert SYSMON_PATH == "data/sysmon/evtx_data.csv"
+    assert "raw.githubusercontent.com" in step and "raw.githubusercontent.com" in script
+    # a failed gen-tasks: its error goes home, no blind retry, only the phases with task files
+    assert "`error:`로 끝나면 그 메시지를 집으로 보내고" in step and "무작정 다시 돌리지 않는다" in step
+    for needed in ("`--phases 25,27`", "`--phases 25`", "`--phases 27`", "창 B는 시작하지 않고"):
+        assert needed in step, needed
     # the task files hold GPL-3.0 data: never uploaded
     assert "저장소나 공개 페이지에 올리지 않는다" in step
     # gen-tasks only while no run starts or resumes, never without --scenarios; the server's
@@ -2629,6 +2656,50 @@ def test_runbook_step_18_n_predict_check_reads_the_records(tmp_path):
     # the step reads it so: phases 26 and 27 (S8) 160, phase 25 (S6) 64
     assert {p.split("/")[2]: v for p, v in got.items()} == {
         "phase25": 64, "phase26": 160, "phase27": 160}
+
+
+def test_runbook_step_18_early_s8_check_reads_window_b_records(tmp_path):
+    # window B's early tail reads the f16-f16 answer file its `run` command writes first
+    # (cli._phase_job, Job.answers_path; f16-f16 before q4_0-q4_0), whose records hold the
+    # fields the step names: "valid": true, "n_predict": 160, "output" (one record line each)
+    step = _runbook_step_18()
+    window_b = step.split("**창 B**", 1)[1].split("**두 창이 모두 끝나면", 1)[0]
+    tails = [ln for ln in window_b.splitlines() if ln.startswith("$ tail ")]
+    assert len(tails) == 1 and [c for c in _step_18_commands() if c.startswith("$ tail ")] == tails
+    assert window_b.index("$ python -m memcliff run --phases 26 ") < window_b.index(tails[0])
+    assert "10분쯤 뒤" in window_b and "창 B를 멈추지 않고 다른 셸에서" in window_b
+    for needed in ('`"valid": true`', '`"n_predict": 160`', '`"output"`', "64자리 16진수",
+                   "창 B를 멈추고"):
+        assert needed in window_b, needed
+    (args,) = _step_18_memcliff("run --phases 26 ")
+    (phase,) = [ph for ph in PHASES if ph.number in args.phases]
+    assert phase.scenarios == (Scenario.S8,) and phase.kvs[0].label == F16
+    path = cli._phase_job(args, phase).answers_path(phase.kvs[0])
+    hexes = ["ab" * 32, "cd" * 32, "ef" * 32]
+    tasks = [Task(task_key(MODEL["C3"], Scenario.S8, 2048, d, 0), MODEL["C3"], Scenario.S8,
+                  2048, d, 0, f"prompt {d}", 2048, h) for d, h in enumerate(hexes)]
+    bodies = iter({"content": h, "tokens_evaluated": 2048, "truncated": False} for h in hexes)
+
+    class Ok:
+        def __init__(self):
+            self.body = next(bodies)
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.body
+
+    run_condition("http://127.0.0.1:1", tasks, phase.combo_id, phase.kvs[0], tmp_path / path,
+                  post=lambda url, json=None, timeout=None: Ok(),
+                  stamp={"ctx": 131072, "repo_commit": "abc1234"})
+    out = subprocess.run(["bash", "-c", tails[0][2:]], cwd=tmp_path, capture_output=True,
+                         text=True, check=True).stdout
+    lines = out.splitlines()
+    assert len(lines) == 2
+    for line, h in zip(lines, hexes[1:]):
+        assert '"valid": true' in line and '"n_predict": 160' in line
+        assert json.loads(line)["output"] == h and re.fullmatch(r"[0-9a-f]{64}", h)
 
 
 # ---------------------------------------------------------------- command line
