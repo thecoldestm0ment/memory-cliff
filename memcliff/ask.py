@@ -4,7 +4,7 @@ docs/verifier_plan.md); --split asks again piece by piece.
 
 Request: the experiment's prompt (tasks.make_prompt: the chat template around the document,
 a blank line, the question and ANSWER_INSTRUCTION; trailing line breaks of the document are
-dropped) and payload (runner.build_payload: greedy, n_predict 64, n_probs 2, prompt cache
+dropped) and payload (runner.build_payload: greedy, n_predict 64 (S8 160), n_probs 2, prompt cache
 off), the response checked as runner.validate_response checks a trial (not truncated, prompt
 tokens within +-2). A prompt longer than the experiment's longest (MAX_PROMPT_TOKENS, 129,024)
 is refused: --split asks on pieces. --kind picks the scenario whose extraction grades the

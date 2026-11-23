@@ -929,6 +929,10 @@ def test_combo_kvs_and_dry_run_scenarios():
     assert {c: cli._dry_run_scenarios(COMBOS[c]) for c in COMBOS} == {
         "C1": (S1, S2, S3), "C2": (S1, S3), "C3": (S1, S2, S3),
         "C4": (S1, Scenario.S7), "C5": (S1, Scenario.S7), "C6": (S2, Scenario.S7)}
+    # placement-check's scenarios of C1-C3 stay S1-S3 of their models (batch 5's S6 and S8
+    # phases 25-27 add none), and batch 5 adds no phase or KV condition to their dry-run
+    assert {c: cli._check_scenarios(COMBOS[c]) for c in ("C1", "C2", "C3")} == {
+        "C1": (S1, S2, S3), "C2": (S1, S3), "C3": (S1, S2, S3)}
     # the dry-run lengths are lengths of C6's phases
     assert set(cli.DRY_RUN_LENGTHS) <= set(QWEN_LENGTHS)
 
@@ -1058,6 +1062,21 @@ def test_run_phase_numbers(monkeypatch, tmp_path, capsys):
         assert j.scenarios == (Scenario.S7H,)
         assert j.cells == cli._cells((Scenario.S7H,), LENGTHS, range(5), range(5))
         assert len(j.cells) == len(LENGTHS) * 5 * 5
+    # post-hoc batch 5: phase 25 (C3, S6), 26 (C3, S8), 27 (C1, S8), f16-f16 and q4_0-q4_0,
+    # run_post5, rotation on
+    seen.clear()
+    assert main(["run", "--phases", "25,26,27", "--run-id", "run_post5"]) == 0
+    assert [(c, kv) for c, kv, _, _ in seen] == [
+        ("C3", "f16-f16"), ("C3", "q4_0-q4_0"), ("C3", "f16-f16"), ("C3", "q4_0-q4_0"),
+        ("C1", "f16-f16"), ("C1", "q4_0-q4_0")]
+    assert [j.out_dir for _, _, _, j in seen[::2]] == [
+        Path("results") / "run_post5" / f"phase{n}" for n in (25, 26, 27)]
+    s6, s8 = Scenario.S6, Scenario.S8
+    for (_, _, _, j), sc in zip(seen, (s6, s6, s8, s8, s8, s8)):
+        assert j.scenarios == (sc,)
+        assert j.model_path.name == COMBOS[j.combo.id].model.gguf_file
+        assert j.cells == cli._cells((sc,), LENGTHS, range(5), range(5))
+        assert len(j.cells) == len(LENGTHS) * 5 * 5
     # and phase 23 on C6 (Qwen2.5-7B): 4 KV conditions x S2, S7 at 2K-16K only, run_post4;
     # phase 24: q4_0-q4_0 with rotation off, run_rot4
     seen.clear()
@@ -1089,7 +1108,8 @@ def test_run_cells_unchanged_but_for_phases_23_24(monkeypatch, tmp_path):
     assert {n: len(c) for n, c in cells.items()} == {
         1: 800, 2: 800, 3: 200, 4: 200, 5: 200, 6: 200, 7: 200, 8: 400, 9: 400,
         10: 200, 11: 200, 12: 200, 13: 800, 14: 200, 15: 200, 16: 200,
-        17: 400, 18: 400, 19: 200, 20: 200, 21: 200, 22: 200, 23: 200, 24: 200}
+        17: 400, 18: 400, 19: 200, 20: 200, 21: 200, 22: 200, 23: 200, 24: 200,
+        25: 200, 26: 200, 27: 200}
 
 
 def test_run_phase_header_names_the_lengths_of_a_short_phase(monkeypatch, tmp_path, capsys):
@@ -1109,7 +1129,7 @@ def test_posthoc_phase_refused_under_run1(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     seen = _capture_conditions(monkeypatch)
-    for n in (10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23):
+    for n in (10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27):
         assert main(["run", "--phase", str(n)]) == 2         # --run-id defaults to run1
         assert (f"error: phase {n} is a post-hoc phase (docs/posthoc_plan.md): run it under "
                 "its own --run-id, not run1") in capsys.readouterr().err
@@ -1846,12 +1866,15 @@ def test_gen_tasks_always_builds_s1(gen_env, monkeypatch):
     # S4 is in no phase since design 12-C: gen-tasks no longer builds it
     assert cli.MEMORY_LONG_SCENARIO == S1
     # (S7: post-hoc phases 15 on C1 and 16 on C3)
+    # (batch 5: S8 on C1, phase 27)
     assert cli._model_scenarios("llama31-8b-q4km") == (S1, S2, S3, S3C, Scenario.S6,
-                                                       Scenario.S7)
+                                                       Scenario.S7, Scenario.S8)
     assert cli._model_scenarios("llama31-8b-q8") == (S1, S3)
     # post-hoc batch 3: C4 and C5 (phases 17, 18) S1 and S7; the replication phases 19, 20
-    # add nothing to C3; batch 4: S7h on C3 and C5 (phases 21, 22)
-    assert cli._model_scenarios("gemma3-12b-q4km") == (S1, S2, S3, Scenario.S7, Scenario.S7H)
+    # add nothing to C3; batch 4: S7h on C3 and C5 (phases 21, 22); batch 5: S6 and S8 on C3
+    # (phases 25, 26)
+    assert cli._model_scenarios("gemma3-12b-q4km") == (S1, S2, S3, Scenario.S6, Scenario.S7,
+                                                       Scenario.S7H, Scenario.S8)
     assert cli._model_scenarios("gemma3-4b-q4km") == (S1, Scenario.S7)
     assert cli._model_scenarios("llama32-3b-q4km") == (S1, Scenario.S7, Scenario.S7H)
     # C6 (phases 23-24): S2 and S7 (the plan builds only these, --lengths up to 16384)

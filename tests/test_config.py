@@ -9,6 +9,7 @@ from memcliff.config import (
     DEPTHS,
     F16_Q4_KVS,
     LENGTHS,
+    N_PREDICT,
     PHASES,
     POSTHOC_BATCH12_PHASES,
     POSTHOC_PHASES,
@@ -24,16 +25,18 @@ from memcliff.config import (
     REPS,
     ROTATION_OFF_PHASES,
     ROTATION_OFF_VAR,
+    S8_N_PREDICT,
     SEED,
     Phase,
     Scenario,
     ctx_ladder,
     lengths_for_ctx,
+    n_predict_for,
     trial_key,
 )
 
 S1, S2, S3, S3C, S6 = Scenario.S1, Scenario.S2, Scenario.S3, Scenario.S3C, Scenario.S6
-S7, S7H = Scenario.S7, Scenario.S7H
+S7, S7H, S8 = Scenario.S7, Scenario.S7H, Scenario.S8
 
 
 def _rows():
@@ -76,6 +79,11 @@ def test_phases_follow_12d_priority():
         # with K only and V only (run_post4), q4_0-q4_0 with rotation off (run_rot4)
         (23, "C6", ["f16-f16", "q4_0-q4_0", "q4_0-f16", "f16-q4_0"], (S2, S7)),
         (24, "C6", ["q4_0-q4_0"], (S2, S7)),
+        # post-hoc batch 5 (docs/posthoc_plan.md, 5차 사후 탐색, run_post5, rotation on): the
+        # real OpenSSH log S6 on Gemma 12B, the real Sysmon log S8 on Gemma 12B and Llama 8B
+        (25, "C3", ["f16-f16", "q4_0-q4_0"], (S6,)),
+        (26, "C3", ["f16-f16", "q4_0-q4_0"], (S8,)),
+        (27, "C1", ["f16-f16", "q4_0-q4_0"], (S8,)),
     ]
     # 12-D does not run: S4 (12-C), 8-bit KV of C2 and C3, S1/S2 of C2
     assert all(Scenario.S4 not in p.scenarios for p in PHASES)
@@ -90,6 +98,11 @@ def test_phases_follow_12d_priority():
     assert all(not {S7, S7H} & set(p.scenarios) for p in PHASES
                if p.number in REGISTERED_PHASES)
     assert Scenario.S7H.value == "S7h"
+    # S8 (real Sysmon log hash) is batch 5 only: 26 on C3, 27 on C1; S6 on Gemma 12B: 25
+    assert [p.number for p in PHASES if S8 in p.scenarios] == [26, 27]
+    assert [p.number for p in PHASES if S6 in p.scenarios] == [5, 25]
+    for n in (25, 26, 27):
+        assert n in POSTHOC_PHASES and n not in ROTATION_OFF_PHASES
     # C4 and C5 have post-hoc phases only (batch 3, and C5's S7h of batch 4), with the KV
     # conditions of phase 1
     for combo, numbers in (("C4", [17]), ("C5", [18, 22])):
@@ -152,11 +165,16 @@ def test_trial_counts():
     assert sum(trials(p) for p in PHASES if p.number in CORE_PHASES) == 2800
     assert sum(trials(p) for p in registered) == 5800
     assert [trials(p) for p in posthoc] == [200, 400, 400, 800, 200, 400, 400,
-                                            800, 800, 400, 400, 400, 400, 800, 200]
+                                            800, 800, 400, 400, 400, 400, 800, 200,
+                                            400, 400, 400]
     assert sum(trials(p) for p in posthoc if p.number in POSTHOC_BATCH12_PHASES) == 2800
     assert {p.number: trials(p) for p in posthoc if p.number not in POSTHOC_BATCH12_PHASES} == {
-        17: 800, 18: 800, 19: 400, 20: 400, 21: 400, 22: 400, 23: 800, 24: 200}
-    assert sum(trials(p) for p in posthoc) == 7000
+        17: 800, 18: 800, 19: 400, 20: 400, 21: 400, 22: 400, 23: 800, 24: 200,
+        25: 400, 26: 400, 27: 400}
+    assert sum(trials(p) for p in posthoc) == 8200
+    # batch 5: 8 lengths x 5 depths x 5 reps = 200 tasks of one scenario, under 2 KV conditions
+    assert {p.number: (len(p.kvs), trials(p) // len(p.kvs) // len(p.scenarios))
+            for p in posthoc if p.number >= 25} == {25: (2, 200), 26: (2, 200), 27: (2, 200)}
     # S7 and S7h: 8 lengths x 5 depths x 5 reps = 200 tasks per model, under 2 KV conditions
     # (17, 18: and as many S1 tasks); C6 (23, 24): 4 lengths x 5 x 5 = 100 S7 tasks and as
     # many S2 tasks, 200 per KV condition
@@ -167,10 +185,12 @@ def test_trial_counts():
 
 def test_registered_and_posthoc_phases_split_the_table():
     numbers = [p.number for p in PHASES]
-    assert REGISTERED_PHASES == tuple(range(1, 10)) and POSTHOC_PHASES == tuple(range(10, 25))
-    # batches 1-2 (the verifier's test data) apart from batch 3 (17-20) and batch 4 (21-24)
+    assert REGISTERED_PHASES == tuple(range(1, 10)) and POSTHOC_PHASES == tuple(range(10, 28))
+    # batches 1-2 (the verifier's test data) apart from batch 3 (17-20), batch 4 (21-24) and
+    # batch 5 (25-27)
     assert POSTHOC_BATCH12_PHASES == tuple(range(10, 17))
-    assert POSTHOC_PHASES == POSTHOC_BATCH12_PHASES + (17, 18, 19, 20, 21, 22, 23, 24)
+    assert POSTHOC_PHASES == POSTHOC_BATCH12_PHASES + (17, 18, 19, 20, 21, 22, 23, 24,
+                                                       25, 26, 27)
     assert not set(REGISTERED_PHASES) & set(POSTHOC_PHASES)
     assert sorted(REGISTERED_PHASES + POSTHOC_PHASES) == sorted(numbers)
     # rotation off: 13, 14 (post-hoc 3, run_rot) and 24 (batch 4, run_rot4)
@@ -223,6 +243,18 @@ def test_combos():
 def test_grid_constants():
     assert LENGTHS == (2048, 4096, 8192, 16384, 32768, 65536, 98304, 129024)
     assert DEPTHS == (0.0, 0.25, 0.5, 0.75, 1.0) and REPS == 5 and CTX_SIZE == 131072
+
+
+def test_n_predict_per_scenario():
+    # docs/posthoc_plan.md (5차, 답 길이): S8 alone gets 160 tokens for its 64-digit SHA256;
+    # every other scenario (S6 of phase 25 included) keeps N_PREDICT 64
+    assert (N_PREDICT, S8_N_PREDICT) == (64, 160)
+    assert {sc: n_predict_for(sc) for sc in Scenario} == {
+        sc: (160 if sc == S8 else 64) for sc in Scenario}
+    assert n_predict_for("S8") == 160 and n_predict_for("S6") == n_predict_for("S7h") == 64
+    # the longest prompt plus the S8 answer fits the server ctx
+    assert max(LENGTHS) + S8_N_PREDICT < CTX_SIZE
+    assert S8_N_PREDICT <= CTX_HEADROOM
 
 
 def test_trial_key_is_stable():

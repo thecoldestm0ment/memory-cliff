@@ -11,9 +11,10 @@ Commands, in the order docs/runbook.md uses them:
   gen-tasks     tasks/<model_id>/<scenario>.jsonl + manifest.json (file -> sha256, and
                 "generator": tasks.TASKS_GENERATOR), built with the model's own tokenizer
                 through a short-lived llama-server: the scenarios of the model's phases and
-                S1, the memory curve's long request (C1: S1 S2 S3 S3c S6 S7, C2: S1 S3, C3:
-                S1 S2 S3 S7 S7h, C4: S1 S7, C5: S1 S7 S7h, C6: S1 S2 S7; S7 for post-hoc
-                phases 15-18 and 23-24, S7h for 21-22; existing files are kept, so
+                S1, the memory curve's long request (C1: S1 S2 S3 S3c S6 S7 S8, C2: S1 S3,
+                C3: S1 S2 S3 S6 S7 S7h S8, C4: S1 S7, C5: S1 S7 S7h, C6: S1 S2 S7; S7 for
+                post-hoc phases 15-18 and 23-24, S7h for 21-22, C3's S6 for 25, S8 for 26-27
+                (S6 needs --logs, S8 --sysmon); existing files are kept, so
                 --scenarios S7 adds S7.jsonl and its manifest entry only, --scenarios S7h
                 likewise S7h.jsonl). C6's phases 23-24 need only S2 and S7 at --lengths
                 2048,4096,8192,16384 (docs/posthoc_plan.md, 4차 사후 탐색). --scenarios
@@ -43,7 +44,7 @@ Commands, in the order docs/runbook.md uses them:
                 --phase N, a phase with every trial recorded skipped as "already complete",
                 one that ends not ok or cannot start followed by the next (Ctrl-C / SIGTERM
                 stop the list), one summary line per phase at the end. Refuses unless
-                docs/preregistration.md is committed and unchanged. Post-hoc phases 10-24
+                docs/preregistration.md is committed and unchanged. Post-hoc phases 10-27
                 (docs/posthoc_plan.md) never run under run1; 13, 14 and 24 need
                 LLAMA_ATTN_ROT_DISABLE=1, every other phase needs it unset (or 0); 12, 19
                 and 20 run only on their replication task set (config.REPLICATION_SETS:
@@ -2600,7 +2601,7 @@ def _parser() -> argparse.ArgumentParser:
     which = r.add_mutually_exclusive_group(required=True)
     which.add_argument("--phase", type=int, choices=[ph.number for ph in PHASES],
                        help="one phase of config.PHASES (design 12-D: 1-3 core, 4-9 "
-                            "optional tiers; 10-24 post-hoc, docs/posthoc_plan.md)")
+                            "optional tiers; 10-27 post-hoc, docs/posthoc_plan.md)")
     which.add_argument("--phases", type=_phase_list, default=None, metavar="LIST",
                        help="phases in the order to run them, comma-separated, e.g. 2,3: each "
                             "runs as with --phase N; a phase already complete is skipped, one "

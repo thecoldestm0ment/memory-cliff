@@ -66,6 +66,53 @@ def test_payload_full_shape():
                                    "cache_prompt": False, "stream": False}
 
 
+def _scenario_task(scenario: Scenario) -> Task:
+    return Task(key=f"m|{scenario.value}|2048|0|0", model_id="m", scenario=scenario,
+                length=2048, depth_idx=0, rep=0, prompt=f"prompt {scenario.value}",
+                prompt_tokens=55, answer="4417")
+
+
+def test_payload_n_predict_per_scenario():
+    # docs/posthoc_plan.md (5차, 답 길이): S8 160, every other scenario 64 as before
+    for sc in Scenario:
+        want = 160 if sc == Scenario.S8 else 64
+        assert build_payload(_scenario_task(sc))["n_predict"] == want, sc
+    p = build_payload(_scenario_task(Scenario.S8))
+    assert p == {**build_payload(TASK), "prompt": p["prompt"], "n_predict": 160}
+
+
+def test_record_holds_the_request_n_predict(tmp_path):
+    out = tmp_path / "a.jsonl"
+    tasks = [_scenario_task(Scenario.S3), _scenario_task(Scenario.S8)]
+    run_condition("http://x", tasks, "C1", KV, out, post=lambda url, json=None, timeout=None:
+                  FakeResponse(_real()))
+    assert [(r["scenario"], r["n_predict"]) for r in _lines(out)] == [("S3", 64), ("S8", 160)]
+    # also on a request failure (no response): the cap the request asked for
+    run_condition("http://x", [_scenario_task(Scenario.S6)], "C1", KV, out,
+                  post=lambda url, json=None, timeout=None: FakeResponse({}, status=500))
+    assert _lines(out)[-1]["n_predict"] == 64 and _lines(out)[-1]["failure"] == "request"
+    # a stamp may not replace it
+    with pytest.raises(ValueError, match="n_predict"):
+        run_condition("http://x", tasks, "C1", KV, tmp_path / "b.jsonl", post=fake_post,
+                      stamp={"n_predict": 1})
+
+
+def test_resume_from_records_without_n_predict(tmp_path):
+    # records written before batch 5 have no n_predict key: they are read as before, their
+    # trials count as done, and only the missing trials run (with the key)
+    out = tmp_path / "a.jsonl"
+    run_condition("http://x", [T1], "C1", KV, out, post=fake_post)
+    old = _lines(out)[0]
+    del old["n_predict"]
+    out.write_text(json.dumps(old) + "\n")
+    assert completed_keys(out) == {old["trial"]}
+    s = run_condition("http://x", [T1, T2], "C1", KV, out, post=fake_post)
+    assert (s.done, s.skipped) == (1, 1)
+    recs = _lines(out)
+    assert "n_predict" not in recs[0] and recs[0] == old
+    assert recs[1]["rep"] == 2 and recs[1]["n_predict"] == 64
+
+
 def test_truncated_response_is_rejected():
     with pytest.raises(InvalidResponse):
         validate_response({"truncated": True, "tokens_evaluated": TASK.prompt_tokens}, TASK)

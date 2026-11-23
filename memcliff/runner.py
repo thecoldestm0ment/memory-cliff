@@ -2,7 +2,9 @@
 
 One request at a time, greedy decoding, prompt cache off (design 6-3); each trial is
 one JSON line in the output file, flushed and fsynced right away, so an interrupted
-run resumes by skipping the trials already recorded.
+run resumes by skipping the trials already recorded. Each record holds `n_predict`, the
+generation cap of its request (config.n_predict_for: 64, S8 160); records written before
+that key existed (post-hoc batches 1-4) lack it and are read and resumed as before.
 
 Response shape at the pinned tag (b12342, see tests/fixtures/completion_response.json):
 `content`, `truncated`, `tokens_evaluated`, `timings.{prompt,predicted}_per_second`,
@@ -30,7 +32,7 @@ from typing import Callable
 
 import requests
 
-from memcliff.config import N_PREDICT, N_PROBS, SEED, KVSpec, trial_key
+from memcliff.config import N_PROBS, SEED, KVSpec, n_predict_for, trial_key
 from memcliff.server import LOCAL_HTTP
 from memcliff.tasks import Task
 
@@ -77,12 +79,13 @@ class AnswerRecord:
     failure: str | None  # None, FAILURE_INVALID or FAILURE_REQUEST
     error: str | None
     ts: str
+    n_predict: int   # the request's generation cap (build_payload)
 
 
 def build_payload(task: Task) -> dict:
     return {
         "prompt": task.prompt,
-        "n_predict": N_PREDICT,
+        "n_predict": n_predict_for(task.scenario),
         "temperature": 0.0,
         "top_k": 1,
         "seed": SEED,
@@ -197,6 +200,7 @@ def _record(task: Task, combo_id: str, kv: KVSpec, resp: dict | None,
         failure=failure,
         error=error,
         ts=_now(),
+        n_predict=n_predict_for(task.scenario),
     )
 
 

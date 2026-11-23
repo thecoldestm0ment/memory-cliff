@@ -63,8 +63,11 @@ class Phase:
     lengths: tuple[int, ...] = LENGTHS   # document lengths of its grid (23, 24: QWEN_LENGTHS)
 
 
-# Generation
+# Generation: the cap on generated tokens of a request (runner.build_payload), N_PREDICT for
+# every scenario but S8, whose 64-digit SHA256 answer may need more (docs/posthoc_plan.md, 5차
+# 사후 탐색: 답 길이); each record holds the cap of its request
 N_PREDICT = 64
+S8_N_PREDICT = 160
 N_PROBS = 2
 SEED = 20261208
 
@@ -137,13 +140,19 @@ PHASES: tuple[Phase, ...] = (
           QWEN_LENGTHS),                               # batch 4, run_post4
     Phase(24, "C6", Q4_KVS, (Scenario.S2, Scenario.S7),
           QWEN_LENGTHS),                               # batch 4, run_rot4 (rotation off)
+    # Post-hoc batch 5 (docs/posthoc_plan.md, 5차 사후 탐색), rotation on: the real OpenSSH log
+    # (S6) on Gemma 12B, the real Sysmon log hash (S8) on Gemma 12B and Llama 8B
+    Phase(25, "C3", F16_Q4_KVS, (Scenario.S6,)),       # batch 5, run_post5
+    Phase(26, "C3", F16_Q4_KVS, (Scenario.S8,)),       # batch 5, run_post5
+    Phase(27, "C1", F16_Q4_KVS, (Scenario.S8,)),       # batch 5, run_post5
 )
 CORE_PHASES: tuple[int, ...] = (1, 2, 3)
 REGISTERED_PHASES: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9)
 # post-hoc batches 1-2 (run_post, run_rot, run_rep2): the verifier's test data
 # (verify.PLANNED_JOBS, docs/verifier_plan.md) comes from these only
 POSTHOC_BATCH12_PHASES: tuple[int, ...] = (10, 11, 12, 13, 14, 15, 16)
-POSTHOC_PHASES: tuple[int, ...] = POSTHOC_BATCH12_PHASES + (17, 18, 19, 20, 21, 22, 23, 24)
+POSTHOC_PHASES: tuple[int, ...] = POSTHOC_BATCH12_PHASES + (17, 18, 19, 20, 21, 22, 23, 24,
+                                                          25, 26, 27)
 # rotation off (ROTATION_OFF_VAR=1): post-hoc 3 (13, 14, run_rot) and batch 4's 24 (run_rot4)
 ROTATION_OFF_PHASES: tuple[int, ...] = (13, 14, 24)
 REGISTERED_RUN_ID = "run1"
@@ -169,6 +178,11 @@ REPLICATION_TASKS_DIR = "tasks_rep2"
 def trial_key(combo_id: str, kv_label: str, scenario: Scenario, length: int,
               depth_idx: int, rep: int) -> str:
     return f"{combo_id}|{kv_label}|{Scenario(scenario).value}|{length}|{depth_idx}|{rep}"
+
+
+def n_predict_for(scenario: Scenario | str) -> int:
+    """The generation cap of a request of `scenario`: S8_N_PREDICT for S8, else N_PREDICT."""
+    return S8_N_PREDICT if Scenario(scenario) == Scenario.S8 else N_PREDICT
 
 
 def ctx_ladder() -> tuple[int, ...]:
