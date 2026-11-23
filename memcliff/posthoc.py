@@ -78,6 +78,22 @@ the outputs of batches 1-3 unchanged: summary.json "batch4" (after every key of 
 comparisons_batch4.csv (with the lengths each comparison pairs over) and
 success_by_length_batch4.csv. Its runs get no memory curve (the plan has none).
 
+Batch 5 (docs/posthoc_plan.md, "5차 사후 탐색 (2026-11-23)"): POSTHOC_BATCH5_COMPARISONS, a
+Holm family of its own (its 3 primary comparisons, under the rules above), each a comparison as
+in batches 1-2 over every length, all of run_post5 (rotation on): S6 (the real OpenSSH log) of
+Gemma 3 12B (C3, phase25) and S8 (the SHA256 of a real process record in a real Sysmon log) of
+Gemma 3 12B (phase26) and Llama 3.1 8B (C1, phase27). n_matched_distractor counts S8's
+distractors (the document's other SHA256 values). Written apart, the outputs of batches 1-4
+unchanged: summary.json "batch5" (after every key of batches 1-4), comparisons_batch5.csv
+(with the lengths), success_by_length_batch5.csv, and two descriptive tables (its 읽기 규칙 1
+and 3, no test): errors_by_length_batch5.csv, the valid trials of each S8 side per length by
+sysmon.s8_error_kind (from the prompt, answer and distractors of its task in the task folder's
+<model>/S8.jsonl and the trial's output; an S8 side not read, or whose task file or tasks are
+missing, gives no rows and is listed in "errors_problems"), and reference_by_length_batch5.csv,
+the success per length of BATCH5_REFERENCE_SIDES (the synthetic hash tasks S3 and S7h and
+Llama 8B's S6 of run1, set beside batch 5; a side not read is left out, its status in
+"reference"). The answer checks are not applied to batch 5 (its 읽기 규칙 4); no memory curve.
+
 memory_curves: the memory curves of the post-hoc runs (results/<run-id>/memory/<combo>.jsonl,
 e.g. run_post3 C4 and C5), their points chosen by analysis.load_memory_points' rule
 (kv_mismatch conditions left out), fitted by the registered analysis's functions (fit_line,
@@ -88,6 +104,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -103,14 +120,17 @@ from memcliff.analysis import (
     sign_flip_p, slot_bootstrap_ci, success_table,
 )
 from memcliff.config import (
-    COMBOS, DEFAULT_TASKS_DIR, DEPTHS, GPU_SIZES_GIB, LENGTHS, PHASES, QWEN_LENGTHS,
+    COMBOS, DEFAULT_TASKS_DIR, DEPTHS, GPU_SIZES_GIB, LENGTHS, N_PREDICT, PHASES, QWEN_LENGTHS,
     REGISTERED_RUN_ID, REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS,
-    REPLICATION_TASKS_DIR, REPS, RESERVE_GIB, ROTATION_OFF_VAR, SEED,
+    REPLICATION_TASKS_DIR, REPS, RESERVE_GIB, ROTATION_OFF_VAR, S8_N_PREDICT, SEED,
 )
+from memcliff.sysmon import S8_ERROR_KINDS, s8_error_kind
+from memcliff.tasks import Task, read_tasks
 
 PLAN = "docs/posthoc_plan.md"
 BATCH3_PLAN = f"{PLAN}, 3차 사후 탐색 (2026-11-21)"
 BATCH4_PLAN = f"{PLAN}, 4차 사후 탐색 (2026-11-23)"
+BATCH5_PLAN = f"{PLAN}, 5차 사후 탐색 (2026-11-23)"
 PRIMARY, SECONDARY = "primary", "secondary"
 ROTATION_ON, ROTATION_OFF = "on", "off"
 OK, NOT_RUN, ERROR = "ok", "not run", "error"
@@ -132,8 +152,11 @@ COMPARISON_COLS = ("id", "family", "status", "detail", "cond_a", "cond_b", "rota
                    *TEST_FIELDS, "holm_p")
 LENGTH_COLS = ("run_id", "job", "combo", "kv", "scenario", "length", "k", "n", "rate",
                "n_matched_distractor")
-# scenarios with distractor values (scoring.matched_distractor); counted as 0 elsewhere
-DISTRACTOR_SCENARIOS = ("S4", "S7", "S7h")
+# scenarios with distractor values (scoring.matched_distractor); counted as 0 elsewhere. S8
+# (batch 5) has sides in batch 5 only, so no count of batches 1-4 changes with it
+DISTRACTOR_SCENARIOS = ("S4", "S7", "S7h", "S8")
+# the distractor scenarios as batch 4's method text names them (before S8)
+BATCH4_DISTRACTOR_SCENARIOS = ("S4", "S7", "S7h")
 # columns of the two sides' trials that run_comparison reads
 PAIR_COLS = ("run_id", "job", *TRIAL_COLS, "correct", "ctx", "reduced_ctx")
 # comparisons_batch3.csv: the batch 1-2 columns, then the task sets a comparison reads
@@ -149,6 +172,15 @@ BATCH3_TABLES = {"comparisons": "comparisons_batch3.csv",
 BATCH4_COMPARISON_COLS = (*COMPARISON_COLS, "lengths")
 BATCH4_TABLES = {"comparisons": "comparisons_batch4.csv",
                  "success_by_length": "success_by_length_batch4.csv"}
+# batch 5: comparisons_batch5.csv has the columns of comparisons_batch4.csv; its two
+# descriptive tables: S8 answers by kind per length, the reference sides' success per length
+# (LENGTH_COLS)
+BATCH5_TABLES = {"comparisons": "comparisons_batch5.csv",
+                 "success_by_length": "success_by_length_batch5.csv",
+                 "errors_by_length": "errors_by_length_batch5.csv",
+                 "reference_by_length": "reference_by_length_batch5.csv"}
+ERROR_COLS = ("run_id", "job", "combo", "kv", "scenario", "length", "n_valid", *S8_ERROR_KINDS)
+S8_SCENARIO = "S8"
 
 
 @dataclass(frozen=True)
@@ -403,6 +435,44 @@ POSTHOC_BATCH4_COMPARISONS: tuple[PosthocComparison, ...] = (
                       f"{_QWEN}: K only q4_0-f16 vs V only f16-q4_0"),
 )
 
+# batch 5: run_post5, rotation on (phases 25-27, every length)
+POST5_RUN_ID = "run_post5"
+S6 = ("S6",)
+S8 = (S8_SCENARIO,)
+
+
+def _post5_pair(phase: int, combo: str, scenarios: tuple[str, ...]) -> tuple[Side, Side]:
+    """q4_0-q4_0 and f16-f16 of a phase of run_post5 (over its lengths: every length)."""
+    lengths = _PHASE_LENGTHS[phase]
+    return (_side(POST5_RUN_ID, phase, combo, "q4_0-q4_0", scenarios, lengths=lengths),
+            _side(POST5_RUN_ID, phase, combo, "f16-f16", scenarios, lengths=lengths))
+
+
+_S8 = "S8 (real Sysmon log, the SHA256 of a real process record)"
+
+# docs/posthoc_plan.md, "5차 사후 탐색 (2026-11-23)", "비교 목록": the 3 comparisons, in its
+# order; a Holm family of their own (all primary)
+POSTHOC_BATCH5_COMPARISONS: tuple[PosthocComparison, ...] = (
+    PosthocComparison("gemma_q4_vs_f16_S6", PRIMARY, *_post5_pair(25, "C3", S6),
+                      "Gemma 3 12B (C3) S6 (real OpenSSH log): q4_0-q4_0 vs f16-f16"),
+    PosthocComparison("gemma_q4_vs_f16_S8", PRIMARY, *_post5_pair(26, "C3", S8),
+                      f"Gemma 3 12B (C3) {_S8}: q4_0-q4_0 vs f16-f16"),
+    PosthocComparison("llama8b_q4_vs_f16_S8", PRIMARY, *_post5_pair(27, "C1", S8),
+                      f"Llama 3.1 8B (C1) {_S8}: q4_0-q4_0 vs f16-f16"),
+)
+
+# 5차 읽기 규칙 1 and 3: set beside batch 5 by length, described only (no test; documents and
+# values differ): the synthetic hash tasks of the same models, S3 (one 32-hex value in an
+# essay: Llama 8B run1 phase 1, Gemma 12B run1 phase 4) and Gemma's S7h (run_post4 phase 21),
+# both f16-f16; and Llama 8B's S6 (run1 phase 5), both KV conditions
+BATCH5_REFERENCE_SIDES: tuple[Side, ...] = (
+    _side(REGISTERED_RUN_ID, 1, "C1", "f16-f16", ("S3",)),
+    _side(REGISTERED_RUN_ID, 4, "C3", "f16-f16", ("S3",)),
+    _side(POST4_RUN_ID, 21, "C3", "f16-f16", S7H),
+    _side(REGISTERED_RUN_ID, 5, "C1", "f16-f16", S6),
+    _side(REGISTERED_RUN_ID, 5, "C1", "q4_0-q4_0", S6),
+)
+
 
 # ---------------------------------------------------------------- rotation
 def _atoi(text: str) -> int:
@@ -457,6 +527,7 @@ class _Reader:
         self._runs: dict[tuple[str, str], Loaded | str] = {}
         self._sides: dict[Side, _SideData] = {}
         self._manifests: dict[Path, dict | None] = {}
+        self._task_files: dict[Path, dict[str, Task] | str] = {}
 
     def _run(self, run_id: str, tasks_dir: str) -> Loaded:
         key = (run_id, tasks_dir)
@@ -487,6 +558,22 @@ class _Reader:
                     raise AnalysisError(f"{path} is not a task manifest (a JSON object)")
                 self._manifests[path] = manifest
         return self._manifests[path]
+
+    def tasks(self, path: Path) -> dict[str, Task]:
+        """task key -> Task of the task file at `path` (tasks.read_tasks), read once;
+        AnalysisError if it is not there or cannot be read."""
+        if path not in self._task_files:
+            if not path.is_file():
+                self._task_files[path] = f"{path} not found"
+            else:
+                try:
+                    self._task_files[path] = {t.key: t for t in read_tasks(path)}
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    self._task_files[path] = f"{path} cannot be read: {e}"
+        got = self._task_files[path]
+        if isinstance(got, str):
+            raise AnalysisError(got)
+        return got
 
     def side(self, side: Side) -> _SideData:
         if side not in self._sides:
@@ -788,7 +875,8 @@ def _compare_batch3(reader: _Reader, cmp: PosthocComparison | PooledComparison) 
 
 
 def _compare_batch4(reader: _Reader, cmp: PosthocComparison) -> dict:
-    """A batch-4 row: a comparison's (_compare), with the lengths its sides pair over."""
+    """A batch-4 (and batch-5) row: a comparison's (_compare), with the lengths its sides pair
+    over."""
     return {**_compare(reader, cmp), "lengths": list(cmp.a.lengths)}
 
 
@@ -956,6 +1044,60 @@ def _length_table(reader: _Reader, sides: Sequence[Side]) -> pd.DataFrame:
                              kind="stable").reset_index(drop=True)
 
 
+def _error_table(reader: _Reader, sides: Sequence[Side]) -> tuple[pd.DataFrame, list[dict]]:
+    """(errors_by_length_batch5.csv, errors_problems): per S8 side read without problem and
+    per length, its valid S8 trials (n_valid) counted by sysmon.s8_error_kind (each kind of
+    S8_ERROR_KINDS a column; they sum to n_valid), from the prompt, answer and distractors of
+    the trial's task in <base_dir>/<tasks_dir>/<model>/S8.jsonl and its output. An S8 side
+    not "ok", or without a valid trial, or whose task file is missing or unreadable, or lacks a
+    task of its valid trials, gives no rows; errors_problems lists it with its status and why
+    (the side's detail when not "ok")."""
+    rows, problems = [], []
+    for side in dict.fromkeys(s for s in sides if S8_SCENARIO in s.scenarios):
+        data = reader.side(side)
+        where = {"run_id": side.run_id, "job": side.job, "combo": side.combo, "kv": side.kv,
+                 "scenario": S8_SCENARIO}
+        problem = data.detail
+        if data.status == OK:
+            df = data.df[data.df["scenario"] == S8_SCENARIO]
+            path = (reader.base_dir / side.tasks_dir / COMBOS[side.combo].model.id
+                    / f"{S8_SCENARIO}.jsonl")
+            if df.empty:
+                problem = "no valid trial"
+            else:
+                try:
+                    tasks = reader.tasks(path)
+                except AnalysisError as e:
+                    problem = str(e)
+                else:
+                    missing = [k for k in dict.fromkeys(df["task_key"]) if k not in tasks]
+                    if missing:
+                        problem = (f"{len(missing)} task keys of its valid trials are not in "
+                                   f"{path} (first: {missing[0]})")
+        if data.status != OK or problem:
+            problems.append({**where, "status": data.status, "problem": problem})
+            continue
+        kinds = [s8_error_kind(tasks[k].prompt, tasks[k].answer, tasks[k].distractors,
+                               out if isinstance(out, str) else "")
+                 for k, out in zip(df["task_key"], df["output"])]
+        for n, group in pd.Series(kinds, index=df.index).groupby(df["length"], sort=True):
+            count = Counter(group)
+            rows.append({**where, "length": int(n), "n_valid": len(group),
+                         **{k: count.get(k, 0) for k in S8_ERROR_KINDS}})
+    table = pd.DataFrame(rows, columns=list(ERROR_COLS))
+    table = table.sort_values(["run_id", "job", "combo", "kv", "scenario", "length"],
+                              kind="stable").reset_index(drop=True)
+    return table, problems
+
+
+def _reference_info(reader: _Reader, sides: Sequence[Side]) -> list[dict]:
+    """Each reference side as summary.json "reference" lists it: where, what, its status
+    (and detail when not "ok")."""
+    return [{"run_id": s.run_id, "phase": int(s.job[len("phase"):]), "combo": s.combo,
+             "kv": s.kv, "scenario": "+".join(s.scenarios), "status": reader.side(s).status,
+             "detail": reader.side(s).detail} for s in sides]
+
+
 def _csv_rows(rows: Sequence[dict], cols: Sequence[str] = COMPARISON_COLS) -> pd.DataFrame:
     """One line per comparison. A pooled comparison's side (_pooled_side) gives its summed
     counts and its rotation, per task set joined by "/" ("-": not read) where the parts
@@ -1072,7 +1214,7 @@ def _batch4_method() -> dict:
         "n_matched_distractor": "valid trials of a side's condition (side_a, side_b; per length "
                                 "in success_by_length_batch4.csv) whose wrong answer is a "
                                 "distractor value of its task ("
-                                + ", ".join(DISTRACTOR_SCENARIOS) + "; S7h: one of its 7 "
+                                + ", ".join(BATCH4_DISTRACTOR_SCENARIOS) + "; S7h: one of its 7 "
                                 "distractor hashes, S7: one of its 7 distractor numbers; 0 for "
                                 "other scenarios); descriptive, not tested",
         "verifier": "the answer checks of docs/verifier_plan.md (memcliff/verify.py: "
@@ -1081,18 +1223,69 @@ def _batch4_method() -> dict:
     }
 
 
+def _batch5_method() -> dict:
+    phases = sorted({int(s.job[len("phase"):]) for c in POSTHOC_BATCH5_COMPARISONS
+                     for s in (c.a, c.b)})
+    return {
+        "family": "a Holm family of its own (holm), apart from batches 1-2, 3 and 4",
+        "comparisons": "as batch 1-2 (method): the same pairs, data rules, checks (rotation, "
+                       "kv_mismatch, task set, llama-server, build and model, task files), "
+                       "sign-flip test over the 25 slots (depth_idx, rep) and slot bootstrap",
+        "lengths": f"every comparison pairs over the lengths of its phase ({POST5_RUN_ID} phases "
+                   f"{', '.join(map(str, phases))}: all {len(LENGTHS)} of config.LENGTHS); "
+                   "n_expected (so interim) counts those: 200 pairs per comparison",
+        "rotation": f"{POST5_RUN_ID} needs rotation on, read from job_meta.json as in batch 1-2 "
+                    "(method)",
+        "holm": "over every primary comparison of batch 5 (holm.ids, n_tests of them); one "
+                "whose status is not ok counts as p = 1 (holm.ids_p_one) and has no holm_p, so "
+                "the family never shrinks",
+        "interim": "true while a primary comparison of batch 5 is not ok or has fewer pairs "
+                   "than the design (n_pairs < n_expected): interim_reasons",
+        "n_predict": f"S8 requests were capped at {S8_N_PREDICT} generated tokens "
+                     f"(config.S8_N_PREDICT), S6 at {N_PREDICT} as every other scenario (each "
+                     "answer record's n_predict)",
+        "n_matched_distractor": "valid trials of a side's condition (side_a, side_b; per length "
+                                "in success_by_length_batch5.csv) whose wrong answer is a "
+                                "distractor value of its task (S8: the SHA256 of another line "
+                                "of its document; 0 for S6); descriptive, not tested",
+        "errors_by_length": f"{BATCH5_TABLES['errors_by_length']}: per S8 side read without "
+                            "problem (status ok) and length, its valid trials (n_valid) by "
+                            "sysmon.s8_error_kind, the first that fits of "
+                            f"{', '.join(S8_ERROR_KINDS)} (they sum to n_valid), from the "
+                            "prompt, answer and distractors of the trial's task in "
+                            "<task folder>/<model>/S8.jsonl and its output; descriptive, not "
+                            "tested (읽기 규칙 1)",
+        "errors_problems": "the S8 sides that give no rows of "
+                           f"{BATCH5_TABLES['errors_by_length']}: status not ok (problem: the "
+                           "side's detail), or no valid trial, or its task file missing or "
+                           "unreadable, or a task of its valid trials not in it",
+        "reference": f"{BATCH5_TABLES['reference_by_length']}: the success per length (as "
+                     f"{BATCH5_TABLES['success_by_length']}) of "
+                     + "; ".join(s.label for s in BATCH5_REFERENCE_SIDES)
+                     + " (읽기 규칙 1 and 3: the synthetic hash tasks of the same models and "
+                       "Llama 3.1 8B's S6, set beside batch 5 by length); described, not "
+                       "tested (other documents and values); a side whose status is not ok is "
+                       "left out, each side's status (and detail) in reference",
+        "verifier": "the answer checks of docs/verifier_plan.md (memcliff/verify.py: "
+                    "analyze-verify, ask) are not applied to batch 5 (its 읽기 규칙 4)",
+    }
+
+
 def analyze_posthoc(results_dir: Path, out_dir: Path,
                     comparisons: Sequence[PosthocComparison] = POSTHOC_COMPARISONS,
                     base_dir: Path = Path("."),
                     batch3: Sequence[PosthocComparison | PooledComparison]
                     = POSTHOC_BATCH3_COMPARISONS,
-                    batch4: Sequence[PosthocComparison] = POSTHOC_BATCH4_COMPARISONS) -> dict:
-    """Run `comparisons` (batches 1-2), `batch3` and `batch4` (a Holm family each) on the runs
-    under results_dir (task folders relative to base_dir), and fit the memory curves of the
-    post-hoc runs of batches 1-3 (memory_curves; every run but run1; batch 4 plans none);
-    write summary.json, comparisons.csv and success_by_length.csv (batches 1-2),
-    comparisons_batch3.csv and success_by_length_batch3.csv, comparisons_batch4.csv and
-    success_by_length_batch4.csv into out_dir. Returns the summary as written."""
+                    batch4: Sequence[PosthocComparison] = POSTHOC_BATCH4_COMPARISONS,
+                    batch5: Sequence[PosthocComparison] = POSTHOC_BATCH5_COMPARISONS) -> dict:
+    """Run `comparisons` (batches 1-2), `batch3`, `batch4` and `batch5` (a Holm family each)
+    on the runs under results_dir (task folders relative to base_dir), and fit the memory
+    curves of the post-hoc runs of batches 1-3 (memory_curves; every run but run1; batches 4
+    and 5 plan none); write summary.json, comparisons.csv and success_by_length.csv (batches
+    1-2), comparisons_batch3.csv and success_by_length_batch3.csv, comparisons_batch4.csv and
+    success_by_length_batch4.csv, and the four tables of BATCH5_TABLES (batch 5's S8 answers by
+    kind, of the S8 sides of `batch5`; the reference sides BATCH5_REFERENCE_SIDES) into out_dir.
+    Returns the summary as written."""
     results_dir, out_dir, base_dir = Path(results_dir), Path(out_dir), Path(base_dir)
     reader = _Reader(results_dir, base_dir)
     rows = [_compare(reader, cmp) for cmp in comparisons]
@@ -1104,6 +1297,12 @@ def analyze_posthoc(results_dir: Path, out_dir: Path,
     rows4 = [_compare_batch4(reader, cmp) for cmp in batch4]
     primary4, interim4 = _holm_family(rows4)
     lengths4 = _length_table(reader, [s for cmp in batch4 for s in (cmp.a, cmp.b)])
+    rows5 = [_compare_batch4(reader, cmp) for cmp in batch5]
+    primary5, interim5 = _holm_family(rows5)
+    sides5 = [s for cmp in batch5 for s in (cmp.a, cmp.b)]
+    lengths5 = _length_table(reader, sides5)
+    errors5, errors_problems = _error_table(reader, sides5)
+    reference = _length_table(reader, BATCH5_REFERENCE_SIDES)
     run_ids = [r for r in dict.fromkeys(s.run_id for cmp in (*comparisons, *batch3)
                                         for s in _sides(cmp))
                if r != REGISTERED_RUN_ID]
@@ -1177,6 +1376,20 @@ def analyze_posthoc(results_dir: Path, out_dir: Path,
             "comparisons": rows4,
             "tables": dict(BATCH4_TABLES),
         },
+        # added for batch 5, after every key of batches 1-4 (unchanged)
+        "batch5": {
+            "plan": BATCH5_PLAN,
+            "exploratory": True,
+            "method": _batch5_method(),
+            "holm": _holm_block(primary5),
+            "interim": bool(interim5),
+            "interim_reasons": interim5,
+            "status_counts": _status_counts(rows5),
+            "comparisons": rows5,
+            "tables": dict(BATCH5_TABLES),
+            "reference": _reference_info(reader, BATCH5_REFERENCE_SIDES),
+            "errors_problems": errors_problems,
+        },
     })
     out_dir.mkdir(parents=True, exist_ok=True)
     _csv_rows(summary["comparisons"]).to_csv(out_dir / TABLES["comparisons"], index=False)
@@ -1187,19 +1400,26 @@ def analyze_posthoc(results_dir: Path, out_dir: Path,
     _csv_rows(summary["batch4"]["comparisons"], BATCH4_COMPARISON_COLS).to_csv(
         out_dir / BATCH4_TABLES["comparisons"], index=False)
     lengths4.to_csv(out_dir / BATCH4_TABLES["success_by_length"], index=False)
+    _csv_rows(summary["batch5"]["comparisons"], BATCH4_COMPARISON_COLS).to_csv(
+        out_dir / BATCH5_TABLES["comparisons"], index=False)
+    lengths5.to_csv(out_dir / BATCH5_TABLES["success_by_length"], index=False)
+    errors5.to_csv(out_dir / BATCH5_TABLES["errors_by_length"], index=False)
+    reference.to_csv(out_dir / BATCH5_TABLES["reference_by_length"], index=False)
     (out_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
     return summary
 
 
 def has_errors(summary: Mapping) -> bool:
-    """A comparison (batches 1-2, 3 or 4), the f16 rotation check or the reading of a
-    post-hoc memory curve has status "error" ("not run" is none)."""
+    """A comparison (batches 1-2, 3, 4 or 5), the f16 rotation check or the reading of a
+    post-hoc memory curve has status "error" ("not run" is none). Batch 5's descriptive parts
+    (its reference sides, the S8 sides without error-kind rows) are reported, not counted."""
     batch3 = (summary.get("batch3") or {}).get("comparisons") or []
     batch4 = (summary.get("batch4") or {}).get("comparisons") or []
+    batch5 = (summary.get("batch5") or {}).get("comparisons") or []
     memory = (summary.get("memory_curves") or {}).get("runs") or []
     return (any(r["status"] == ERROR
-                for r in [*summary["comparisons"], *batch3, *batch4, *memory])
+                for r in [*summary["comparisons"], *batch3, *batch4, *batch5, *memory])
             or summary["f16_rotation_check"]["status"] == ERROR)
 
 
@@ -1257,7 +1477,8 @@ def report_lines(summary: Mapping, out_dir: Path) -> list[str]:
     interval, p, Holm p), an "interim:" line while the results are interim, then the f16
     rotation check; batch 3 the same way under its own heading (its interim line "batch 3
     interim:"); the fit lengths of the post-hoc memory curves; batch 4 as batch 3 (after the
-    lines of batches 1-3, which it leaves as they were); the files written."""
+    lines of batches 1-3, which it leaves as they were); batch 5 as batch 4, with a line on its
+    S8 answers by kind and one on its reference sides (_batch5_lines); the files written."""
     n_primary = summary["holm"]["n_tests"]
     lines = [f"post-hoc comparisons ({PLAN}; exploratory): diff = A - B with the slot bootstrap "
              f"95 % interval, p = exact sign-flip test over the 25 slots, Holm over the "
@@ -1314,5 +1535,43 @@ def report_lines(summary: Mapping, out_dir: Path) -> list[str]:
                          f"or short of pairs ({'; '.join(reasons)}); every batch-4 Holm p may "
                          "change once they are complete")
         written += [BATCH4_TABLES["comparisons"], BATCH4_TABLES["success_by_length"]]
+    batch5 = summary.get("batch5")
+    if batch5 is not None:
+        lines += _batch5_lines(batch5)
+        written += list(BATCH5_TABLES.values())
     lines.append(f"wrote {Path(out_dir) / 'summary.json'}, {', '.join(written)}")
+    return lines
+
+
+def _batch5_lines(batch5: Mapping) -> list[str]:
+    """Batch 5 as batch 4 (heading, comparisons, interim), then which S8 sides have rows of
+    errors_by_length_batch5.csv (the others with their status, or their problem when "ok"),
+    and the status of each reference side."""
+    n5 = batch5["holm"]["n_tests"]
+    lines = [f"post-hoc batch 5 ({BATCH5_PLAN}; exploratory, its own Holm family): diff = A - B "
+             f"with the slot bootstrap 95 % interval, p = exact sign-flip test over the "
+             f"{len(DEPTHS) * REPS} slots, pairs over all {len(LENGTHS)} lengths, Holm over the "
+             f"{n5} primary comparisons of batch 5 (one not ok counts as p = 1; alpha {ALPHA}); "
+             "the answer checks (analyze-verify) are not applied to batch 5"]
+    lines += [_comparison_line(r) for r in batch5["comparisons"]]
+    if batch5["interim"]:
+        reasons = batch5["interim_reasons"]
+        lines.append(f"batch 5 interim: {len(reasons)} of {n5} primary comparisons not ok or "
+                     f"short of pairs ({'; '.join(reasons)}); every batch-5 Holm p may change "
+                     "once they are complete")
+    n_s8 = len({(side["run_id"], side["job"], side["combo"], side["kv"])
+                for r in batch5["comparisons"] for side in (r["side_a"], r["side_b"])
+                if S8_SCENARIO in side["scenarios"]})
+    problems = batch5["errors_problems"]
+    line = (f"batch 5 S8 answers by kind (descriptive): {BATCH5_TABLES['errors_by_length']}, "
+            f"{n_s8 - len(problems)} of {n_s8} S8 sides")
+    if problems:
+        line += "; no rows for " + "; ".join(
+            f"{p['run_id']}/{p['job']} {p['combo']} {p['kv']}: "
+            + (p["problem"] if p["status"] == OK else p["status"]) for p in problems)
+    lines.append(line)
+    lines.append(f"batch 5 reference (described beside batch 5, not tested): "
+                 f"{BATCH5_TABLES['reference_by_length']}: " + ", ".join(
+                     f"{r['run_id']}/phase{r['phase']} {r['combo']} {r['kv']} {r['scenario']} "
+                     f"{r['status']}" for r in batch5["reference"]))
     return lines

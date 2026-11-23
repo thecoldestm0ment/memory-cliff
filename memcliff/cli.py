@@ -83,8 +83,9 @@ Commands, in the order docs/runbook.md uses them:
                 write summary.json and CSV tables to analysis/<run_id>/ (memcliff/analysis.py)
   analyze-posthoc  at home: the post-hoc comparisons of docs/posthoc_plan.md across run1,
                 run_post, run_rot and run_rep2, then batch 3 (its own Holm family: run_rep2-4
-                pooled, run_post3), the fit lengths of the post-hoc memory curves and batch 4
-                (its own Holm family: run_post4, run_rot4; C6 over 2048-16384)
+                pooled, run_post3), the fit lengths of the post-hoc memory curves, batch 4
+                (its own Holm family: run_post4, run_rot4; C6 over 2048-16384) and batch 5
+                (its own Holm family: run_post5; S8 answers by kind, a reference table)
                 (memcliff/posthoc.py) into analysis/posthoc/; one line per comparison; exit 1
                 if a comparison or the f16 rotation check has status "error" ("not run" is
                 none) or a post-hoc memory curve cannot be read

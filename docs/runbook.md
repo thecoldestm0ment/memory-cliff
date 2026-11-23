@@ -1044,6 +1044,166 @@ $ (cd tasks && sha256sum -c ../tasks_before_batch4/sha256.txt)
 
 ---
 
+## 18단계: 5차 사후 탐색 (docs/posthoc_plan.md)
+17단계(4차)의 두 창이 모두 끝나고 4차 묶음(`memcliff_run_post4.tar.gz`, `memcliff_run_rot4.tar.gz`)을 만든 뒤, 집에서 "진행"을 받으면 **서버에서** 한다. 실제 OpenSSH 로그 과제(S6)를 Gemma 3 12B(C3)로, 실제 Sysmon 로그 속 실제 프로세스 실행 기록의 SHA256을 묻는 과제(S8)를 Gemma 3 12B와 Llama 3.1 8B(C1)로 두 창에서 동시에 돌린다. 결과는 새 `--run-id` `run_post5`에만 쓴다 (모두 회전 켬).
+
+| 단계 | 내용 | 시도 수 | 창 | run-id | 회전 |
+| --- | --- | --- | --- | --- | --- |
+| 25 | C3 Gemma 12B f16-f16 → q4_0-q4_0 × S6 | 400 | A | `run_post5` | 켬 |
+| 27 | C1 Llama 8B f16-f16 → q4_0-q4_0 × S8 | 400 | A (단계 25 다음) | `run_post5` | 켬 |
+| 26 | C3 Gemma 12B f16-f16 → q4_0-q4_0 × S8 | 400 | B | `run_post5` | 켬 |
+
+- 회전은 14단계와 같은 규칙이다. `run`은 단계 25~27을 `LLAMA_ATTN_ROT_DISABLE`이 없을 때(또는 `0`)만 시작한다. 이 단계에서는 어느 창에서도 이 변수를 켜지 않는다.
+- S8의 요청만 생성 상한이 160토큰이다(64자리 SHA256 답이 64토큰에 들어가지 않을 수 있어서). S6(단계 25)을 포함한 다른 과제는 64토큰 그대로다. 요청 기록(`answers_*.jsonl`)마다 쓴 상한이 `n_predict`로 남는다 (아래 확인).
+- 모든 과제는 원래 `tasks/`에 있다 (`--tasks-dir`를 붙이지 않는다). 새 모델은 없다 (C1·C3 파일은 2단계에서 받았다).
+- 확인 도우미(16단계: `analyze-verify`, `ask`)는 5차 자료에 쓰지 않는다 (`docs/posthoc_plan.md` 5차 읽기 규칙 4). 5차는 집에서 `analyze-posthoc`로만 본다.
+- **S8 자료와 과제 파일은 GPL-3.0이다.** Sysmon 자료(`data/sysmon/evtx_data.csv`, EVTX-ATTACK-SAMPLES)와 그것으로 만든 과제 파일(`tasks/*/S8.jsonl`)은 저장소에 커밋하지 않고(`data/`와 `tasks/`는 git이 무시한다), 서버와 집의 과제 폴더를 저장소나 공개 페이지에 올리지 않는다. 집으로 가져가 분석하는 것은 된다.
+
+**명령은 한 줄씩 붙여 넣는다** (여러 줄을 한꺼번에 붙여 넣으면 `git pull`이 토큰을 묻는 동안 뒤의 줄이 그 입력으로 먹힌다). 아래 상자 하나에 명령이 하나씩 있다. 한 상자를 붙여 넣고 끝난 것을 본 뒤 다음 상자로 간다.
+
+**준비** (셸 설정 줄(1단계 끝)을 친 셸에서):
+```bash
+$ git pull                              # Username과 Password(토큰)를 다시 묻는다
+```
+```bash
+$ git log -1 --oneline                  # 집에서 알려 준 커밋
+```
+```bash
+$ bash scripts/fetch_data.sh sysmon
+```
+- 약 4.3 MB를 받는다. 먼저 **NOTICE**가 나온다: 자료는 EVTX-ATTACK-SAMPLES의 `evtx_data.csv`이고 GPL-3.0이다 (위의 GPL-3.0 안내를 지킨다).
+- 기대: `sysmon: .../data/sysmon/evtx_data.csv (4262506 bytes, sha256 9220b0725221244a6b61dff8dabbf382831c0fcc2ad9d261ae60cb1f2b082fff)`. 스크립트가 크기와 sha256을 고정값과 대조하고, 다르면 `error: sysmon: the download has ...`로 멈추며 아무것도 남기지 않는다. 그러면 멈추고 그 줄을 집으로 보낸다.
+```bash
+$ ls -l data/logs/openssh.log
+```
+- 1차에 쓴 S6 로그다. `No such file or directory`이면 `bash scripts/fetch_data.sh logs`로 받은 뒤(2단계와 같다) 다음 줄로 간다.
+```bash
+$ sha256sum data/logs/openssh.log
+```
+- 값이 `89eee9e36c182722f9fadc6e5617a4818ffc66109e7e222b8f9e8b78fc3aa2f3`이어야 한다 (1차 준비 때 적은 값). 다르면 멈추고 집으로 알린다 (Gemma의 S6 과제를 만들지 않는다).
+```bash
+$ python -m pytest -q
+```
+- 실패(`failed`)가 없어야 한다. sysmon 자료를 받은 뒤라 S8 실제 자료 시험(`tests/test_sysmon.py`의 실제 파일 시험)도 건너뛰지 않고 돈다. 실패가 있으면 멈추고 출력 끝부분을 집으로 보낸다.
+
+**환경 점검** (모델 여섯 개의 sha256을 계산하느라 몇 분 걸린다):
+```bash
+$ python -m memcliff check --gpus 0,1 --run-id run_post5
+```
+- 마지막 줄 `check OK`.
+
+**과제 만들기** (두 창을 시작하기 전에, 원래 `tasks/`에):
+- `manifest.json`은 그 자리에서 다시 쓰이므로, `gen-tasks`는 어떤 `run`도 시작하거나 이어서 돌고 있지 않을 때만 돌린다. `--scenarios` 없이 돌리지 않는다 (없으면 그 모델의 다른 과제까지 만들려 한다).
+- Gemma 줄은 `tasks/gemma3-12b-q4km/`에 `S6.jsonl`, `S8.jsonl`을, Llama 줄은 `tasks/llama31-8b-q4km/`에 `S8.jsonl`을 더한다 (8길이, 파일마다 200과제). 기존 과제 파일은 바이트 그대로이고, `manifest.json`에 항목만 더해진다.
+- S6은 `--logs`의 기본값 `data/logs/openssh.log`의 앞 20,000줄(`--log-lines` 기본값)로 만든다 (1차와 같은 생성기·줄 수). S8은 `--sysmon`의 기본값 `data/sysmon/evtx_data.csv`로 만든다.
+- 5차는 집에서 미리 만든 값이 없다. 줄마다 출력의 sha256 값을 적고(아래), `date` 출력 두 개와 함께 집으로 보낸 뒤 계속한다(멈추지 않는다). 집은 서버의 과제 폴더를 가져가 분석한다(맨 아래).
+```bash
+$ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S6,S8 --gpus 0,1
+```
+- 출력 줄 `tasks/gemma3-12b-q4km/S6.jsonl: 200 tasks, sha256 <앞 16자리>, ...`와 `S8.jsonl`의 같은 줄, 두 sha256 값을 적는다.
+```bash
+$ date
+```
+```bash
+$ python -m memcliff gen-tasks --model-id llama31-8b-q4km --scenarios S8 --gpus 0,1
+```
+```bash
+$ date
+```
+- 출력 줄 `tasks/llama31-8b-q4km/S8.jsonl: 200 tasks, sha256 <앞 16자리>, ...`의 sha256 값과, 그 앞뒤 `date` 출력 두 개를 적는다. Llama 3.1의 채팅 틀도 프롬프트에 만든 날짜(`Today Date: ...`)를 넣으므로 이 값은 만든 날짜에 따라 달라진다 (17단계와 같은 주의, 15단계에서 Llama 3.1의 S7도 같았다).
+
+**두 창 동시에** (tmux 창 둘, 창마다 셸 설정 줄부터). 두 창 모두 `echo`로 회전 변수가 없는지 먼저 본다. `rot=unset`이 아니면 `unset LLAMA_ATTN_ROT_DISABLE`를 치고 다시 본다.
+
+**창 A** (Gemma 12B S6, 단계 25 → Llama 8B S8, 단계 27, 약 9.5시간):
+```bash
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
+```
+```bash
+$ python -m memcliff run --phases 25,27 --gpus 0,1 --port 8090 --run-id run_post5 2>&1 | tee -ai results/console_post5_A.log
+```
+- 명령은 단계 25가 끝나면 바로 단계 27을 시작한다.
+
+**창 B** (Gemma 12B S8, 단계 26, 약 6.5시간):
+```bash
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
+```
+```bash
+$ python -m memcliff run --phases 26 --gpus 2,3 --port 8091 --run-id run_post5 2>&1 | tee -ai results/console_post5_B.log
+```
+- 두 창 모두 확인은 9단계와 같다: 단계별 요약 줄이 `ok`, 요약표의 `status`가 모두 `ok`, `ctx`가 모두 `131072`(C1·C3), `oom_lengths`가 `-`, `STOP: kv_mismatch` 없음. 멈추기·이어서 하기(같은 명령 다시)도 9단계와 같다.
+- 실제 로그 줄은 16진수가 많아 같은 토큰 수라도 시간이 더 걸릴 수 있다 (위 시간은 어림).
+
+**두 창이 모두 끝나면** 한 창에서 상태 줄과 생성 상한을 확인한다. 상태 줄 (9단계 2번과 같다. 아무것도 나오지 않아야 한다):
+```bash
+$ grep -h -v '"ctx_used": 131072, "oom_lengths": \[\]' results/run_post5/phase*/status.jsonl
+```
+생성 상한 (요청 기록 파일마다, 그 파일에 적힌 `n_predict` 값별로 줄 수를 센다):
+```bash
+$ grep -o '"n_predict": [0-9]*' results/run_post5/phase2[5-7]/answers_*.jsonl | sort | uniq -c
+```
+- 여섯 줄이 나와야 한다 (단계마다 조건 둘). `phase26`·`phase27`(S8)의 줄은 모두 `"n_predict": 160`으로, `phase25`(S6)의 줄은 모두 `"n_predict": 64`로 끝나야 한다. 앞의 숫자는 기록 줄 수로 200 이상이다 (요청 실패를 다시 한 시도는 줄이 더 있다).
+- 한 파일에 줄이 둘 이상 나오거나(값이 섞임), S8 파일에 160이 아닌 값이 있으면 멈추고 이 출력을 집으로 보낸다 (묶기는 그대로 한다).
+
+**묶어서 집으로** (`--tasks-dir`를 붙이지 않는다):
+```bash
+$ python -m memcliff bundle --run-id run_post5
+```
+- `memcliff_run_post5.tar.gz`가 생기고 `sha256 <값>`이 나온다.
+- 콘솔 로그(`results/console_*.log`)는 결과 폴더 밖이라 묶음에 들어가지 않는다. 문제가 있었으면 따로 가져간다.
+
+집 Windows PowerShell에서 (새 폴더 `E:\memcliff-results\batch5`를 만들어 그 안에 묶음과 서버의 5차 과제 폴더 둘을 받는다. 이 폴더도 GPL-3.0 자료를 담으므로 공개하는 곳에 두지 않는다):
+```powershell
+PS> mkdir E:\memcliff-results\batch5 -Force
+```
+```powershell
+PS> cd E:\memcliff-results\batch5
+```
+```powershell
+PS> scp cpsgpu:~/memory-cliff/memcliff_run_post5.tar.gz .
+```
+```powershell
+PS> scp -r cpsgpu:~/memory-cliff/tasks/gemma3-12b-q4km .
+```
+```powershell
+PS> scp -r cpsgpu:~/memory-cliff/tasks/llama31-8b-q4km .
+```
+```powershell
+PS> Get-FileHash memcliff_run_post5.tar.gz -Algorithm SHA256
+```
+서버에서 나온 sha256과 같은지 본다. 집의 분석은 이 서버 사본 과제 폴더 둘을 쓴다. 그 과제 파일의 sha256은 결과 폴더마다 `job_meta.json`에 적힌 값과 같아야 한다 (`analyze-posthoc`가 맞대 보고, 다르면 그 결과 폴더(`run_post5`)를 읽는 비교가 모두 `error`가 되고 종료 코드 1로 끝난다).
+
+**묶음 풀기** (16단계처럼 집의 작업 폴더에서): 묶음은 `results/run_post5`로 푼다. 묶음 안의 `tasks/*/manifest.json`은 풀지 않는다(과제는 위의 서버 사본을 쓴다). `/mnt/e/memcliff-results/batch5`는 위에서 받은 `E:\memcliff-results\batch5`다.
+```bash
+$ tar xzf /mnt/e/memcliff-results/batch5/memcliff_run_post5.tar.gz results/run_post5
+```
+
+**과제 폴더 넣기** (같은 작업 폴더에서. `analyze-posthoc`는 작업 폴더의 `tasks/`만 읽고 `--tasks-dir`가 없다): 1~4차 분석이 쓴 집의 `tasks/gemma3-12b-q4km`, `tasks/llama31-8b-q4km`을 `tasks_before_batch5/`로 옮겨 두고 그 과제 파일(`*.jsonl`)의 sha256을 적은 뒤, 서버 사본 둘을 `tasks/`에 복사하고, 전에 있던 과제 파일이 바이트 그대로인지 본다.
+```bash
+$ mkdir tasks_before_batch5
+```
+```bash
+$ mv tasks/gemma3-12b-q4km tasks/llama31-8b-q4km tasks_before_batch5/
+```
+```bash
+$ (cd tasks_before_batch5 && sha256sum */*.jsonl > sha256.txt)
+```
+```bash
+$ cp -r /mnt/e/memcliff-results/batch5/gemma3-12b-q4km /mnt/e/memcliff-results/batch5/llama31-8b-q4km tasks/
+```
+```bash
+$ (cd tasks && sha256sum -c ../tasks_before_batch5/sha256.txt)
+```
+- 줄마다 `: OK`여야 한다 (집에 있던 두 모델의 과제 파일 모두). 그러면 1~4차와 1차(`run1`)의 집 분석은 그대로이고, 서버 사본에서 더해진 것은 Gemma 12B의 `S6.jsonl`·`S8.jsonl`, Llama 8B의 `S8.jsonl`(과 `manifest.json`의 그 항목)뿐이다.
+- `FAILED`가 한 줄이라도 나오면 백업에서 되돌리고(`rm -rf tasks/gemma3-12b-q4km tasks/llama31-8b-q4km` 뒤 `mv tasks_before_batch5/gemma3-12b-q4km tasks_before_batch5/llama31-8b-q4km tasks/`) `analyze-posthoc`를 돌리지 않는다.
+
+모두 `: OK`이면 집에서 비교한다:
+```bash
+$ python -m memcliff analyze-posthoc
+```
+- 5차는 `summary.json`의 `batch5`와 `comparisons_batch5.csv`, `success_by_length_batch5.csv`, `errors_by_length_batch5.csv`(S8 오답 종류, 길이별), `reference_by_length_batch5.csv`(나란히 놓을 합성 해시·S6 기준 곡선)이다. 오답 종류 표에 행이 없는 S8 쪽과 그 까닭은 `batch5`의 `errors_problems`에, 기준 쪽마다의 상태는 `batch5`의 `reference`에 있다.
+
+---
+
 ## 중단된 뒤 이어서 하기
 - **같은 명령을 다시 실행하면 된다** (새 창이면 셸 설정 줄부터). 이미 기록된 시도는 건너뛰고, 요청 실패로 기록된 시도는 다시 돌린다. 결과 파일 마지막 줄이 쓰다 만 상태(줄바꿈 없이 끝남)면 그 시도만 다시 한다.
 - 더 할 것이 없는 조건은 `[C1 f16-f16] complete: ...`로 넘어간다. `run --phases`는 다 잰 단계를 `phase N: already complete (...); skipped`로 건너뛰고 멈춘 단계부터 잇는다.
