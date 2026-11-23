@@ -1488,6 +1488,25 @@ def test_batch_4_comparisons_are_the_plan_table():
         assert (by_id[cid].b.where, by_id[cid].b.rotation) == ("run_post4/phase23", "on")
 
 
+def test_batch_4_sides_take_their_lengths_from_config_phases(monkeypatch):
+    phases = {p.number: p for p in PHASES}
+    jobs = {(s.job, s.scenarios) for c in POSTHOC_BATCH4_COMPARISONS for s in (c.a, c.b)}
+    assert jobs == {("phase21", ("S7h",)), ("phase22", ("S7h",)), ("phase23", ("S2", "S7")),
+                    ("phase24", ("S2", "S7"))}
+    for c in POSTHOC_BATCH4_COMPARISONS:
+        for side in (c.a, c.b):
+            assert side.lengths == phases[int(side.job[len("phase"):])].lengths, (c.id, side)
+    # S7h sides: phases 21-22, all eight lengths; Qwen sides: phases 23-24, QWEN_LENGTHS
+    assert phases[21].lengths == phases[22].lengths == LENGTHS and len(LENGTHS) == 8
+    assert phases[23].lengths == phases[24].lengths == QWEN_LENGTHS
+    # derived from config.PHASES, not written down: other phase lengths, other side lengths
+    monkeypatch.setitem(posthoc._PHASE_LENGTHS, 23, (2048, 4096))
+    monkeypatch.setitem(posthoc._PHASE_LENGTHS, 22, (8192,))
+    assert posthoc._qwen("f16-f16").lengths == (2048, 4096)
+    assert posthoc._qwen("q4_0-q4_0", "off").lengths == QWEN_LENGTHS
+    assert [s.lengths for s in posthoc._s7h_pair(22, "C5")] == [(8192,), (8192,)]
+
+
 S7H_ANSWER = "3fa85f6457174562b3fc2c963f66afa6"
 S7H_DISTRACTORS = tuple(c * 32 for c in "0124567")
 S7H_OTHER = "fedcba9876543210fedcba9876543210"           # a wrong hash, no distractor
@@ -1841,7 +1860,7 @@ def test_runbook_step_17_text():
             "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423"):
         assert needed in step, needed
     cmds = _step_17_commands()
-    marks = ("$ git pull", "$ python -m pytest -q", "$ git log -1 --oneline", "$ cd ~/models",
+    marks = ("$ git pull", "$ git log -1 --oneline", "$ python -m pytest -q", "$ cd ~/models",
              "$ curl", "$ ls -l", "$ sha256sum", "$ cd ~/memory-cliff", "check --",
              "gen-tasks --model-id gemma3-12b", "gen-tasks --model-id llama32",
              "gen-tasks --model-id qwen25", "run --phases 21 ", "dry-run --combo C6",
@@ -1908,10 +1927,29 @@ def test_runbook_step_17_text():
         "PS> Get-FileHash memcliff_run_*.tar.gz -Algorithm SHA256"]
     assert ("집의 분석은 이 서버 사본 과제 폴더 셋을 쓴다. 그 과제 파일의 sha256은 결과 폴더마다 "
             "`job_meta.json`에 적힌 값과 같아야 한다") in home
+    # a task sha256 mismatch: every comparison that reads that run is "error"
+    assert "그 결과 폴더(`run_post4`나 `run_rot4`)를 읽는 비교가 모두 `error`가 되고" in home
+    # the bundles, then the server's task folders into home tasks/ (analyze-posthoc reads
+    # ./tasks only): the old Gemma 12B and Llama 3.2 folders moved aside with the sha256 of
+    # their task files, which must hold for the copies (batches 1-3 at home unchanged)
+    server = "/mnt/e/memcliff-results/batch4"
     assert [ln for ln in home.splitlines() if ln.startswith("$ ")] == [
-        f"$ tar xzf /mnt/e/memcliff-results/batch4/memcliff_{r}.tar.gz results/{r}"
-        for r in ("run_post4", "run_rot4")]
+        *(f"$ tar xzf {server}/memcliff_{r}.tar.gz results/{r}" for r in ("run_post4", "run_rot4")),
+        "$ mkdir tasks_before_batch4",
+        "$ mv tasks/gemma3-12b-q4km tasks/llama32-3b-q4km tasks_before_batch4/",
+        "$ (cd tasks_before_batch4 && sha256sum */*.jsonl > sha256.txt)",
+        "$ cp -r " + " ".join(f"{server}/{m}" for m in (
+            MODEL["C3"], MODEL["C5"], MODEL["C6"])) + " tasks/",
+        "$ (cd tasks && sha256sum -c ../tasks_before_batch4/sha256.txt)"]
+    assert "`FAILED`가 한 줄이라도 나오면 백업에서 되돌리고" in home
+    assert "`analyze-posthoc`를 돌리지 않는다" in home
     assert "묶음 안의 `tasks/*/manifest.json`은 풀지 않는다" in home
+    assert home.index("$ (cd tasks && sha256sum -c") < home.index("analyze-posthoc`로 비교한다")
+    # gen-tasks without --lengths: the given scenarios at all 8 lengths
+    assert "`--lengths`만 없으면 S2·S7을 8길이로 모두 만들고" in step
+    # phase 24 under run_rot4 only; C6 status lines show ctx_used 32768
+    assert "**단계 24는 반드시 `--run-id run_rot4`로 돌린다.**" in window_b
+    assert '`"status": "ok", "ctx_used": 32768, "oom_lengths": []`이면 맞다' in window_b
 
 
 # ---------------------------------------------------------------- command line

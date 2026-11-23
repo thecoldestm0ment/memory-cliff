@@ -417,7 +417,9 @@ class _RunSet:
                                f"{str(manifest.get(n))[:12]}" for n in bad)
             raise AnalysisError(f"{path}: task file sha256 differ from {mpath} ({detail}). These "
                                 f"results were produced with other task files than {self.tasks.dir} "
-                                "holds; analyse them with the matching tasks (--tasks-dir)")
+                                "holds; analyse them with the matching tasks (analyze: "
+                                "--tasks-dir; analyze-verify, export-demo: --run RUN=TASKS; "
+                                "analyze-posthoc: the task folders of the working folder)")
         return meta
 
     def _job_records(self, run: _Run, kind: str) -> tuple[dict, dict, list[dict]]:
@@ -2160,8 +2162,9 @@ def analyze_run(results_dir: Path, run_id: str, tasks_dir: Path, out_dir: Path,
 
     def against_phases(again: Loaded, measure) -> dict | None:
         """Outputs of a rerun-subset folder against the phase trials; None without it.
-        n_rerun_reduced_ctx: its valid trials answered at a server ctx below CTX_SIZE (one
-        16 GB GPU may run out of memory where the pair did not)."""
+        n_rerun_reduced_ctx: its valid trials answered at a server ctx below their combo's
+        (Combo.ctx; flagged reduced_ctx): one 16 GB GPU may run out of memory where the pair
+        did not."""
         if not (len(again.df_all) or again.status):
             return None
         return {**measure(df, again.df), "n_rerun_valid": len(again.df),

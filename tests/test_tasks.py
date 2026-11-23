@@ -8,9 +8,11 @@ from conftest import WhitespaceTokenizer
 from memcliff.config import (
     REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS, SEED, Scenario,
 )
-from memcliff.haystack import slot_start
+from memcliff.haystack import Haystack, slot_start
 from memcliff.needles import make_needle
-from memcliff.tasks import Task, _to_json, build_tasks, make_prompt, read_tasks, write_tasks
+from memcliff.tasks import (
+    Task, _body_builder, _to_json, build_tasks, make_prompt, read_tasks, write_tasks,
+)
 
 SHORT = dict(lengths=(512, 1024), reps=2)
 
@@ -84,6 +86,17 @@ def test_make_prompt(tok):
 def test_s6_without_log_lines_raises(essays, tok):
     with pytest.raises(ValueError):
         build_tasks("m", (Scenario.S6,), essays, tok, **SHORT)
+
+
+def test_s7h_body_builder_without_s7_target_raises(essays, tok):
+    # build_tasks always passes the slot's S7 target; another caller gets a clear error
+    hay = Haystack(essays, tok)
+    needle = make_needle(Scenario.S7H, 0, 0)
+    with pytest.raises(ValueError, match="s7_target"):
+        _body_builder(Scenario.S7H, needle, 0.0, 0, tok, essays, hay, None, None)
+    build = _body_builder(Scenario.S7H, needle, 0.0, 0, tok, essays, hay, None, None,
+                          s7_target=make_needle(Scenario.S7, 0, 0))
+    assert needle.sentence in build(400)[0]
 
 
 class ChunkTokenizer(WhitespaceTokenizer):

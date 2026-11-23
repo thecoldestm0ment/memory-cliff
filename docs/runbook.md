@@ -864,10 +864,10 @@ $ python -m memcliff ask --doc doc.txt --question "What is the access code for t
 $ git pull                              # Username과 Password(토큰)를 다시 묻는다
 ```
 ```bash
-$ python -m pytest -q
+$ git log -1 --oneline                  # 집에서 알려 준 커밋
 ```
 ```bash
-$ git log -1 --oneline                  # 집에서 알려 준 커밋
+$ python -m pytest -q
 ```
 
 **모델 받기** (약 4.7 GB, 2단계와 같은 `~/models`에. `check`보다 먼저: `check`는 이제 C6의 파일도 보고, 없으면 `model file missing: ...`로 멈춘다):
@@ -898,7 +898,7 @@ $ python -m memcliff check --gpus 0,1 --run-id run_post4
 - 마지막 줄 `check OK`. `results/run_post4/env-<UTC 시각>.json`에 C6 파일의 sha256이 남는다. `model file missing: ...`이면 위 모델 받기를 다시 본다.
 
 **과제 만들기** (두 창을 시작하기 전에, 원래 `tasks/`에):
-- `manifest.json`은 그 자리에서 다시 쓰이므로, `gen-tasks`는 어떤 `run`도 시작하거나 이어서 돌고 있지 않을 때만 돌린다. `--scenarios` 없이 돌리지 않는다. Qwen 줄은 `--lengths`도 빠뜨리지 않는다(없으면 S1·S2·S7을 8길이로 모두 만든다. 단계 23·24는 2K~16K 네 길이만 쓴다).
+- `manifest.json`은 그 자리에서 다시 쓰이므로, `gen-tasks`는 어떤 `run`도 시작하거나 이어서 돌고 있지 않을 때만 돌린다. `--scenarios` 없이 돌리지 않는다. Qwen 줄은 `--lengths`도 빠뜨리지 않는다(`--lengths`만 없으면 S2·S7을 8길이로 모두 만들고, `--scenarios`까지 없으면 S1·S2·S7을 8길이로 만든다. 단계 23·24는 2K~16K 네 길이만 쓴다).
 - Gemma·Llama 줄은 `tasks/gemma3-12b-q4km/`, `tasks/llama32-3b-q4km/`에 `S7h.jsonl`만 더한다 (다른 과제 파일은 바이트 그대로, `manifest.json`에 한 항목이 더해진다). Qwen 줄은 새 모델 폴더 `tasks/qwen25-7b-q4km/`에 `S2.jsonl`, `S7.jsonl`을 네 길이로만 만든다(파일마다 100과제).
 - 4차는 집에서 미리 만든 값이 없다. 줄마다 출력의 sha256 값을 적고(아래), `date` 출력 두 개와 함께 집으로 보낸 뒤 계속한다(멈추지 않는다). 집은 서버의 과제 폴더를 가져가 분석한다(맨 아래).
 ```bash
@@ -946,7 +946,7 @@ dry-run이 모두 `ok`이면 같은 창에서 단계 22·23 (회전 켬):
 ```bash
 $ python -m memcliff run --phases 22,23 --gpus 2,3 --port 8091 --run-id run_post4 2>&1 | tee -ai results/console_post4_B.log
 ```
-- 확인은 9단계와 같다. 다만 `ctx`는 C5 `131072`, C6 `32768`이다.
+- 확인은 9단계와 같다. 다만 `ctx`는 C5 `131072`, C6 `32768`이다. 그래서 9단계 2번의 상태 줄 확인(`grep -h -v '"ctx_used": 131072, ...'`)을 `run_post4`에 하면 C6(단계 23)의 줄이 모두 나온다. 그 줄이 `"status": "ok", "ctx_used": 32768, "oom_lengths": []`이면 맞다(단계 24의 `run_rot4`도 같다).
 
 단계 22·23의 요약 줄이 모두 `ok`인 것을 본 뒤, **같은 창에서 회전을 끄고** 단계 24:
 ```bash
@@ -959,6 +959,7 @@ $ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=1 이어야 한다
 $ python -m memcliff run --phases 24 --gpus 2,3 --port 8091 --run-id run_rot4 2>&1 | tee -ai results/console_rot4_B.log
 ```
 - `--run-id run_rot4`: 단계 24만 새 결과 폴더에 쓴다. 이어서 할 때도 `export`와 `echo`부터 같은 창에서 한다.
+- **단계 24는 반드시 `--run-id run_rot4`로 돌린다.** `run_post4`로 돌려도 `run`은 받아들이지만, 그러면 `analyze-posthoc`가 회전 끔 비교(`qwen_q4_rotoff_vs_f16`, `qwen_rotoff_vs_roton`)를 `not run`으로 낸다.
 
 단계 24가 끝나면 같은 창에서 회전이 정말 꺼졌었는지 서버 로그로 확인한다:
 ```bash
@@ -1010,7 +1011,7 @@ PS> scp -r cpsgpu:~/memory-cliff/tasks/qwen25-7b-q4km .
 ```powershell
 PS> Get-FileHash memcliff_run_*.tar.gz -Algorithm SHA256
 ```
-서버에서 나온 sha256과 같은지 본다. 집의 분석은 이 서버 사본 과제 폴더 셋을 쓴다. 그 과제 파일의 sha256은 결과 폴더마다 `job_meta.json`에 적힌 값과 같아야 한다 (`analyze-posthoc`가 맞대 보고, 다르면 그 비교를 `error`로 내고 종료 코드 1로 끝난다).
+서버에서 나온 sha256과 같은지 본다. 집의 분석은 이 서버 사본 과제 폴더 셋을 쓴다. 그 과제 파일의 sha256은 결과 폴더마다 `job_meta.json`에 적힌 값과 같아야 한다 (`analyze-posthoc`가 맞대 보고, 다르면 그 결과 폴더(`run_post4`나 `run_rot4`)를 읽는 비교가 모두 `error`가 되고 종료 코드 1로 끝난다).
 
 **묶음 풀기** (16단계처럼 집의 작업 폴더에서): 두 묶음은 `results/run_post4`, `results/run_rot4`로 푼다. 묶음 안의 `tasks/*/manifest.json`은 풀지 않는다(과제는 위의 서버 사본을 쓴다). `/mnt/e/memcliff-results/batch4`는 위에서 받은 `E:\memcliff-results\batch4`다.
 ```bash
@@ -1019,6 +1020,26 @@ $ tar xzf /mnt/e/memcliff-results/batch4/memcliff_run_post4.tar.gz results/run_p
 ```bash
 $ tar xzf /mnt/e/memcliff-results/batch4/memcliff_run_rot4.tar.gz results/run_rot4
 ```
+
+**과제 폴더 넣기** (같은 작업 폴더에서. `analyze-posthoc`는 작업 폴더의 `tasks/`만 읽고 `--tasks-dir`가 없다): 1~3차 분석이 쓴 집의 `tasks/gemma3-12b-q4km`, `tasks/llama32-3b-q4km`을 `tasks_before_batch4/`로 옮겨 두고 그 과제 파일(`*.jsonl`)의 sha256을 적은 뒤, 서버 사본 셋을 `tasks/`에 복사하고, 전에 있던 과제 파일이 바이트 그대로인지 본다.
+```bash
+$ mkdir tasks_before_batch4
+```
+```bash
+$ mv tasks/gemma3-12b-q4km tasks/llama32-3b-q4km tasks_before_batch4/
+```
+```bash
+$ (cd tasks_before_batch4 && sha256sum */*.jsonl > sha256.txt)
+```
+```bash
+$ cp -r /mnt/e/memcliff-results/batch4/gemma3-12b-q4km /mnt/e/memcliff-results/batch4/llama32-3b-q4km /mnt/e/memcliff-results/batch4/qwen25-7b-q4km tasks/
+```
+```bash
+$ (cd tasks && sha256sum -c ../tasks_before_batch4/sha256.txt)
+```
+- 줄마다 `: OK`여야 한다 (Gemma 12B의 `S1`·`S2`·`S3`·`S7`, Llama 3.2의 `S1`·`S7`). 그러면 1~3차의 집 분석은 그대로이고, 서버 사본에서 더해진 것은 `S7h.jsonl`(과 `manifest.json`의 그 항목)과 Qwen 폴더뿐이다.
+- `FAILED`가 한 줄이라도 나오면 백업에서 되돌리고(`rm -rf tasks/gemma3-12b-q4km tasks/llama32-3b-q4km tasks/qwen25-7b-q4km` 뒤 `mv tasks_before_batch4/gemma3-12b-q4km tasks_before_batch4/llama32-3b-q4km tasks/`) `analyze-posthoc`를 돌리지 않는다.
+
 집에서는 `python -m memcliff analyze-posthoc`로 비교한다 (4차는 `summary.json`의 `batch4`, `comparisons_batch4.csv`, `success_by_length_batch4.csv`).
 
 ---

@@ -39,7 +39,8 @@ folders ran with a different llama-server, build or model (job_meta.json
 llama_server_version, build_options, model), when sides from different runs or task folders
 used different task files (the sha256 of each scenario's file, from each side's
 job_meta.json, else its manifest), or when no trial pairs; else "ok". Comparisons name job
-folders only: their phase numbers are not looked up in config.PHASES.
+folders only: their phase numbers are not looked up in config.PHASES (but batch 4 takes each
+side's lengths from its phase there).
 
 f16_rotation_check: llama.cpp b12342 rotates quantized KV only, so f16-f16 should answer the
 same with rotation off. It matches the C1 f16-f16 answers of run_rot/dry_run (rotation off)
@@ -102,9 +103,9 @@ from memcliff.analysis import (
     sign_flip_p, slot_bootstrap_ci, success_table,
 )
 from memcliff.config import (
-    COMBOS, DEFAULT_TASKS_DIR, DEPTHS, GPU_SIZES_GIB, LENGTHS, QWEN_LENGTHS, REGISTERED_RUN_ID,
-    REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS, REPLICATION_TASKS_DIR, REPS,
-    RESERVE_GIB, ROTATION_OFF_VAR, SEED,
+    COMBOS, DEFAULT_TASKS_DIR, DEPTHS, GPU_SIZES_GIB, LENGTHS, PHASES, QWEN_LENGTHS,
+    REGISTERED_RUN_ID, REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS,
+    REPLICATION_TASKS_DIR, REPS, RESERVE_GIB, ROTATION_OFF_VAR, SEED,
 )
 
 PLAN = "docs/posthoc_plan.md"
@@ -353,26 +354,31 @@ POSTHOC_BATCH3_COMPARISONS: tuple[PosthocComparison | PooledComparison, ...] = (
 POST4_RUN_ID, ROT4_RUN_ID = "run_post4", "run_rot4"
 S7H = ("S7h",)
 S2_S7 = ("S2", "S7")
+# a batch-4 side pairs over the document lengths of its phase (config.Phase.lengths: 21-22
+# every length, 23-24 QWEN_LENGTHS)
+_PHASE_LENGTHS = {ph.number: ph.lengths for ph in PHASES}
 
 
 def _s7h_pair(phase: int, combo: str) -> tuple[Side, Side]:
-    """q4_0-q4_0 and f16-f16 of an S7h phase of run_post4 (every length)."""
-    return (_side(POST4_RUN_ID, phase, combo, "q4_0-q4_0", S7H),
-            _side(POST4_RUN_ID, phase, combo, "f16-f16", S7H))
+    """q4_0-q4_0 and f16-f16 of an S7h phase of run_post4 (over its lengths: every length)."""
+    lengths = _PHASE_LENGTHS[phase]
+    return (_side(POST4_RUN_ID, phase, combo, "q4_0-q4_0", S7H, lengths=lengths),
+            _side(POST4_RUN_ID, phase, combo, "f16-f16", S7H, lengths=lengths))
 
 
 def _qwen(kv: str, rotation: str = ROTATION_ON) -> Side:
-    """Qwen2.5-7B (C6), S2 and S7 pooled over QWEN_LENGTHS (the lengths of its phases):
-    run_post4/phase23 with rotation on, run_rot4/phase24 with rotation off."""
+    """Qwen2.5-7B (C6), S2 and S7 pooled over the lengths of its phase (config.PHASES:
+    QWEN_LENGTHS): run_post4/phase23 with rotation on, run_rot4/phase24 with rotation off."""
     run_id, phase = (POST4_RUN_ID, 23) if rotation == ROTATION_ON else (ROT4_RUN_ID, 24)
-    return _side(run_id, phase, "C6", kv, S2_S7, rotation=rotation, lengths=QWEN_LENGTHS)
+    return _side(run_id, phase, "C6", kv, S2_S7, rotation=rotation,
+                 lengths=_PHASE_LENGTHS[phase])
 
 
 _QWEN_F16, _QWEN_Q4 = _qwen("f16-f16"), _qwen("q4_0-q4_0")
 _QWEN_KONLY, _QWEN_VONLY = _qwen("q4_0-f16"), _qwen("f16-q4_0")
 _QWEN_Q4_ROT_OFF = _qwen("q4_0-q4_0", ROTATION_OFF)
-_QWEN = (f"Qwen2.5-7B (C6, positive control) S2+S7 at {QWEN_LENGTHS[0]}-{QWEN_LENGTHS[-1]} "
-         "tokens")
+_QWEN = (f"Qwen2.5-7B (C6, positive control) S2+S7 at {_QWEN_F16.lengths[0]}-"
+         f"{_QWEN_F16.lengths[-1]} tokens")
 
 # docs/posthoc_plan.md, "4차 사후 탐색 (2026-11-23)", "비교 목록": the 8 comparisons, in its
 # order; a Holm family of their own (the 6 primary ones)

@@ -84,7 +84,9 @@ def _body_builder(sc: Scenario, n: Needle, depth: float, start: int, tok: Tokeni
                   log_hay: Haystack | None, seed: int = SEED,
                   s7_target: Needle | None = None) -> BodyBuilder:
     """`start`: first essay (S4, S7, S7h) or non-blank log line (S6) of the document;
-    `s7_target`: for S7h, the S7 target of the slot."""
+    `s7_target`: for S7h, the S7 target of the slot (ValueError without it)."""
+    if sc is Scenario.S7H and s7_target is None:
+        raise ValueError("an S7h document needs s7_target (the S7 target of its slot)")
     if sc is Scenario.S4:
         return lambda body: build_lookalike_document(essays, n, body, depth, start, tok,
                                                      seed=seed, hay=essay_hay)

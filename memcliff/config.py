@@ -172,8 +172,9 @@ def trial_key(combo_id: str, kv_label: str, scenario: Scenario, length: int,
 
 def ctx_ladder() -> tuple[int, ...]:
     """Server ctx sizes, largest (CTX_SIZE) first: the memory curve's points, and the steps
-    down on OOM of a condition run with --allow-reduced-ctx (without it only CTX_SIZE; a
-    combo with a smaller Combo.ctx starts there, cli._combo_ladder)."""
+    down on OOM of a condition run with --allow-reduced-ctx (without it only the combo's ctx,
+    Combo.ctx: CTX_SIZE, C6 QWEN_CTX; a combo with a smaller Combo.ctx starts the steps there,
+    cli._combo_ladder)."""
     return tuple(sorted({n + CTX_HEADROOM for n in LENGTHS}, reverse=True))
 
 

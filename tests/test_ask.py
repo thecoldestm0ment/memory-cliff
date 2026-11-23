@@ -16,7 +16,7 @@ from memcliff.ask import (
     SPLIT_OVERLAP_TOKENS, AskError, guidance, splittable, split_document, split_verdict,
 )
 from memcliff.cli import main
-from memcliff.config import COMBOS, CTX_SIZE, ROTATION_OFF_VAR, Scenario
+from memcliff.config import COMBOS, CTX_SIZE, QWEN_CTX, ROTATION_OFF_VAR, Scenario
 from memcliff.runner import REQUEST_TIMEOUT_S, build_payload, extract_top2
 from memcliff.server import ServerFeatures, parse_server_log
 from memcliff.tasks import ANSWER_INSTRUCTION, Task
@@ -226,6 +226,28 @@ def test_starts_a_server_as_the_experiment_does_and_stops_it(llama, servers, doc
     assert srv.stopped
     assert fake.tok_urls == ["http://127.0.0.1:8093"]
     assert [c["url"] for c in fake.calls] == ["http://127.0.0.1:8093/completion"]
+
+
+def test_qwen_server_starts_at_its_combo_ctx(monkeypatch, llama, servers, doc, capsys):
+    # C6 (Qwen2.5-7B) runs at its own server ctx (Combo.ctx, QWEN_CTX): llama.cpp caps a
+    # larger -c to the model's 32,768-token training context, so CTX_SIZE fails the slot check
+    started, _, opts = servers
+    qwen = COMBOS["C6"]
+    (Path(opts[opts.index("--models") + 1]) / qwen.model.gguf_file).write_bytes(b"GGUF")
+    fake_server = cli.LlamaServer
+
+    def capped(cmd, *args, **kwargs):
+        srv = fake_server(cmd, *args, **kwargs)
+        n = cmd[cmd.index("-c") + 1]
+        srv.log = srv.log.replace(SLOT_LINE.format(n=n), SLOT_LINE.format(n=min(int(n), QWEN_CTX)))
+        return srv
+
+    monkeypatch.setattr(cli, "LlamaServer", capped)
+    llama(answer("4817305"))
+    assert main(ask_args(doc, "--model-id", qwen.model.id, "--kv", "q4_0-q4_0", *opts)) == 0
+    [srv] = started
+    assert srv.cmd[srv.cmd.index("-c") + 1] == str(qwen.ctx) == str(QWEN_CTX) == "32768"
+    assert "ctx 32768" in capsys.readouterr().err and srv.stopped
 
 
 def test_server_with_other_kv_types_is_refused(llama, servers, doc, capsys):

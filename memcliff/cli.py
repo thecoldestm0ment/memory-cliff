@@ -97,9 +97,10 @@ Commands, in the order docs/runbook.md uses them:
                 (nothing started; --model-id and --kv then only name its setting for the
                 length check; a host other than this machine gets a notice that the whole
                 document is sent there); else --model-id ID --kv K-V start one as a condition
-                does (server_command at ctx 131072, --gpus, --port, slot ctx and K/V types checked)
-                and stop it at the end. --split asks again on pieces of at most 30,720 tokens
-                cut at line boundaries, overlapping by at least 512; --json prints JSON
+                does (server_command at the combo's server ctx, 131072 but C6 32768, --gpus,
+                --port, slot ctx and K/V types checked) and stop it at the end. --split asks
+                again on pieces of at most 30,720 tokens cut at line boundaries, overlapping
+                by at least 512; --json prints JSON
   export-demo   at home: demo/data.js, the data of the offline demo page demo/index.html
                 (memcliff/demo_export.py) from --run RUN=TASKS (default run1=tasks): per
                 model, KV condition and scenario every wrong answer and 2 correct ones per
@@ -231,7 +232,7 @@ from memcliff import memory
 from memcliff.config import (
     COMBOS, CTX_HEADROOM, CTX_SIZE, DEFAULT_TASKS_DIR, DEPTHS, LENGTHS, MEMORY_CURVE_CTXS,
     MEMORY_LONG_DEPTH_IDX, MEMORY_LONG_REP, MEMORY_LONG_SCENARIO, PHASES, POSTHOC_PHASES,
-    REGISTERED_PHASES, REGISTERED_RUN_ID, REPLICATION_SETS, REPS, RESERVE_GIB,
+    QWEN_CTX, REGISTERED_PHASES, REGISTERED_RUN_ID, REPLICATION_SETS, REPS, RESERVE_GIB,
     ROTATION_OFF_PHASES, ROTATION_OFF_VAR, SEED, Combo, KVSpec, Phase, Scenario, ctx_ladder,
     lengths_for_ctx, trial_key,
 )
@@ -278,8 +279,8 @@ UNIFIED_MEMORY_VAR = "GGML_CUDA_ENABLE_UNIFIED_MEMORY"
 GPU_COMMANDS = frozenset({"check", "run", "dry-run", "copy-check", "rerun-subset",
                           "placement-check", "memory-curve"})
 RETRY_OOM_ALONE = (f"--retry-oom goes only with --allow-reduced-ctx: without it nothing is left "
-                   f"out as out of memory (every trial not yet recorded is tried again at ctx "
-                   f"{CTX_SIZE}), so leave --retry-oom out")
+                   f"out as out of memory (every trial not yet recorded is tried again at the "
+                   f"combo's server ctx, {CTX_SIZE} but C6 {QWEN_CTX}), so leave --retry-oom out")
 
 # FlashAttention K/V combinations the CUDA build must contain (design 6-5)
 REQUIRED_FA_QUANTS = ("f16-f16", "q8_0-q8_0", "q4_0-q4_0", "q4_0-f16", "f16-q4_0", "q8_0-q4_0")
@@ -801,7 +802,8 @@ class Job:
     binary: Path
     model_path: Path
     port: int
-    # --allow-reduced-ctx: step down config.ctx_ladder() on out of memory (else CTX_SIZE only)
+    # --allow-reduced-ctx: step down from the combo's ctx on out of memory (_combo_ladder; else
+    # the combo's ctx only, Combo.ctx)
     allow_reduced_ctx: bool = False
     retry_oom: bool = False   # with allow_reduced_ctx: also retry an "ok" line's oom_lengths
     request_timeout_s: float = REQUEST_TIMEOUT_S   # one trial's request (--request-timeout)
@@ -960,7 +962,10 @@ def _start_with_ladder(start: Callable[[int], object],
 
     Returns {"status": "ok", "ctx_used", "oom_lengths": LENGTHS that do not fit ctx_used,
     "server": what start returned}, or {"status": "oom", "ctx_used": None,
-    "oom_lengths": all LENGTHS, "server": None} when every step is out of memory."""
+    "oom_lengths": all LENGTHS, "server": None} when every step is out of memory.
+    "oom_lengths" is over the global config.LENGTHS, not a phase's lengths (C6: QWEN_LENGTHS),
+    and informational only: _run_one_condition does not read it; its status line records
+    the lengths of its own pending trials that did not fit."""
     steps = list(ctx_ladder() if ladder is None else ladder)
     for i, ctx in enumerate(steps):
         try:
@@ -2002,10 +2007,11 @@ def _remote_url_notice(url: str) -> str | None:
 @contextmanager
 def _ask_server(args: argparse.Namespace) -> Iterator[str]:
     """The base URL of the llama-server ask uses: --url as given (nothing started), or one
-    started as a condition starts it (server_command at CTX_SIZE with --kv, --gpus, --port;
-    slot context and K/V types checked after the start, the K/V types again at the end since
-    llama.cpp logs a CUDA fallback at the first kernel call) and stopped at the end. Its log
-    goes to a temporary file (the start error shows its tail)."""
+    started as a condition starts it (server_command at the combo's server ctx, Combo.ctx:
+    CTX_SIZE, C6 QWEN_CTX, with --kv, --gpus, --port; slot context and K/V types checked
+    after the start, the K/V types again at the end since llama.cpp logs a CUDA fallback at
+    the first kernel call) and stopped at the end. Its log goes to a temporary file (the start
+    error shows its tail)."""
     if args.url:
         yield args.url.rstrip("/")
         return
@@ -2020,13 +2026,13 @@ def _ask_server(args: argparse.Namespace) -> Iterator[str]:
     fd, log = tempfile.mkstemp(prefix="memcliff_ask_", suffix=".log")
     os.close(fd)
     gpus = tuple(args.gpus or ())
-    cmd = server_command(binary, model, args.kv, CTX_SIZE, args.port, feats, gpus=gpus)
+    cmd = server_command(binary, model, args.kv, combo.ctx, args.port, feats, gpus=gpus)
     with LlamaServer(cmd, Path(log), args.port,
                      env=server_env(gpus=gpus, uuids=getattr(args, "gpu_uuids", ()))) as srv:
-        _note(f"llama-server 시작: {model.name}, KV {args.kv.label}, ctx {CTX_SIZE} "
+        _note(f"llama-server 시작: {model.name}, KV {args.kv.label}, ctx {combo.ctx} "
               f"(로그 {log})")
         info = srv.start()
-        check_ctx(info, CTX_SIZE)
+        check_ctx(info, combo.ctx)
         check_kv(info, args.kv)
         yield f"http://127.0.0.1:{args.port}"
         check_kv(parse_server_log(srv.read_log()), args.kv)
@@ -2503,7 +2509,8 @@ def _parser() -> argparse.ArgumentParser:
                         help=f"llama-server port (default: {DEFAULT_PORT})")
     resume = argparse.ArgumentParser(add_help=False)     # the commands that run conditions
     resume.add_argument("--allow-reduced-ctx", action="store_true",
-                        help=f"if llama-server is out of memory at ctx {CTX_SIZE}, start it "
+                        help=f"if llama-server is out of memory at the combo's server ctx "
+                             f"({CTX_SIZE}, C6 {QWEN_CTX}), start it "
                              "smaller and run the lengths that fit (the old ladder; their trials "
                              "pair with nothing at full ctx). Default: the condition ends "
                              "\"oom\" with nothing run smaller, and the same command tries it "
