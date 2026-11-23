@@ -1433,3 +1433,104 @@ def test_h4_grouping_and_char_match_histogram(): ...
 4. 테스트: 4차 비교의 쪽·짝 수(S7h 200, Qwen 200), 무리별 Holm, 회전 확인, 1~3차 출력 불변, 실행 순서서 17단계 명령이 실제 옵션으로 파싱되는지
 
 **커밋:** `feat: analyze-posthoc batch 4; runbook step 17`
+
+
+---
+
+## 5차 사후 탐색 (2026-11-24, 4차 실행 중에 정함)
+
+`docs/posthoc_plan.md`의 "5차 사후 탐색 (2026-11-23)" 절(커밋 `f5753aa`, 실행 전에 고정)이 실험·비교·읽기 규칙의 기준이다. "사후 탐색 공통 제약"(Task 24 위), 3차·4차의 추가 제약이 그대로 적용되고, 다음이 더해진다:
+- **이미 있는 자료와 출력은 바뀌면 안 된다**: 기본 과제(S1~S7)·S7h·재확인 세트의 바이트 고정 테스트, 등록 `analyze`(run1), 사후 1·2차·3차·4차의 비교 목록·Holm 무리·출력 키와 값, `verify.PLANNED_JOBS`, `scripts/make_figures.py`와 `scripts/reanalyze.py`의 결과, C1·C3의 `dry-run`·`placement-check` 조건과 시나리오
+- `TASKS_GENERATOR`는 그대로 2이다 (올리면 서버의 기존 과제 폴더가 모두 거부된다)
+- 새 시나리오 `S8`, 단계 25~27, run-id `run_post5`(모두 회전 켬)
+- 자료 EVTX-ATTACK-SAMPLES `evtx_data.csv`: `https://raw.githubusercontent.com/sbousseaden/EVTX-ATTACK-SAMPLES/ed4832530e363c153535100047db8e4b05546d3d/evtx_data.csv`, 4,262,506 B, sha256 `9220b0725221244a6b61dff8dabbf382831c0fcc2ad9d261ae60cb1f2b082fff`, GPL-3.0. 자료(`data/sysmon/`)와 그것으로 만든 과제 파일은 커밋하지 않는다(`.gitignore`의 `data/`, `tasks/`). 시험용 CSV는 **합성**으로 만든다
+- 실제 자료가 있어야 하는 테스트는 `data/sysmon/evtx_data.csv`가 없으면 건너뛴다(`pytest.mark.skipif`). 구현할 때는 `scripts/fetch_data.sh sysmon`으로 받아 그 테스트도 돌린다
+
+**검토 초점** (어느 과제의 기본 테스트로도 잘 안 잡히는 것, 해당 과제에 테스트를 넣는다):
+1. 문서 가장자리의 아주 긴 줄(실제 자료 최대 약 5,800자): 통째로 빠져 문서가 짧아지지 않고 잘려서 들어간다 (Task 38)
+2. 모델이 `Hashes` 값 전체(`SHA1=…,MD5=…,SHA256=…,IMPHASH=…`)나 `SHA256=` 붙은 꼴, 소문자로 답함: 정답 (Task 38)
+3. 모델이 해시 앞 32자리만 답함: `partial`이지 `in_document`가 아니다 (Task 38)
+4. 25칸 모두 2K 길이에서 만들어진다(정답 줄이 길어도): 글자 3개에 토큰 1개꼴 가짜 토크나이저로 실제 자료의 25칸 × 2048을 만든다 (Task 38)
+5. `n_predict` 키가 없는 1~4차 기록을 지금 코드가 그대로 읽고 이어서 실행한다 (Task 39)
+
+### Task 38: S8 실제 Sysmon 로그 해시 과제
+
+**Files:** `scripts/fetch_data.sh`, `memcliff/sysmon.py`(새), `memcliff/config.py`(`Scenario.S8`만), `memcliff/tasks.py`, `memcliff/scoring.py`, `memcliff/cli.py`(`gen-tasks`만), `tests/fixtures/sysmon_tiny.csv`(새, 합성), `tests/test_sysmon.py`(새), `tests/test_scoring.py`, `tests/test_tasks.py`, `tests/test_scripts.py`, `tests/test_cli.py`
+
+**Interfaces (Task 39·40이 쓴다):** `config.Scenario.S8 = "S8"`; `sysmon.SysmonLog`, `sysmon.load_sysmon(path)`, `sysmon.S8_ERROR_KINDS`, `sysmon.s8_error_kind(prompt, answer, distractors, output) -> str`; `build_tasks(..., sysmon=SysmonLog | None)`
+
+**내용:**
+1. `scripts/fetch_data.sh sysmon`: 위 주소를 받아 `data/sysmon/evtx_data.csv`에 둔다. 받은 파일의 크기와 sha256이 위 값과 다르면 `die`하고 대상 자리에 아무것도 남기지 않는다. 이미 맞는 파일이 있으면 받지 않고 "already complete". 받기 전에 출처·GPL-3.0·"자료와 과제 파일은 커밋하지 않는다"를 알리는 NOTICE를 찍는다. `all`은 essays, logs, sysmon. 맨 위 사용법 주석과 `-h`에 `sysmon`을 더한다
+2. `memcliff/sysmon.py`:
+   - 상수 `SYSMON_URL`, `SYSMON_BYTES = 4262506`, `SYSMON_SHA256`, `SYSMON_PATH = "data/sysmon/evtx_data.csv"`, `S8_N_CANDIDATES = 111`
+   - `SYSMON_FIELDS` (이 순서 그대로; 실제 자료 머리줄에 모두 있다): `SystemTime, Computer, Channel, EventID, RuleName, UtcTime, ProcessGuid, ProcessId, Image, FileVersion, Description, Product, Company, OriginalFileName, CommandLine, CurrentDirectory, User, LogonGuid, LogonId, TerminalSessionId, IntegrityLevel, Hashes, ParentProcessGuid, ParentProcessId, ParentImage, ParentCommandLine, ImageLoaded, Signed, Signature, SignatureStatus, Protocol, Initiated, SourceIp, SourceHostname, SourcePort, DestinationIp, DestinationHostname, DestinationPort, TargetFilename, CreationUtcTime, EventType, TargetObject, Details, SourceProcessGuid, SourceProcessId, SourceImage, TargetProcessGuid, TargetProcessId, TargetImage, GrantedAccess, CallTrace, SubjectUserSid, SubjectUserName, SubjectDomainName, SubjectLogonId, TargetUserSid, TargetUserName, TargetDomainName, TargetLogonId, LogonType, LogonProcessName, AuthenticationPackageName, WorkstationName, IpAddress, IpPort, ShareName, ShareLocalPath, RelativeTargetName, ObjectType, AccessMask, AccessList, ServiceName, ImagePath, ServiceType, StartType, AccountName, PipeName, Query, QueryName, QueryResults`. 여기 없는 열(`EVTX_FileName`, `EVTX_Tactic`, 이름 없는 첫 열, 이벤트 머리의 `ProcessID` 등)은 줄에 넣지 않는다
+   - `render_event(row: Mapping[str, str]) -> str`: `SYSMON_FIELDS` 순서로 `이름=값`을 빈칸 하나로 잇는다. 값은 `[\r\n\t]+`를 빈칸 하나로 바꾸고 양끝 공백을 뗀 것, 빈 값의 필드는 뺀다. 머리줄에 없는 필드도 뺀다. `Hashes`는 원문 그대로(대문자)
+   - `@dataclass(frozen=True) S8Target(line_idx: int, image: str, utc_time: str, process_id: str, sha256: str)` (`sha256`은 소문자, 나머지는 원문)
+   - `@dataclass(frozen=True) SysmonLog(lines: tuple[str, ...], candidates: tuple[S8Target, ...])` — `lines`는 CSV 행 순서로 행마다 `render_event` 한 줄
+   - `parse_sysmon(text: str) -> SysmonLog`, `load_sysmon(path: Path, check_sha: bool = True) -> SysmonLog` (파일 바이트의 sha256이 `SYSMON_SHA256`과 다르면 두 값을 적은 `ValueError`). `csv.field_size_limit`을 충분히 올린다
+   - 후보(파일 순서): `EventID`(양끝 공백 뗀 값)가 `"1"`이고 `Hashes`에 `SHA256=`+64자리 16진수가 있으며, 그 SHA256이 **파일 원문 전체**에서(대소문자 무시) 한 번만 나오고, (`UtcTime`, `ProcessId`, `Image`)가 전체 행에서 하나뿐인 행
+   - `s8_slot_target(log: SysmonLog, depth_idx: int, rep: int) -> S8Target`: `k = depth_idx * REPS + rep`, `n = len(log.candidates)`, `log.candidates[round(k * (n - 1) / (len(DEPTHS) * REPS - 1))]` (파이썬 `round`, 짝수 쪽 반올림). 실제 자료에서 k=0 → 0, k=6 → 28, k=18 → 82, k=24 → 110
+   - `s8_question(t: S8Target) -> str`: `f"What is the SHA256 hash of the process {t.image} started at {t.utc_time} with process ID {t.process_id}?"`
+   - `make_s8_needle(log: SysmonLog, depth_idx: int, rep: int) -> Needle`: `Needle(Scenario.S8, key=t.image, value=t.sha256, sentence=log.lines[t.line_idx], question=s8_question(t))`
+   - `build_sysmon_document(log: SysmonLog, target: S8Target, body_tokens: int, depth: float, tok: Tokenizer, counts: dict[str, int] | None = None) -> tuple[str, tuple[str, ...]]`: 아래 알고리즘. 반환은 (문서, 방해 값). `counts`는 줄 토큰 수 캐시(같은 로그로 여러 문서를 만들 때 넘긴다)
+     ```
+     T = 정답 줄, t = count(T)
+     before = round(depth * max(body_tokens - t, 0)); after = max(body_tokens - t - before, 0)
+     앞쪽: 줄 line_idx-1, -2, ... (고리: 0 다음은 마지막 줄) 를 count 합이 before를 넘지 않는 동안 붙인다.
+           남은 틈 g > 0 이면 다음 줄의 끝부분(접미사) round(g * len(줄) / count(줄))자를 맨 앞에 붙인다 (0자 이하면 붙이지 않는다)
+     뒤쪽: 줄 line_idx+1, +2, ... 를 같은 규칙으로, 마지막 줄은 앞부분(접두사)
+     어느 쪽도 정답 줄까지 한 바퀴를 돌지 않는다 (돌아야 하면 ValueError)
+     문서 = 앞쪽 줄들 + [T] + 뒤쪽 줄들, "\n"으로 잇는다
+     ```
+     방해 값: 문서에서 `SHA256=([0-9A-Fa-f]{64})(?![0-9A-Fa-f])`의 값 중 정답이 아닌 것, 소문자, 문서 순서, 중복 없이
+   - `S8_ERROR_KINDS = ("correct", "refusal", "matched_distractor", "other_hash_same_line", "in_document", "partial", "fabricated")`, `s8_error_kind(prompt: str, answer: str, distractors: tuple[str, ...], output: str) -> str`: `scoring.score(S8, …)`로 채점해 이 순서로 처음 맞는 것: 정답 → `correct`; 추출 없음 → `refusal`; `matched_distractor` → `matched_distractor`; 추출값이 정답 줄(프롬프트에서 `SHA256=<정답>`이 든 줄, 대소문자 무시)의 `Hashes` 안 SHA256이 아닌 값(SHA1·MD5·IMPHASH 등) 중 하나 → `other_hash_same_line`; 추출값이 프롬프트의 최대 16진수 연속(8자 이상, 앞뒤가 16진수가 아님, 소문자) 중 하나 → `in_document`; `char_match >= scoring.PARTIAL_THRESHOLD` → `partial`; 나머지 → `fabricated`
+3. `config.Scenario.S8 = "S8"` (주석: 실제 Sysmon 로그의 SHA256, 사후 5차)
+4. `tasks.py`: `_BODY_BUILT`에 S8. `build_tasks(..., sysmon: SysmonLog | None = None)`: S8이 있는데 `sysmon`이 없으면 `ValueError("S8 tasks need sysmon")`. S8의 바늘은 `make_s8_needle`, 문서는 `_body_builder`의 S8 분기(`build_sysmon_document`, 줄 토큰 수 캐시는 시나리오마다 하나)로 `_fit_prompt`를 거친다. S8은 `seed`·`doc_shift`·`slot_start`를 쓰지 않는다(독스트링에 적는다). `Task.answer`는 소문자 SHA256, `Task.distractors`는 방해 값. `Task`의 필드는 바꾸지 않는다
+5. `scoring.py`: S8은 64자리 16진수(앞뒤가 16진수 아님, 대소문자 무시) 첫 것, 없으면 S3과 같은 8자 이상 가장 긴 16진수, 소문자 비교. `char_match`는 S3처럼. `matched_distractor`는 S4·S7·S7h·S8. 모듈 독스트링에 S8(사후 5차, 등록 실행 뒤 추가)을 더한다. S1~S7h의 채점은 그대로
+6. `cli.py` `gen-tasks`: `--sysmon` (기본 `data/sysmon/evtx_data.csv`, 도움말 "Sysmon CSV for S8"). 만들 것에 S8이 있으면 파일이 없을 때 `SetupError`(“run scripts/fetch_data.sh sysmon” 포함), `load_sysmon`의 sha256 불일치도 `SetupError`. 출력 줄은 다른 시나리오와 같은 꼴(`tasks/<모델>/S8.jsonl: 200 tasks, sha256 <앞 16자리>, …`)
+7. 테스트:
+   - 합성 CSV(행 10여 개, 실제와 같은 열 이름 일부와 `EVTX_FileName`·`EVTX_Tactic`·이름 없는 첫 열·`ProcessID` 포함, 줄바꿈·탭이 든 값, 빈 값, SHA256이 두 번 나오는 행, 키가 겹치는 행): `render_event`의 필드 순서·뺀 열·공백 처리, 후보 규칙(각 제외 사유마다 하나씩), `s8_slot_target`의 인덱스 공식, 질문 문장
+   - `build_sysmon_document` (가짜 토크나이저): 정답 줄이 잘리지 않고 한 번 나옴, 위치 0이면 첫 줄·1이면 마지막 줄, 0.5면 앞뒤 토큰이 대략 같음, 가장자리 줄만 잘림(가운데 줄은 원문 그대로), 아주 긴 가장자리 줄(검토 초점 1), 고리 넘김, 한 바퀴를 넘으면 `ValueError`, 방해 값 규칙(정답 제외, 소문자, 순서, 중복 없음), 같은 칸은 길이가 늘어도 짧은 문서의 줄들을 그대로 품음
+   - `build_tasks` S8: 200과제(8길이 × 25), 프롬프트 ±16, 결정성, `sysmon` 없이 `ValueError`, 기존 시나리오 바이트 고정 테스트 통과
+   - 채점 S8: 정답(대문자 답, `SHA256=` 붙은 답, `Hashes` 전체 답 — 검토 초점 2), 방해 값 → `matched_distractor`, 앞 32자리만 → `partial`(검토 초점 3), 엉뚱한 64자리, 거절. `s8_error_kind`의 일곱 종류 각각
+   - 실제 자료(없으면 건너뜀): sha256·크기, 4,633줄, 후보 111개, k=0·6·18·24의 인덱스, `SYSMON_FIELDS`가 모두 머리줄에 있음, 어느 줄에도 ` ProcessID=`·`EVTX_`가 없음, 후보 줄에 `SHA256=<대문자 정답>`, 글자 3개에 토큰 1개꼴 가짜 토크나이저로 25칸 × 2048과 한 칸 × 129024를 만듦(검토 초점 4)
+   - `fetch_data.sh`: `sysmon`이 사용법에 있음, 맞는 파일이 있으면 받지 않음, 크기·sha256이 다르면 멈춤(내려받기는 가짜 `curl`이나 `file://` 주소로, 기존 시험 방식을 따른다)
+   - `gen-tasks`: `--sysmon` 파일 없음·sha256 불일치 오류 문구
+
+**커밋:** `feat: S8 scenario (real Sysmon log, SHA256 of a real process record), fetch_data sysmon`
+
+### Task 39: 단계 25~27, S8 생성 상한 160
+
+**Files:** `memcliff/config.py`, `memcliff/runner.py`, `memcliff/ask.py`(독스트링), (필요하면 `memcliff/cli.py`), `tests/test_config.py`, `tests/test_runner.py`, `tests/test_cli.py`
+
+**Interfaces:** Task 38의 `Scenario.S8`을 쓴다. Task 40이 `PHASES`의 25~27을 쓴다.
+
+**내용:**
+1. `config.py`: `S8_N_PREDICT = 160`, `n_predict_for(scenario: Scenario | str) -> int` (S8이면 `S8_N_PREDICT`, 아니면 `N_PREDICT`). `PHASES`에 `Phase(25, "C3", F16_Q4_KVS, (Scenario.S6,))`, `Phase(26, "C3", F16_Q4_KVS, (Scenario.S8,))`, `Phase(27, "C1", F16_Q4_KVS, (Scenario.S8,))` (주석: 사후 5차, `run_post5`, 회전 켬). `POSTHOC_PHASES`에 25·26·27. `POSTHOC_BATCH12_PHASES`, `ROTATION_OFF_PHASES`는 그대로
+2. `runner.build_payload`: `"n_predict": n_predict_for(task.scenario)`. 기록 한 줄마다 `"n_predict"` 키(그 요청의 상한)를 더한다. 이 키가 없는 이전 기록은 지금처럼 읽히고, 이어서 실행의 완료 판단도 그대로다
+3. `ask.py` 독스트링의 "n_predict 64"를 "n_predict 64 (S8 160)"으로
+4. `_model_scenarios`는 이제 Gemma 12B에 S6·S8, Llama 3.1 8B에 S8을 더한다. `_check_scenarios`(C1·C3의 `dry-run`·`placement-check`)는 그대로여야 한다
+5. 테스트: 단계 표(27행), 사후 시도 수 25·26·27: 각 400, 단계 25~27의 `run` 칸 목록(1시나리오 × 8길이 × 25, KV 2개), `max(LENGTHS) + S8_N_PREDICT < CTX_SIZE`, 시나리오마다 `build_payload`의 `n_predict`(S8 160, 나머지 64), 기록의 `n_predict` 키, `n_predict` 없는 기록 파일로 이어서 실행(검토 초점 5), C1·C3의 `dry-run` 조건·시나리오 불변, 기존 단계의 `run` 칸 목록 불변
+
+**커밋:** `feat: phases 25-27 (post-hoc batch 5), S8 n_predict 160 recorded per request`
+
+### Task 40: 5차 비교 무리와 오답 종류 표, 실행 순서서 18단계
+
+**Files:** `memcliff/posthoc.py`, `memcliff/cli.py`(`analyze-posthoc`의 콘솔 표, 필요하면), `docs/runbook.md`, `tests/test_posthoc.py`, (실행 순서서 테스트가 있는 곳)
+
+**내용:**
+1. `posthoc.py`: `POST5_RUN_ID = "run_post5"`. `DISTRACTOR_SCENARIOS`에 `"S8"` (1~4차 표에는 S8 쪽이 없어 값이 바뀌지 않는다). `POSTHOC_BATCH5_COMPARISONS` = `docs/posthoc_plan.md` 5차 "비교 목록" 그대로: `gemma_q4_vs_f16_S6`(단계 25 C3 S6), `gemma_q4_vs_f16_S8`(단계 26 C3 S8), `llama8b_q4_vs_f16_S8`(단계 27 C1 S8), 모두 주, A = q4_0-q4_0, B = f16-f16, 길이 8개, 200쌍
+2. `analyze_posthoc(..., batch5=POSTHOC_BATCH5_COMPARISONS)`: 5차 Holm(주 3)·interim, `summary.json`의 `"batch5"`(`"batch4"` 뒤, 같은 꼴: plan, exploratory, method, holm, interim, interim_reasons, status_counts, comparisons, tables, 그리고 아래 `reference`), `BATCH5_TABLES = {"comparisons": "comparisons_batch5.csv", "success_by_length": "success_by_length_batch5.csv", "errors_by_length": "errors_by_length_batch5.csv", "reference_by_length": "reference_by_length_batch5.csv"}`. `has_errors`와 콘솔 표에 5차를 더한다. 1~4차의 키와 값은 그대로(테스트)
+3. `errors_by_length_batch5.csv`: S8 쪽마다(상태 ok) 열 `run_id, job, combo, kv, scenario, length, n_valid` + `S8_ERROR_KINDS` 일곱 개의 개수(합 = `n_valid`). 유효한 시도마다 그 과제 파일(작업 폴더 `tasks/<모델>/S8.jsonl`)의 프롬프트·정답·방해 값과 출력으로 `s8_error_kind`. 과제 파일이 없거나 과제 키가 없으면 그 쪽은 행을 내지 않고 `batch5.errors_problems`에 적는다
+4. 기술 비교용 `reference_by_length_batch5.csv` (`_length_table`과 같은 열, 검정 없음): run1 단계 1 C1 f16-f16 S3, run1 단계 4 C3 f16-f16 S3, run_post4 단계 21 C3 f16-f16 S7h, run1 단계 5 C1 f16-f16 S6, run1 단계 5 C1 q4_0-q4_0 S6. 읽지 못한 쪽은 빠지고, `batch5.reference`에 쪽마다 (run_id, phase, combo, kv, scenario, status)를 적는다
+5. `docs/runbook.md` 18단계 (한국어, 17단계와 같은 꼴, "한 줄씩 붙여 넣는다", 서버에서; 4차 두 창이 모두 끝나고 4차 묶음을 만든 뒤):
+   - 준비: `git pull`, `git log -1 --oneline`, `bash scripts/fetch_data.sh sysmon`(약 4.3 MB, GPL-3.0 안내), `ls -l data/logs/openssh.log`(없으면 `bash scripts/fetch_data.sh logs`), `sha256sum data/logs/openssh.log`(`89eee9e36c182722f9fadc6e5617a4818ffc66109e7e222b8f9e8b78fc3aa2f3`이어야 하고, 다르면 멈추고 집으로), `python -m pytest -q`(sysmon 자료를 받은 뒤라 S8 실제 자료 시험도 돈다), `python -m memcliff check --gpus 0,1 --run-id run_post5`
+   - 과제 만들기 (어떤 `run`도 돌고 있지 않을 때, `--scenarios` 꼭): `gen-tasks --model-id gemma3-12b-q4km --scenarios S6,S8 --gpus 0,1`(출력 두 줄의 sha256 적기), `date`, `gen-tasks --model-id llama31-8b-q4km --scenarios S8 --gpus 0,1`, `date`(Llama 3.1 채팅 틀의 날짜, 17단계와 같은 주의). 기존 과제 파일은 바이트 그대로, manifest에 항목만 더해진다
+   - 창 A (약 9.5시간): `echo "rot=..."`(unset), `python -m memcliff run --phases 25,27 --gpus 0,1 --port 8090 --run-id run_post5 2>&1 | tee -ai results/console_post5_A.log`
+   - 창 B (약 6.5시간): `echo`, `python -m memcliff run --phases 26 --gpus 2,3 --port 8091 --run-id run_post5 2>&1 | tee -ai results/console_post5_B.log`
+   - 확인은 9단계와 같다(`ctx` 모두 `131072`). S8 상한 확인: 단계 26·27의 기록에서 `"n_predict": 160`만 나오는지 보는 `grep` 한 줄(실제 기록 파일 경로로)
+   - 묶기 `bundle --run-id run_post5`, 집 `E:\memcliff-results\batch5`로 scp(묶음 1개 + `tasks/gemma3-12b-q4km`, `tasks/llama31-8b-q4km`), `Get-FileHash`, 묶음 풀기(`results/run_post5`), 과제 폴더 넣기(17단계와 같은 꼴: `tasks_before_batch5` 백업, `sha256sum`, `cp`, `sha256sum -c`, `FAILED`면 되돌리고 `analyze-posthoc`를 돌리지 않는다), `analyze-posthoc`(5차는 `batch5`와 `*_batch5.csv`)
+   - 확인 도우미(16단계)는 5차 자료에 쓰지 않는다. 과제 파일은 GPL 자료를 담으므로 저장소나 공개 페이지에 올리지 않는다
+6. 테스트: 5차 비교의 쪽·짝 수(200), 무리별 Holm(주 3), interim, 오답 종류 표(가짜 S8 실행 폴더와 과제 파일, 종류 합 = n_valid, 과제 파일 없음), 기준 표(없는 쪽은 빠지고 상태가 남음), 1~4차 출력 불변, `has_errors`, 실행 순서서 18단계 명령이 실제 옵션으로 파싱되는지
+
+**커밋:** `feat: analyze-posthoc batch 5 (S8 error kinds, reference table); runbook step 18`
