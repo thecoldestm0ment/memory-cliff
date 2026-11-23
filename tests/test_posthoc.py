@@ -5,7 +5,7 @@ import csv
 import json
 import re
 import shlex
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pandas as pd
@@ -18,18 +18,19 @@ from memcliff.analysis import (
 from memcliff.cli import main
 from memcliff.config import (
     COMBOS, DEFAULT_TASKS_DIR, DEPTHS, LENGTHS, PHASES, POSTHOC_BATCH12_PHASES, POSTHOC_PHASES,
-    REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS, REPLICATION_TASKS_DIR, REPS, SEED,
-    Scenario, trial_key,
+    QWEN_LENGTHS, REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS,
+    REPLICATION_TASKS_DIR, REPS, ROTATION_OFF_PHASES, SEED, Scenario, trial_key,
 )
 from memcliff.memory import MemPoint
 from memcliff.posthoc import (
-    ERROR, NOT_RUN, OK, POSTHOC_BATCH3_COMPARISONS, POSTHOC_COMPARISONS, PooledComparison,
-    PosthocComparison, Side, analyze_posthoc, f16_rotation_check, rotation_of,
+    ERROR, NOT_RUN, OK, POSTHOC_BATCH3_COMPARISONS, POSTHOC_BATCH4_COMPARISONS,
+    POSTHOC_COMPARISONS, PooledComparison, PosthocComparison, Side, analyze_posthoc,
+    f16_rotation_check, rotation_of,
 )
 from memcliff.tasks import Task, task_key, write_tasks
 
 ROOT = Path(__file__).resolve().parent.parent
-MODEL = {combo: COMBOS[combo].model.id for combo in ("C1", "C3", "C4", "C5")}
+MODEL = {combo: COMBOS[combo].model.id for combo in ("C1", "C3", "C4", "C5", "C6")}
 ANSWERS = {"S1": "smoked paprika", "S2": "4817305", "S3": "0123456789abcdef0123456789abcdef"}
 WRONG = {"S1": "I don't know.", "S2": "1234567", "S3": "fedcba9876543210fedcba9876543210"}
 CELLS = [(n, d, r) for n in LENGTHS for d in range(len(DEPTHS)) for r in range(REPS)]
@@ -234,6 +235,31 @@ def test_side_and_comparison_reject_bad_values():
     with pytest.raises(ValueError):       # pairs by scenario: both sides need the same ones
         PosthocComparison("x", "primary", a, Side("run1", "phase1", "C1", Q4, ("S2",), "tasks",
                                                   "on"), "")
+
+
+def test_side_lengths():
+    # a side's lengths: the experiment's (config.LENGTHS) unless it names fewer (batch 4's
+    # Qwen2.5-7B: QWEN_LENGTHS); both sides of a comparison pair over the same lengths
+    a = Side("run1", "phase1", "C1", F16, ("S1",), "tasks", "on")
+    assert a.lengths == LENGTHS
+    short = replace(a, lengths=QWEN_LENGTHS)
+    assert short.lengths == (2048, 4096, 8192, 16384) and short != a
+    for bad in ((), (2048, 3000), (4096, 2048), (2048, 2048)):
+        with pytest.raises(ValueError):
+            replace(a, lengths=bad)
+    with pytest.raises(ValueError):
+        PosthocComparison("x", "primary", short, replace(a, kv=Q4), "")
+    assert PosthocComparison("x", "primary", short, replace(short, kv=Q4), "").a is short
+    parts = tuple((replace(short, tasks_dir=t), replace(short, kv=Q4, tasks_dir=t))
+                  for t in ("tasks_rep2", "tasks_rep3"))
+    assert PooledComparison("x", "primary", parts, "").task_sets == ("tasks_rep2", "tasks_rep3")
+    with pytest.raises(ValueError):       # a part pairs over other lengths than the others
+        PooledComparison("x", "primary", (parts[0], (replace(a, tasks_dir="tasks_rep3"),
+                                                     replace(a, kv=Q4, tasks_dir="tasks_rep3"))),
+                         "")
+    with pytest.raises(ValueError):       # the two sides of a part differ
+        PooledComparison("x", "primary", (parts[0], (parts[1][0], replace(
+            parts[1][1], lengths=LENGTHS))), "")
 
 
 # ---------------------------------------------------------------- pairs and counts
@@ -706,8 +732,8 @@ def test_batch_1_2_outputs_do_not_change_with_batch_3(world, tmp_path):
     after = analyze_posthoc(results, tmp_path / "after", base_dir=tmp_path)
     assert BY_ID(after["batch3"])["gemma_q4_vs_f16_S1_rep_pooled"]["status"] == OK
     assert after["memory_curves"]["fit_lengths"]
-    # the batch 1-2 keys, in order, then only the new ones
-    assert list(after) == BATCH12_KEYS + ["batch3", "memory_curves"]
+    # the batch 1-2 keys, in order, then only the new ones (batch 4 last)
+    assert list(after) == BATCH12_KEYS + ["batch3", "memory_curves", "batch4"]
     for key in BATCH12_KEYS:
         if key != "created":
             assert after[key] == before[key], key
@@ -1407,6 +1433,487 @@ def test_distractor_scenarios_include_s7h():
     assert posthoc._matched_distractor(df).tolist() == [True, False, True, False, False]
 
 
+# ---------------------------------------------------------------- batch 4
+def _batch_4_part(heading: str) -> str:
+    plan = (ROOT / "docs" / "posthoc_plan.md").read_text(encoding="utf-8")
+    section = plan.split("\n## 4차 사후 탐색 (2026-11-23)", 1)[1].split("\n## ", 1)[0]
+    return section.split(f"\n### {heading}", 1)[1].split("\n### ", 1)[0]
+
+
+BATCH4_PRIMARY = ["gemma_q4_vs_f16_S7h", "llama3b_q4_vs_f16_S7h", "qwen_q4_vs_f16",
+                  "qwen_q4_rotoff_vs_f16", "qwen_konly_vs_f16", "qwen_vonly_vs_f16"]
+
+
+def test_batch_4_comparisons_are_the_plan_table():
+    phases = {f"phase{p.number}": p for p in PHASES}
+    rows = [[c.strip() for c in line.strip("|").split("|")]
+            for line in _batch_4_part("비교 목록").splitlines() if line.startswith("| `")]
+    family = {"주": "primary", "보조": "secondary"}
+    expected = []
+    for cid, fam, a, b in rows:
+        # the plan's table names no lengths: a side pairs over those of its phase (the
+        # experiment table: 21, 22 the eight, 23, 24 2K~16K)
+        sides = [_plan_side(x) for x in (a, b)]
+        expected.append((cid.strip("`"), family[fam],
+                         *(replace(s, lengths=phases[s.job].lengths) for s in sides)))
+    got = [(c.id, c.family, c.a, c.b) for c in POSTHOC_BATCH4_COMPARISONS]
+    assert got == expected and len(got) == 8
+    assert [c.id for c in POSTHOC_BATCH4_COMPARISONS if c.family == "primary"] == BATCH4_PRIMARY
+    assert not ({c.id for c in POSTHOC_BATCH4_COMPARISONS}
+                & {c.id for c in (*POSTHOC_COMPARISONS, *POSTHOC_BATCH3_COMPARISONS)})
+    experiment = {int(r[0]): r for r in (
+        [c.strip() for c in line.strip("|").split("|")]
+        for line in _batch_4_part("실험").splitlines() if re.match(r"\| \d+ \|", line))}
+    assert experiment[23][4] == experiment[24][4] == "2K~16K (4)"
+    assert experiment[21][4] == experiment[22][4] == "2K~129K (8)"
+    # every side names its phase as config.PHASES defines it: combo, one of its KV conditions,
+    # its scenarios (Qwen: S2 and S7 pooled) and lengths, the default task folder; rotation
+    # off and run_rot4 for phase 24 only, else on and run_post4
+    for c in POSTHOC_BATCH4_COMPARISONS:
+        for side in (c.a, c.b):
+            ph = phases[side.job]
+            assert ph.number in (21, 22, 23, 24)
+            assert side.combo == ph.combo_id and side.kv in {kv.label for kv in ph.kvs}
+            assert side.scenarios == tuple(sc.value for sc in ph.scenarios)
+            assert side.lengths == ph.lengths and side.tasks_dir == DEFAULT_TASKS_DIR
+            assert (side.rotation, side.run_id) == (
+                ("off", "run_rot4") if ph.number in ROTATION_OFF_PHASES else ("on", "run_post4"))
+    by_id = {c.id: c for c in POSTHOC_BATCH4_COMPARISONS}
+    for cid in ("gemma_q4_vs_f16_S7h", "llama3b_q4_vs_f16_S7h"):
+        assert (by_id[cid].a.scenarios, by_id[cid].a.lengths) == (("S7h",), LENGTHS)
+    for cid in BATCH4_PRIMARY[2:] + ["qwen_rotoff_vs_roton", "qwen_konly_vs_vonly"]:
+        assert (by_id[cid].a.scenarios, by_id[cid].a.lengths) == (("S2", "S7"), QWEN_LENGTHS)
+    for cid in ("qwen_q4_rotoff_vs_f16", "qwen_rotoff_vs_roton"):
+        assert (by_id[cid].a.where, by_id[cid].a.rotation) == ("run_rot4/phase24", "off")
+        assert (by_id[cid].b.where, by_id[cid].b.rotation) == ("run_post4/phase23", "on")
+
+
+S7H_ANSWER = "3fa85f6457174562b3fc2c963f66afa6"
+S7H_DISTRACTORS = tuple(c * 32 for c in "0124567")
+S7H_OTHER = "fedcba9876543210fedcba9876543210"           # a wrong hash, no distractor
+QWEN_CELLS = [(n, d, r) for n in QWEN_LENGTHS for d in range(len(DEPTHS)) for r in range(REPS)]
+QWEN_SC = ["S2", "S7"]
+LONGEST = LENGTHS[-1]
+
+
+def b4_values(sc: str) -> tuple[str, tuple[str, ...]]:
+    """(answer, distractors) of a batch-4 task."""
+    return {"S2": (ANSWERS["S2"], ()), "S7": (S7_ANSWER, S7_DISTRACTORS),
+            "S7h": (S7H_ANSWER, S7H_DISTRACTORS)}[sc]
+
+
+def b4_cells(combo: str) -> list[tuple[int, int, int]]:
+    return QWEN_CELLS if combo == "C6" else CELLS
+
+
+def write_batch_4_tasks(tasks_dir: Path, files: dict[str, dict[str, str]]) -> None:
+    """The batch-4 task files of the default task folder, added to `files` and the manifests:
+    S7h of C3 (next to its S1) and of C5 over the eight lengths, S2 and S7 of C6 over
+    QWEN_LENGTHS (gen-tasks --lengths)."""
+    for combo, scenarios in (("C3", ["S7h"]), ("C5", ["S7h"]), ("C6", QWEN_SC)):
+        model = MODEL[combo]
+        manifest = files.setdefault(model, {})
+        for sc in scenarios:
+            answer, distractors = b4_values(sc)
+            tasks = [Task(task_key(model, Scenario(sc), n, d, r), model, Scenario(sc), n, d, r,
+                          "prompt", n, answer, distractors) for n, d, r in b4_cells(combo)]
+            manifest[f"{sc}.jsonl"] = write_tasks(tasks, tasks_dir / model / f"{sc}.jsonl")
+        (tasks_dir / model / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
+
+
+def b4_grid(combo: str, kv: str, scenarios, output=lambda sc, n, d, r: None) -> list[dict]:
+    """The records of one batch-4 condition over its phase's cells, at the combo's server ctx
+    (C6: 32768); output(sc, n, d, r) gives the answer, None the right one."""
+    model = MODEL[combo]
+    return [{"trial": trial_key(combo, kv, Scenario(sc), n, d, r),
+             "task_key": task_key(model, Scenario(sc), n, d, r), "combo": combo, "kv": kv,
+             "model_id": model, "scenario": sc, "length": n, "depth_idx": d, "rep": r,
+             "output": output(sc, n, d, r) or b4_values(sc)[0], "valid": True,
+             "failure": None, "ctx": COMBOS[combo].ctx}
+            for sc in scenarios for n, d, r in b4_cells(combo)]
+
+
+# Gemma (C3) S7h q4_0-q4_0: at the longest length reps 0-1 answer a distractor (10), rep 2
+# another hash (5, not counted); f16-f16: one distractor answer at 2048
+def gemma_s7h_q4(sc, n, d, r):
+    if n == LONGEST:
+        return {0: S7H_DISTRACTORS[0], 1: S7H_DISTRACTORS[d], 2: S7H_OTHER}.get(r)
+    return None
+
+
+GEMMA_S7H_F16 = lambda sc, n, d, r: S7H_DISTRACTORS[6] if (n, d, r) == (2048, 0, 0) else None
+LLAMA_S7H_Q4 = lambda sc, n, d, r: S7H_OTHER if n == 2048 and r == 0 else None        # 5
+# Qwen (C6): q4_0-q4_0 wrong at 16K, depths 0-1 (2 x 10); rotation off: every S7 trial of 16K
+# answers a distractor (25); K only: S2 at 8K rep 0 (5); V only and f16-f16 always right
+QWEN_Q4 = lambda sc, n, d, r: {"S2": "1234567", "S7": "1111111"}[sc] if n == 16384 and d < 2 \
+    else None
+QWEN_ROT_OFF = lambda sc, n, d, r: S7_DISTRACTORS[r] if sc == "S7" and n == 16384 else None
+QWEN_KONLY = lambda sc, n, d, r: "1234567" if (sc, n, r) == ("S2", 8192, 0) else None
+
+
+def write_batch_4_runs(results: Path, files: dict, rot4_env=ROT_OFF) -> None:
+    """run_post4 phases 21-23 (rotation on) and run_rot4 phase 24 (env rot4_env)."""
+    post4 = results / "run_post4"
+    write_job(post4 / "phase21", b4_grid("C3", F16, ["S7h"], GEMMA_S7H_F16)
+              + b4_grid("C3", Q4, ["S7h"], gemma_s7h_q4), files)
+    write_job(post4 / "phase22", b4_grid("C5", F16, ["S7h"])
+              + b4_grid("C5", Q4, ["S7h"], LLAMA_S7H_Q4), files)
+    write_job(post4 / "phase23", b4_grid("C6", F16, QWEN_SC) + b4_grid("C6", Q4, QWEN_SC, QWEN_Q4)
+              + b4_grid("C6", KONLY, QWEN_SC, QWEN_KONLY) + b4_grid("C6", VONLY, QWEN_SC), files)
+    write_job(results / "run_rot4" / "phase24", b4_grid("C6", Q4, QWEN_SC, QWEN_ROT_OFF), files,
+              env=rot4_env)
+
+
+def set_env(job_dir: Path, env: dict) -> None:
+    """Rewrite the env_vars of a job folder's job_meta.json."""
+    path = job_dir / "job_meta.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "env_vars": env}))
+
+
+def test_batch_4_pairs_over_each_comparisons_lengths(world, tmp_path):
+    results, files = world
+    write_batch_4_tasks(tmp_path / "tasks", files)
+    write_batch_4_runs(results, files)
+    s = run(tmp_path)
+    b4 = s["batch4"]
+    rows = BY_ID(b4)
+    assert list(rows) == [c.id for c in POSTHOC_BATCH4_COMPARISONS]
+    assert b4["status_counts"] == {"ok": 8, "not run": 0, "error": 0}
+    assert not posthoc.has_errors(s)
+    # S7h: one scenario x 8 lengths x 25 slots = 200 pairs; the distractor answers per side
+    g = rows["gemma_q4_vs_f16_S7h"]
+    assert (g["n_pairs"], g["n_expected"], g["n_slots"], g["b"], g["c"]) == (200, 200, 25, 1, 15)
+    assert (g["side_a"]["n_matched_distractor"], g["side_b"]["n_matched_distractor"]) == (10, 1)
+    assert g["lengths"] == list(LENGTHS) and g["paired_by"] == ["length", "depth_idx", "rep"]
+    ll = rows["llama3b_q4_vs_f16_S7h"]
+    assert (ll["n_pairs"], ll["n_expected"], ll["b"], ll["c"]) == (200, 200, 0, 5)
+    assert ll["side_a"]["n_matched_distractor"] == 0
+    # Qwen: S2 + S7 x the 4 lengths of phases 23-24 x 25 slots = 200 pairs, each slot the sum
+    # of its 8 pairs; C6 trials at server ctx 32768 are not reduced
+    q = rows["qwen_q4_vs_f16"]
+    assert (q["n_pairs"], q["n_expected"], q["n_slots"], q["b"], q["c"]) == (200, 200, 25, 0, 20)
+    assert q["lengths"] == list(QWEN_LENGTHS)
+    assert q["paired_by"] == ["scenario", "length", "depth_idx", "rep"]
+    d = [-2 if depth < 2 else 0 for depth in range(len(DEPTHS)) for _ in range(REPS)]
+    assert q["p"] == pytest.approx(sign_flip_p(d))
+    assert (q["diff_ci_low"], q["diff_ci_high"]) == pytest.approx(slot_bootstrap_ci(d, [8] * 25))
+    assert (q["rate_a"], q["rate_b"], q["diff"]) == pytest.approx((0.9, 1.0, -0.1))
+    assert (q["n_dropped"], q["dropped_ctx_mismatch"], q["n_reduced_ctx_pairs"]) == (0, 0, 0)
+    off = rows["qwen_q4_rotoff_vs_f16"]
+    assert (off["n_pairs"], off["n_expected"], off["b"], off["c"]) == (200, 200, 0, 25)
+    assert (off["side_a"]["rotation"], off["side_b"]["rotation"]) == ("off", "on")
+    assert (off["side_a"]["n_matched_distractor"], off["side_b"]["n_matched_distractor"]) == (25, 0)
+    assert (rows["qwen_konly_vs_f16"]["c"], rows["qwen_vonly_vs_f16"]["c"]) == (5, 0)
+    assert rows["qwen_vonly_vs_f16"]["p"] == 1.0
+    # the secondary ones: off vs on (off wrong at S7 16K: 25; on wrong at 16K depths 0-1: 20,
+    # 10 of them shared), K only vs V only; described, not corrected
+    rr, kv = rows["qwen_rotoff_vs_roton"], rows["qwen_konly_vs_vonly"]
+    assert (rr["family"], rr["n_pairs"], rr["b"], rr["c"]) == ("secondary", 200, 10, 15)
+    assert (kv["family"], kv["n_pairs"], kv["b"], kv["c"]) == ("secondary", 200, 0, 5)
+    assert "holm_p" not in rr and "holm_p" not in kv
+    # Holm over the 6 primary comparisons of batch 4 alone; complete: not interim
+    assert b4["holm"] == {"family": "primary", "alpha": 0.05, "n_tests": 6, "ids": BATCH4_PRIMARY,
+                          "ids_p_one": []}
+    expected = holm([rows[i]["p"] for i in BATCH4_PRIMARY])
+    assert [rows[i]["holm_p"] for i in BATCH4_PRIMARY] == pytest.approx(expected)
+    assert all(rows[i]["holm_below_alpha"] == (rows[i]["holm_p"] < 0.05) for i in BATCH4_PRIMARY)
+    assert (b4["interim"], b4["interim_reasons"]) == (False, [])
+    # batches 1-2 and 3 keep their own families (nothing of them ran)
+    assert (s["holm"]["n_tests"], s["batch3"]["holm"]["n_tests"]) == (9, 5)
+    assert s["status_counts"]["ok"] == s["batch3"]["status_counts"]["ok"] == 0
+    # the method: S7h distractor values counted, the answer checks not applied; batch 1-2's
+    # method text as it was
+    assert b4["plan"] == "docs/posthoc_plan.md, 4차 사후 탐색 (2026-11-23)"
+    assert "S7h" in b4["method"]["n_matched_distractor"]
+    assert "(S4, S7; 0 for other scenarios)" in s["method"]["n_matched_distractor"]
+    assert "not applied to batch 4" in b4["method"]["verifier"]
+    assert "QWEN_LENGTHS" in b4["method"]["lengths"]
+    # the tables of batch 4
+    out = tmp_path / "out"
+    assert b4["tables"] == {"comparisons": "comparisons_batch4.csv",
+                            "success_by_length": "success_by_length_batch4.csv"}
+    with open(out / "comparisons_batch4.csv") as f:
+        assert next(csv.reader(f)) == [*posthoc.COMPARISON_COLS, "lengths"]
+    with open(out / "comparisons_batch4.csv") as f:
+        csv_rows = {row["id"]: row for row in csv.DictReader(f)}
+    assert list(csv_rows) == [c.id for c in POSTHOC_BATCH4_COMPARISONS]
+    assert (csv_rows["qwen_q4_vs_f16"]["lengths"], csv_rows["qwen_q4_vs_f16"]["n_expected"],
+            csv_rows["qwen_q4_vs_f16"]["c"]) == ("2048 4096 8192 16384", "200", "20")
+    assert csv_rows["gemma_q4_vs_f16_S7h"]["lengths"] == " ".join(map(str, LENGTHS))
+    assert csv_rows["qwen_q4_rotoff_vs_f16"]["rotation_a"] == "off"
+    with open(out / "success_by_length_batch4.csv") as f:
+        lengths = list(csv.DictReader(f))
+    assert list(lengths[0]) == list(posthoc.LENGTH_COLS)
+    by_key = {(x["run_id"], x["job"], x["kv"], x["scenario"], int(x["length"])): x
+              for x in lengths}
+    # S7h: 2 conditions x 8 lengths in each of phases 21, 22; Qwen: 4 conditions x 2 scenarios
+    # x 4 lengths (23), 1 x 2 x 4 (24)
+    assert len(by_key) == len(lengths) == 2 * 2 * 8 + 4 * 2 * 4 + 2 * 4
+    s7h_q4 = by_key[("run_post4", "phase21", Q4, "S7h", LONGEST)]
+    assert (s7h_q4["k"], s7h_q4["n_matched_distractor"]) == ("10", "10")
+    assert by_key[("run_post4", "phase21", F16, "S7h", 2048)]["n_matched_distractor"] == "1"
+    assert by_key[("run_rot4", "phase24", Q4, "S7", 16384)]["n_matched_distractor"] == "25"
+    assert {int(x["length"]) for x in lengths if x["combo"] == "C6"} == set(QWEN_LENGTHS)
+    # the console: batch 4 under its own heading, after batches 1-3
+    lines = posthoc.report_lines(s, out)
+    head = next(x for x in lines if x.startswith("post-hoc batch 4 ("))
+    assert head.startswith("post-hoc batch 4 (docs/posthoc_plan.md, 4차 사후 탐색 (2026-11-23); "
+                           "exploratory, its own Holm family): ")
+    assert "Holm over the 6 primary comparisons of batch 4" in head
+    assert "Qwen2.5-7B (C6) over 2048-16384" in head and "not applied to batch 4" in head
+    assert lines.index(head) > max(i for i, x in enumerate(lines)
+                                   if x.startswith(("post-hoc batch 3 (", "post-hoc memory")))
+    qline = next(x for x in lines if x.startswith("  qwen_q4_vs_f16: "))
+    assert qline.startswith("  qwen_q4_vs_f16: ok, diff -0.100 [")
+    assert "pairs 200/200, b 0 c 20" in qline
+    assert not any(x.startswith("batch 4 interim") for x in lines)
+    assert lines[-1].endswith("comparisons_batch3.csv, success_by_length_batch3.csv, "
+                              "comparisons_batch4.csv, success_by_length_batch4.csv")
+
+
+def test_batch_4_rotation_of_each_side(world, tmp_path):
+    results, files = world
+    write_batch_4_tasks(tmp_path / "tasks", files)
+    write_batch_4_runs(results, files, rot4_env=None)       # phase 24 without the variable
+    s = run(tmp_path)
+    rows = BY_ID(s["batch4"])
+    for cid in ("qwen_q4_rotoff_vs_f16", "qwen_rotoff_vs_roton"):
+        assert (rows[cid]["status"], rows[cid]["detail"]) == (ERROR, (
+            "rotation mismatch: run_rot4/phase24 ran with attention rotation on "
+            "(LLAMA_ATTN_ROT_DISABLE unset), this comparison needs it off [A]"))
+    assert s["batch4"]["holm"]["ids_p_one"] == ["qwen_q4_rotoff_vs_f16"]
+    assert s["batch4"]["interim_reasons"] == ["qwen_q4_rotoff_vs_f16 error"]
+    p = [1.0 if i == "qwen_q4_rotoff_vs_f16" else rows[i]["p"] for i in BATCH4_PRIMARY]
+    ran = [k for k, i in enumerate(BATCH4_PRIMARY) if i != "qwen_q4_rotoff_vs_f16"]
+    assert [rows[BATCH4_PRIMARY[k]]["holm_p"] for k in ran] == pytest.approx(
+        [holm(p)[k] for k in ran])
+    assert rows["qwen_q4_rotoff_vs_f16"]["holm_p"] is None
+    assert posthoc.has_errors(s)
+    lines = posthoc.report_lines(s, tmp_path / "out")
+    assert ("batch 4 interim: 1 of 6 primary comparisons not ok or short of pairs "
+            "(qwen_q4_rotoff_vs_f16 error); every batch-4 Holm p may change once they are "
+            "complete") in lines
+    # phase 24 off, but phase 23 (rotation on) run with the variable: its comparisons are errors
+    set_env(results / "run_rot4" / "phase24", ROT_OFF)
+    set_env(results / "run_post4" / "phase23", {"LLAMA_ATTN_ROT_DISABLE": "1"})
+    rows = BY_ID(run(tmp_path)["batch4"])
+    assert [cid for cid, r in rows.items() if r["status"] == ERROR] == [
+        c.id for c in POSTHOC_BATCH4_COMPARISONS if c.a.combo == "C6"]
+    assert ("rotation mismatch: run_post4/phase23 ran with attention rotation off "
+            "(LLAMA_ATTN_ROT_DISABLE=1), this comparison needs it on [B]"
+            == rows["qwen_q4_rotoff_vs_f16"]["detail"])
+    assert rows["gemma_q4_vs_f16_S7h"]["status"] == OK
+    # "0" is on (as llama.cpp reads it)
+    set_env(results / "run_post4" / "phase23", {"LLAMA_ATTN_ROT_DISABLE": "0"})
+    s = run(tmp_path)
+    assert s["batch4"]["status_counts"] == {"ok": 8, "not run": 0, "error": 0}
+    # three Qwen q4_0-q4_0 trials missing: ok, short of pairs, interim
+    answers = results / "run_post4" / "phase23" / f"answers_C6_{Q4}.jsonl"
+    answers.write_text("\n".join(answers.read_text().splitlines()[3:]) + "\n")
+    s = run(tmp_path)
+    r = BY_ID(s["batch4"])["qwen_q4_vs_f16"]
+    assert (r["status"], r["n_pairs"], r["n_expected"], r["dropped_invalid_or_missing"]) == (
+        OK, 197, 200, 3)
+    # (the rotation-off comparison pairs phase 24 with phase 23's f16-f16: complete)
+    assert s["batch4"]["interim_reasons"] == ["qwen_q4_vs_f16 pairs 197/200"]
+
+
+def test_batch_1_3_outputs_do_not_change_with_batch_4(world, tmp_path):
+    results, files = world
+    sets = write_rep_sets(tmp_path)
+    write_job(results / "run1" / "phase9",
+              grid("C3", F16, ["S1"], wrong=lambda sc, n, d, r: n == 2048 and d == 0), files)
+    write_job(results / "run_post" / "phase10",
+              grid("C3", Q8, ["S1"], wrong=lambda sc, n, d, r: n >= 65536 and d < 2), files)
+    for folder, (q4_wrong, f16_wrong) in REP_WRONG.items():
+        write_rep_job(results, folder, sets[folder], q4_wrong, f16_wrong)
+    c4 = write_model_tasks(tmp_path / "tasks", "C4", ("S1",))
+    write_job(results / "run_post3" / "phase17", grid("C4", F16, ["S1"]) + grid("C4", Q4, ["S1"]),
+              c4)
+    write_memory(results / "run_post3", "C4", [mem_point("C4", F16, c, 5000 + c // 8)
+                                               for c in (4096, 67584)])
+    before = analyze_posthoc(results, tmp_path / "before", base_dir=tmp_path)
+    assert before["batch4"]["status_counts"] == {"ok": 0, "not run": 8, "error": 0}
+    # batch 4: its task files (S7h joins the C3 folder and manifest, C5 and C6 folders) and runs
+    write_batch_4_tasks(tmp_path / "tasks", files)
+    write_batch_4_runs(results, files)
+    after = analyze_posthoc(results, tmp_path / "after", base_dir=tmp_path)
+    assert after["batch4"]["status_counts"] == {"ok": 8, "not run": 0, "error": 0}
+    assert BY_ID(after["batch3"])["gemma_q4_vs_f16_S1_rep_pooled"]["status"] == OK
+    # every key of batches 1-3 (and their memory curves) in its place and unchanged; batch 4
+    # last
+    keys = BATCH12_KEYS + ["batch3", "memory_curves"]
+    assert list(before) == list(after) == keys + ["batch4"]
+    for key in keys[1:]:
+        assert after[key] == before[key], key
+    assert not {"run_post4", "run_rot4"} & set(after["memory_curves"]["run_ids"])
+    tables = ("comparisons.csv", "success_by_length.csv", "comparisons_batch3.csv",
+              "success_by_length_batch3.csv")
+    for name in tables:
+        assert (tmp_path / "before" / name).read_bytes() == (tmp_path / "after" / name).read_bytes()
+    # without batch 4 the same, its block empty
+    alone = analyze_posthoc(results, tmp_path / "alone", base_dir=tmp_path, batch4=())
+    assert {k: alone[k] for k in keys[1:]} == {k: after[k] for k in keys[1:]}
+    assert alone["batch4"]["comparisons"] == [] and alone["batch4"]["holm"]["n_tests"] == 0
+    for name in tables:
+        assert (tmp_path / "alone" / name).read_bytes() == (tmp_path / "after" / name).read_bytes()
+    # the console of batches 1-3: the same lines before batch 4's (the files written aside)
+    before_lines = posthoc.report_lines(before, tmp_path / "out")
+    after_lines = posthoc.report_lines(after, tmp_path / "out")
+    head = next(i for i, x in enumerate(after_lines) if x.startswith("post-hoc batch 4 ("))
+    assert after_lines[:head] == before_lines[:head]
+
+
+# ---------------------------------------------------------------- runbook step 17 (batch 4)
+def _runbook_step_17() -> str:
+    runbook = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
+    assert runbook.count("\n## 17단계") == 1
+    return runbook.split("\n## 17단계: 4차 사후 탐색 (docs/posthoc_plan.md)", 1)[1].split(
+        "\n## ", 1)[0]
+
+
+def _step_17_commands(prefix: str = "$ ") -> list[str]:
+    """The command lines of step 17 (code block lines starting with `prefix`), in order."""
+    return [line for line in _runbook_step_17().splitlines() if line.startswith(prefix)]
+
+
+def test_runbook_step_17_order_in_the_runbook():
+    runbook = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
+    assert (runbook.index("\n## 15단계: 3차") < runbook.index("\n## 16단계 (집)")
+            < runbook.index("\n## 17단계: 4차") < runbook.index("\n## 중단된 뒤 이어서 하기"))
+
+
+def test_runbook_step_17_commands_parse():
+    commands = [line[len("$ python -m memcliff "):].split(" 2>&1")[0]
+                for line in _step_17_commands("$ python -m memcliff ")]
+    assert commands == [
+        "check --gpus 0,1 --run-id run_post4",
+        "gen-tasks --model-id gemma3-12b-q4km --scenarios S7h --gpus 0,1",
+        "gen-tasks --model-id llama32-3b-q4km --scenarios S7h --gpus 0,1",
+        "gen-tasks --model-id qwen25-7b-q4km --scenarios S2,S7 --lengths 2048,4096,8192,16384 "
+        "--gpus 0,1",
+        "run --phases 21 --gpus 0,1 --port 8090 --run-id run_post4",
+        "dry-run --combo C6 --gpus 2,3 --port 8091 --run-id run_post4",
+        "run --phases 22,23 --gpus 2,3 --port 8091 --run-id run_post4",
+        "run --phases 24 --gpus 2,3 --port 8091 --run-id run_rot4",
+        "bundle --run-id run_post4", "bundle --run-id run_rot4"]
+    p = [cli._parser().parse_args(shlex.split(c)) for c in commands]
+    assert (p[0].command, p[0].gpus, p[0].run_id) == ("check", cli._gpu_list("0,1"), "run_post4")
+    # gen-tasks on the default task set and seed: S7h of C3 and C5 over every length, S2 and
+    # S7 of C6 over phases 23-24's lengths only
+    phases = {ph.number: ph for ph in PHASES}
+    for args, combo, phase in ((p[1], "C3", 21), (p[2], "C5", 22), (p[3], "C6", 23)):
+        assert (args.command, args.model_id, args.gpus) == (
+            "gen-tasks", COMBOS[combo].model.id, cli._gpu_list("0,1"))
+        assert args.scenarios == phases[phase].scenarios and phases[phase].combo_id == combo
+        assert (args.lengths or LENGTHS) == phases[phase].lengths
+        assert (args.tasks_dir, args.seed, args.doc_shift, args.force) == ("tasks", SEED, 0, False)
+    assert p[1].lengths is None and p[3].lengths == QWEN_LENGTHS == phases[24].lengths
+    assert phases[24].scenarios == phases[23].scenarios == (Scenario.S2, Scenario.S7)
+    # the runs: window A 21 on 0,1 / 8090; window B 22,23 then 24 (run_rot4) on 2,3 / 8091
+    for args, phases_, gpus, port, run_id in (
+            (p[4], "21", "0,1", 8090, "run_post4"), (p[6], "22,23", "2,3", 8091, "run_post4"),
+            (p[7], "24", "2,3", 8091, "run_rot4")):
+        assert (args.command, args.phases, args.gpus, args.port, args.run_id, args.tasks_dir) == (
+            "run", cli._phase_list(phases_), cli._gpu_list(gpus), port, run_id, "tasks")
+    assert (p[5].command, p[5].combo, p[5].gpus, p[5].port, p[5].run_id, p[5].kvs) == (
+        "dry-run", "C6", cli._gpu_list("2,3"), 8091, "run_post4", None)
+    assert [(a.command, a.run_id, a.tasks_dir) for a in p[8:]] == [
+        ("bundle", "run_post4", "tasks"), ("bundle", "run_rot4", "tasks")]
+    # only phase 24 runs with rotation off
+    assert [n for n in (21, 22, 23, 24) if n in ROTATION_OFF_PHASES] == [24]
+
+
+def test_runbook_step_17_text():
+    step = _runbook_step_17()
+    # one command per block (paste one line at a time)
+    blocks = re.findall(r"^```(\w+)\n(.*?)^```$", step, re.M | re.S)
+    assert len(blocks) == len(_step_17_commands()) + len(_step_17_commands("PS> "))
+    for lang, body in blocks:
+        assert len(body.splitlines()) == 1, body
+        assert body.startswith({"bash": "$ ", "powershell": "PS> "}[lang]), body
+    assert "**명령은 한 줄씩 붙여 넣는다**" in step
+    # the model first (check lists the C6 file), with its URL, size, sha256 and file name
+    for needed in (
+            "$ curl -fL --retry 3 -O https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/"
+            "resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+            "4,683,074,240", COMBOS["C6"].model.gguf_file,
+            "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423"):
+        assert needed in step, needed
+    cmds = _step_17_commands()
+    marks = ("$ git pull", "$ python -m pytest -q", "$ git log -1 --oneline", "$ cd ~/models",
+             "$ curl", "$ ls -l", "$ sha256sum", "$ cd ~/memory-cliff", "check --",
+             "gen-tasks --model-id gemma3-12b", "gen-tasks --model-id llama32",
+             "gen-tasks --model-id qwen25", "run --phases 21 ", "dry-run --combo C6",
+             "run --phases 22,23 ", "$ export LLAMA_ATTN_ROT_DISABLE=1", "run --phases 24 ",
+             "$ grep -h", "$ unset LLAMA_ATTN_ROT_DISABLE", "bundle --run-id run_post4",
+             "bundle --run-id run_rot4", "$ tar xzf")
+    found = [next(i for i, c in enumerate(cmds) if m in c) for m in marks]
+    assert found == sorted(found), marks
+    for m in ("**창 A**", "**창 B**", "PS> mkdir", "analyze-posthoc"):
+        assert m in step, m
+    assert (step.index("gen-tasks --model-id qwen25") < step.index("**창 A**")
+            < step.index("**창 B**") < step.index("PS> mkdir") < step.index("$ tar xzf"))
+    # the build date of the Llama 3.2 tasks: `date` just before and after its gen-tasks
+    i = cmds.index("$ python -m memcliff gen-tasks --model-id llama32-3b-q4km --scenarios S7h "
+                   "--gpus 0,1")
+    assert cmds[i - 1] == cmds[i + 1] == "$ date" and cmds.count("$ date") == 2
+    assert "Today Date" in step
+    # no home values: after each gen-tasks the operator writes down its sha256
+    assert "<집 값" not in step and not re.findall(r"`[0-9a-f]{16}`", step)
+    gen = [step.index(c) for c in cmds if " gen-tasks " in c]
+    ends = gen[1:] + [step.index("**두 창 동시에**")]
+    for start, end in zip(gen, ends):
+        assert "sha256" in step[start:end] and "적는다" in step[start:end]
+    assert "`date` 출력 두 개" in step
+    # gen-tasks only while no run starts or resumes, never without --scenarios
+    assert "어떤 `run`도 시작하거나 이어서 돌고 있지 않을 때만" in step
+    assert "`--scenarios` 없이 돌리지 않는다" in step
+    # the windows: rotation unset in both, checked with echo before the first command; window
+    # B turns it off for phase 24 only, checks the server log line, then turns it on again
+    window_a = step.split("**창 A**", 1)[1].split("**창 B**", 1)[0]
+    window_b = step.split("**창 B**", 1)[1].split("**두 창이 모두 끝나면", 1)[0]
+    rot = '$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다'
+    rot1 = '$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=1 이어야 한다'
+    assert window_a.splitlines().count(rot) == 1 and window_a.index(rot) < window_a.index(
+        "run --phases 21 ")
+    assert "약 6.5시간" in window_a and "export" not in window_a
+    check = ('$ grep -h "attention rotation force disabled" '
+             "results/run_rot4/phase24/server_logs/*.log | head -2")
+    marks_b = (rot, "dry-run --combo C6", "run --phases 22,23 ",
+               "$ export LLAMA_ATTN_ROT_DISABLE=1", rot1, "run --phases 24 ", check,
+               "$ unset LLAMA_ATTN_ROT_DISABLE")
+    at = [window_b.index(m) for m in marks_b]
+    assert at == sorted(at)
+    assert window_b.rindex(rot) > window_b.index("$ unset LLAMA_ATTN_ROT_DISABLE")
+    assert "약 4시간" in window_b and "attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)" \
+        in window_b
+    assert "`ctx 32768`" in window_b and "`fallback no`" in window_b and "`ok`" in window_b
+    for log in ("console_post4_A.log", "console_post4_B.log", "console_rot4_B.log"):
+        assert step.count(f"2>&1 | tee -ai results/{log}") == 1, log
+    assert "--tasks-dir" not in "\n".join(cmds)
+    # the answer checks (step 16) are not applied to batch 4
+    assert ("확인 도우미(16단계: `analyze-verify`, `ask`)는 4차 자료에 쓰지 않는다"
+            in step)
+    # the bundles and the server's batch-4 task folders go to their own home folder
+    home = step.split("집 Windows PowerShell에서", 1)[1]
+    assert [ln for ln in home.splitlines() if ln.startswith("PS> ")] == [
+        r"PS> mkdir E:\memcliff-results\batch4 -Force",
+        r"PS> cd E:\memcliff-results\batch4",
+        "PS> scp cpsgpu:~/memory-cliff/memcliff_run_post4.tar.gz .",
+        "PS> scp cpsgpu:~/memory-cliff/memcliff_run_rot4.tar.gz .",
+        "PS> scp -r cpsgpu:~/memory-cliff/tasks/gemma3-12b-q4km .",
+        "PS> scp -r cpsgpu:~/memory-cliff/tasks/llama32-3b-q4km .",
+        "PS> scp -r cpsgpu:~/memory-cliff/tasks/qwen25-7b-q4km .",
+        "PS> Get-FileHash memcliff_run_*.tar.gz -Algorithm SHA256"]
+    assert ("집의 분석은 이 서버 사본 과제 폴더 셋을 쓴다. 그 과제 파일의 sha256은 결과 폴더마다 "
+            "`job_meta.json`에 적힌 값과 같아야 한다") in home
+    assert [ln for ln in home.splitlines() if ln.startswith("$ ")] == [
+        f"$ tar xzf /mnt/e/memcliff-results/batch4/memcliff_{r}.tar.gz results/{r}"
+        for r in ("run_post4", "run_rot4")]
+    assert "묶음 안의 `tasks/*/manifest.json`은 풀지 않는다" in home
+
+
 # ---------------------------------------------------------------- command line
 def test_cli_lines_and_exit_codes(world, tmp_path, monkeypatch, capsys):
     results, files = world
@@ -1429,18 +1936,25 @@ def test_cli_lines_and_exit_codes(world, tmp_path, monkeypatch, capsys):
     assert lines["gemma_q4_vs_f16_S7"].startswith(
         "  gemma_q4_vs_f16_S7: not run, diff - [-, -], p -, Holm p -;")
     assert "Holm p - (secondary, not corrected)" in lines["gemma_q4_rotoff_vs_roton_S1"]
-    # one line per comparison: 11 of batches 1-2, then 7 of batch 3 under its own heading
+    # one line per comparison: 11 of batches 1-2, then 7 of batch 3 and 8 of batch 4, each
+    # under its own heading
     batch12, batch3 = out.split("\npost-hoc batch 3 (")
-    for part, n in ((batch12, 11), (batch3, 7)):
+    batch3, batch4 = batch3.split("\npost-hoc batch 4 (")
+    for part, n in ((batch12, 11), (batch3, 7), (batch4, 8)):
         assert sum(re.match(r"  \w+: (ok|not run|error), ", line) is not None
                    for line in part.splitlines()) == n
     assert lines["gemma_q4_vs_f16_S1_rep_pooled"].startswith(
         "  gemma_q4_vs_f16_S1_rep_pooled: not run, diff - [-, -], p -, Holm p -; tasks_rep2: "
         "run_rep2/phase12 not found [A, B]; ")
     assert lines["batch 3 interim"].startswith("batch 3 interim: 5 of 5 primary comparisons ")
+    assert lines["batch 4 interim"].startswith("batch 4 interim: 6 of 6 primary comparisons ")
+    assert lines["qwen_q4_vs_f16"] == (
+        "  qwen_q4_vs_f16: not run, diff - [-, -], p -, Holm p -; run_post4/phase23 not found "
+        "[A, B] (trials A 0, B 0)")
     assert "post-hoc memory curves: none (" in out
     assert out.rstrip().endswith("summary.json, comparisons.csv, success_by_length.csv, "
-                                 "comparisons_batch3.csv, success_by_length_batch3.csv")
+                                 "comparisons_batch3.csv, success_by_length_batch3.csv, "
+                                 "comparisons_batch4.csv, success_by_length_batch4.csv")
     assert "f16 rotation check" in out and (tmp_path / "analysis/posthoc/summary.json").is_file()
     # a side run with the wrong rotation: exit 1
     write_job(results / "run_rot" / "phase14", grid("C3", Q4, ["S1"]), files)
@@ -1449,3 +1963,4 @@ def test_cli_lines_and_exit_codes(world, tmp_path, monkeypatch, capsys):
     assert "gemma_q4_rotoff_vs_f16_S1: error, " in out and "rotation mismatch" in out
     assert (tmp_path / "elsewhere" / "comparisons.csv").is_file()
     assert (tmp_path / "elsewhere" / "comparisons_batch3.csv").is_file()
+    assert (tmp_path / "elsewhere" / "comparisons_batch4.csv").is_file()

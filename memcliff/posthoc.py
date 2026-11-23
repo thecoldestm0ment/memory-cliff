@@ -12,8 +12,10 @@ the method of the registered confirmatory tests:
   side's run folder <results_dir>/<run_id> against its task folder (tasks or tasks_rep2,
   relative to the working folder, base_dir), then narrowed to the side's job folder, combo,
   KV condition and scenarios;
-- analysis.run_comparison pairs the two sides by (scenario, length, depth_idx, rep), drops
-  pairs whose trials ran at different server ctx, and gives b (only A correct), c (only B
+- analysis.run_comparison pairs the two sides by (scenario, length, depth_idx, rep) over the
+  lengths both sides name (Side.lengths: config.LENGTHS, but QWEN_LENGTHS for batch 4's C6,
+  whose phases run those only; n_expected counts them), drops pairs whose trials ran at
+  different server ctx, and gives b (only A correct), c (only B
   correct), the rates of A and B over the pairs, p of the exact sign-flip test over the 25
   slot sums (sign_flip_p) and the slot bootstrap 95 % interval of the difference
   (slot_bootstrap_ci: BOOTSTRAP_REPS resamples, seed config.SEED);
@@ -64,6 +66,17 @@ or model. Batch 3 is written apart, so the batch 1-2 outputs stay as they were (
 keys, comparisons.csv, success_by_length.csv): summary.json "batch3", comparisons_batch3.csv
 and success_by_length_batch3.csv.
 
+Batch 4 (docs/posthoc_plan.md, "4차 사후 탐색 (2026-11-23)"): POSTHOC_BATCH4_COMPARISONS, a
+Holm family of its own (its 6 primary comparisons, under the rules above), each a comparison as
+in batches 1-2: S7h of Gemma 3 12B (C3, run_post4/phase21) and Llama 3.2 3B (C5,
+run_post4/phase22) over every length, and the positive control Qwen2.5-7B (C6), S2 and S7
+pooled over QWEN_LENGTHS (200 pairs, as S7h): run_post4/phase23 (rotation on) and
+run_rot4/phase24 (rotation off). n_matched_distractor counts S7h's distractor hashes. The
+answer checks (memcliff/verify.py) are not applied to batch 4 (its 읽기 규칙 4). Written apart,
+the outputs of batches 1-3 unchanged: summary.json "batch4" (after every key of batches 1-3),
+comparisons_batch4.csv (with the lengths each comparison pairs over) and
+success_by_length_batch4.csv. Its runs get no memory curve (the plan has none).
+
 memory_curves: the memory curves of the post-hoc runs (results/<run-id>/memory/<combo>.jsonl,
 e.g. run_post3 C4 and C5), their points chosen by analysis.load_memory_points' rule
 (kv_mismatch conditions left out), fitted by the registered analysis's functions (fit_line,
@@ -89,13 +102,14 @@ from memcliff.analysis import (
     sign_flip_p, slot_bootstrap_ci, success_table,
 )
 from memcliff.config import (
-    COMBOS, DEFAULT_TASKS_DIR, DEPTHS, GPU_SIZES_GIB, LENGTHS, REGISTERED_RUN_ID,
+    COMBOS, DEFAULT_TASKS_DIR, DEPTHS, GPU_SIZES_GIB, LENGTHS, QWEN_LENGTHS, REGISTERED_RUN_ID,
     REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS, REPLICATION_TASKS_DIR, REPS,
     RESERVE_GIB, ROTATION_OFF_VAR, SEED,
 )
 
 PLAN = "docs/posthoc_plan.md"
 BATCH3_PLAN = f"{PLAN}, 3차 사후 탐색 (2026-11-21)"
+BATCH4_PLAN = f"{PLAN}, 4차 사후 탐색 (2026-11-23)"
 PRIMARY, SECONDARY = "primary", "secondary"
 ROTATION_ON, ROTATION_OFF = "on", "off"
 OK, NOT_RUN, ERROR = "ok", "not run", "error"
@@ -130,6 +144,10 @@ REPLICATION_TASK_SETS: dict[str, tuple[int, int]] = {
 TABLES = {"comparisons": "comparisons.csv", "success_by_length": "success_by_length.csv"}
 BATCH3_TABLES = {"comparisons": "comparisons_batch3.csv",
                  "success_by_length": "success_by_length_batch3.csv"}
+# comparisons_batch4.csv: the batch 1-2 columns, then the lengths a comparison pairs over
+BATCH4_COMPARISON_COLS = (*COMPARISON_COLS, "lengths")
+BATCH4_TABLES = {"comparisons": "comparisons_batch4.csv",
+                 "success_by_length": "success_by_length_batch4.csv"}
 
 
 @dataclass(frozen=True)
@@ -144,12 +162,18 @@ class Side:
                                   # config.REPLICATION_SETS ("tasks_rep2", ...), relative to
                                   # the working folder
     rotation: str                 # "on" or "off": attention rotation the side must have run with
+    lengths: tuple[int, ...] = LENGTHS   # the document lengths of its phase (config.Phase
+                                         # .lengths: batch 4's C6 QWEN_LENGTHS), paired over
 
     def __post_init__(self):
         if self.rotation not in (ROTATION_ON, ROTATION_OFF):
             raise ValueError(f"rotation must be {ROTATION_ON!r} or {ROTATION_OFF!r}")
         if not self.scenarios:
             raise ValueError("a side needs at least one scenario")
+        if (not self.lengths or any(n not in LENGTHS for n in self.lengths)
+                or list(self.lengths) != sorted(set(self.lengths))):
+            raise ValueError("a side's lengths are lengths of config.LENGTHS, ascending, each "
+                             "once")
 
     @property
     def where(self) -> str:
@@ -174,6 +198,9 @@ class PosthocComparison:
         if self.a.scenarios != self.b.scenarios:
             raise ValueError(f"{self.id}: both sides need the same scenarios (pairs by "
                              "scenario, length, depth_idx, rep)")
+        if self.a.lengths != self.b.lengths:
+            raise ValueError(f"{self.id}: both sides need the same lengths (pairs by "
+                             "scenario, length, depth_idx, rep)")
 
 
 @dataclass(frozen=True)
@@ -181,8 +208,8 @@ class PooledComparison:
     """One comparison over several task sets: `parts` holds one (A, B) pair of sides per task
     set (the task folder of both its sides), each read, checked and paired as the (a, b) of a
     PosthocComparison of its own (`comparisons`); the test's slots are (task set, depth_idx,
-    rep). Every part compares the same combo, KV conditions, scenarios and rotation: only
-    where it ran and its task folder differ."""
+    rep). Every part compares the same combo, KV conditions, scenarios, rotation and lengths:
+    only where it ran and its task folder differ."""
     id: str
     family: str                   # "primary" (Holm) or "secondary" (described only)
     parts: tuple[tuple[Side, Side], ...]
@@ -193,17 +220,17 @@ class PooledComparison:
             raise ValueError(f"family must be {PRIMARY!r} or {SECONDARY!r}")
         if len(self.parts) < 2:
             raise ValueError(f"{self.id}: a pooled comparison needs two or more task sets")
-        what = lambda s: (s.combo, s.kv, s.scenarios, s.rotation)
+        what = lambda s: (s.combo, s.kv, s.scenarios, s.rotation, s.lengths)
         first = tuple(map(what, self.parts[0]))
         for a, b in self.parts:
-            if a.scenarios != b.scenarios:
-                raise ValueError(f"{self.id}: both sides need the same scenarios (pairs by "
-                                 "scenario, length, depth_idx, rep)")
+            if a.scenarios != b.scenarios or a.lengths != b.lengths:
+                raise ValueError(f"{self.id}: both sides need the same scenarios and lengths "
+                                 "(pairs by scenario, length, depth_idx, rep)")
             if a.tasks_dir != b.tasks_dir:
                 raise ValueError(f"{self.id}: both sides of a part read one task set")
             if (what(a), what(b)) != first:
                 raise ValueError(f"{self.id}: every part compares the same combo, KV "
-                                 "conditions, scenarios and rotation")
+                                 "conditions, scenarios, rotation and lengths")
         if len(set(self.task_sets)) != len(self.task_sets):
             raise ValueError(f"{self.id}: one part per task set")
 
@@ -224,8 +251,9 @@ S7 = ("S7",)
 
 
 def _side(run_id: str, phase: int, combo: str, kv: str, scenarios: tuple[str, ...],
-          tasks_dir: str = DEFAULT_TASKS_DIR, rotation: str = ROTATION_ON) -> Side:
-    return Side(run_id, f"phase{phase}", combo, kv, scenarios, tasks_dir, rotation)
+          tasks_dir: str = DEFAULT_TASKS_DIR, rotation: str = ROTATION_ON,
+          lengths: tuple[int, ...] = LENGTHS) -> Side:
+    return Side(run_id, f"phase{phase}", combo, kv, scenarios, tasks_dir, rotation, lengths)
 
 
 _GEMMA_F16 = _side(REGISTERED_RUN_ID, 9, "C3", "f16-f16", S1)
@@ -319,6 +347,54 @@ POSTHOC_BATCH3_COMPARISONS: tuple[PosthocComparison | PooledComparison, ...] = (
                         f"Gemma (C3) S1 replication on new tasks ({_rep_set(phase)}): "
                         "q4_0-q4_0 vs f16-f16")
       for run_id, phase in REPLICATION_RUNS[1:]),
+)
+
+# batch 4: run_post4 rotation on (phases 21-23), run_rot4 rotation off (phase 24)
+POST4_RUN_ID, ROT4_RUN_ID = "run_post4", "run_rot4"
+S7H = ("S7h",)
+S2_S7 = ("S2", "S7")
+
+
+def _s7h_pair(phase: int, combo: str) -> tuple[Side, Side]:
+    """q4_0-q4_0 and f16-f16 of an S7h phase of run_post4 (every length)."""
+    return (_side(POST4_RUN_ID, phase, combo, "q4_0-q4_0", S7H),
+            _side(POST4_RUN_ID, phase, combo, "f16-f16", S7H))
+
+
+def _qwen(kv: str, rotation: str = ROTATION_ON) -> Side:
+    """Qwen2.5-7B (C6), S2 and S7 pooled over QWEN_LENGTHS (the lengths of its phases):
+    run_post4/phase23 with rotation on, run_rot4/phase24 with rotation off."""
+    run_id, phase = (POST4_RUN_ID, 23) if rotation == ROTATION_ON else (ROT4_RUN_ID, 24)
+    return _side(run_id, phase, "C6", kv, S2_S7, rotation=rotation, lengths=QWEN_LENGTHS)
+
+
+_QWEN_F16, _QWEN_Q4 = _qwen("f16-f16"), _qwen("q4_0-q4_0")
+_QWEN_KONLY, _QWEN_VONLY = _qwen("q4_0-f16"), _qwen("f16-q4_0")
+_QWEN_Q4_ROT_OFF = _qwen("q4_0-q4_0", ROTATION_OFF)
+_QWEN = (f"Qwen2.5-7B (C6, positive control) S2+S7 at {QWEN_LENGTHS[0]}-{QWEN_LENGTHS[-1]} "
+         "tokens")
+
+# docs/posthoc_plan.md, "4차 사후 탐색 (2026-11-23)", "비교 목록": the 8 comparisons, in its
+# order; a Holm family of their own (the 6 primary ones)
+POSTHOC_BATCH4_COMPARISONS: tuple[PosthocComparison, ...] = (
+    PosthocComparison("gemma_q4_vs_f16_S7h", PRIMARY, *_s7h_pair(21, "C3"),
+                      "Gemma 3 12B (C3) S7h (multi-key, 32-hex values): q4_0-q4_0 vs f16-f16"),
+    PosthocComparison("llama3b_q4_vs_f16_S7h", PRIMARY, *_s7h_pair(22, "C5"),
+                      "Llama 3.2 3B (C5) S7h (multi-key, 32-hex values): q4_0-q4_0 vs f16-f16"),
+    PosthocComparison("qwen_q4_vs_f16", PRIMARY, _QWEN_Q4, _QWEN_F16,
+                      f"{_QWEN}: q4_0-q4_0 vs f16-f16"),
+    PosthocComparison("qwen_q4_rotoff_vs_f16", PRIMARY, _QWEN_Q4_ROT_OFF, _QWEN_F16,
+                      f"{_QWEN}: q4_0-q4_0 with rotation off ({ROT4_RUN_ID}) vs f16-f16 "
+                      f"({POST4_RUN_ID}; f16 KV is not rotated)"),
+    PosthocComparison("qwen_konly_vs_f16", PRIMARY, _QWEN_KONLY, _QWEN_F16,
+                      f"{_QWEN}: K only 4-bit q4_0-f16 vs f16-f16"),
+    PosthocComparison("qwen_vonly_vs_f16", PRIMARY, _QWEN_VONLY, _QWEN_F16,
+                      f"{_QWEN}: V only 4-bit f16-q4_0 vs f16-f16"),
+    PosthocComparison("qwen_rotoff_vs_roton", SECONDARY, _QWEN_Q4_ROT_OFF, _QWEN_Q4,
+                      f"{_QWEN}: q4_0-q4_0 with rotation off ({ROT4_RUN_ID}) vs on "
+                      f"({POST4_RUN_ID})"),
+    PosthocComparison("qwen_konly_vs_vonly", SECONDARY, _QWEN_KONLY, _QWEN_VONLY,
+                      f"{_QWEN}: K only q4_0-f16 vs V only f16-q4_0"),
 )
 
 
@@ -591,8 +667,8 @@ def _compare_tested(reader: _Reader,
     both = pd.DataFrame([*da.df[cols].to_dict("records"), *db.df[cols].to_dict("records")],
                         columns=cols)
     test = Comparison(cmp.id, _cond(cmp.a), _cond(cmp.b), 0, cmp.description)
-    try:
-        r = run_comparison(both, test, set(da.oom | db.oom))
+    try:        # over the sides' lengths (the same for both): n_expected counts these only
+        r = run_comparison(both, test, set(da.oom | db.oom), cmp.a.lengths)
     except AnalysisError as e:
         return {**row, "status": ERROR, "detail": str(e)}, None
     if not r["n_pairs"]:
@@ -680,8 +756,8 @@ def _compare_pooled(reader: _Reader, cmp: PooledComparison) -> dict:
     if problem:
         return {**row, "status": ERROR, "detail": problem}
     d, n, frames = [], [], []
-    for both, test in tested:        # the pairs run_comparison tested (same lengths)
-        m = _pairs(both, test.a, test.b, LENGTHS)[1]
+    for (a, _), (both, test) in zip(cmp.parts, tested):   # the pairs run_comparison tested
+        m = _pairs(both, test.a, test.b, a.lengths)[1]    # (over the part's lengths)
         slot_d, slot_n = _slot_sums(m, m["correct_a"].astype(int) - m["correct_b"].astype(int))
         d, n = d + slot_d, n + slot_n
         frames.append(m[["correct_a", "correct_b"]])
@@ -703,6 +779,11 @@ def _compare_batch3(reader: _Reader, cmp: PosthocComparison | PooledComparison) 
         return _compare_pooled(reader, cmp)
     return {**_compare(reader, cmp),
             "task_sets": list(dict.fromkeys((cmp.a.tasks_dir, cmp.b.tasks_dir)))}
+
+
+def _compare_batch4(reader: _Reader, cmp: PosthocComparison) -> dict:
+    """A batch-4 row: a comparison's (_compare), with the lengths its sides pair over."""
+    return {**_compare(reader, cmp), "lengths": list(cmp.a.lengths)}
 
 
 def _sides(cmp: PosthocComparison | PooledComparison) -> list[Side]:
@@ -872,7 +953,7 @@ def _length_table(reader: _Reader, sides: Sequence[Side]) -> pd.DataFrame:
 def _csv_rows(rows: Sequence[dict], cols: Sequence[str] = COMPARISON_COLS) -> pd.DataFrame:
     """One line per comparison. A pooled comparison's side (_pooled_side) gives its summed
     counts and its rotation, per task set joined by "/" ("-": not read) where the parts
-    differ; task_sets (batch 3) joined by "+"."""
+    differ; task_sets (batch 3) joined by "+"; lengths (batch 4) by a space."""
     flat = []
     for r in rows:
         d = {k: r.get(k) for k in cols}
@@ -889,6 +970,8 @@ def _csv_rows(rows: Sequence[dict], cols: Sequence[str] = COMPARISON_COLS) -> pd
             d["ctx_mismatch_lengths"] = " ".join(map(str, r["ctx_mismatch_lengths"]))
         if "task_sets" in cols:
             d["task_sets"] = "+".join(r["task_sets"])
+        if "lengths" in cols:
+            d["lengths"] = " ".join(map(str, r["lengths"]))
         flat.append(d)
     # object columns: counts stay integers next to the empty cells of comparisons not run
     return pd.DataFrame(flat, columns=list(cols), dtype=object)
@@ -961,16 +1044,49 @@ def _batch3_method() -> dict:
     }
 
 
+def _batch4_method() -> dict:
+    return {
+        "family": "a Holm family of its own (holm), apart from batches 1-2 and 3",
+        "comparisons": "as batch 1-2 (method): the same pairs, data rules, checks (rotation, "
+                       "kv_mismatch, task set, llama-server, build and model, task files), "
+                       "sign-flip test over the 25 slots (depth_idx, rep) and slot bootstrap",
+        "lengths": "a comparison pairs over the lengths of its sides' phase (lengths): S7h "
+                   f"({POST4_RUN_ID} phases 21, 22) all {len(LENGTHS)} of config.LENGTHS; "
+                   f"Qwen2.5-7B (C6: {POST4_RUN_ID} phase 23, {ROT4_RUN_ID} phase 24) "
+                   f"config.QWEN_LENGTHS ({', '.join(map(str, QWEN_LENGTHS))}), S2 and S7 "
+                   "pooled; n_expected (so interim) counts those lengths only: 200 pairs per "
+                   "comparison",
+        "rotation": f"{POST4_RUN_ID} (phases 21-23) needs rotation on, {ROT4_RUN_ID} (phase 24) "
+                    "off, read from job_meta.json as in batch 1-2 (method)",
+        "holm": "over every primary comparison of batch 4 (holm.ids, n_tests of them); one "
+                "whose status is not ok counts as p = 1 (holm.ids_p_one) and has no holm_p, so "
+                "the family never shrinks; secondary comparisons are not corrected",
+        "interim": "true while a primary comparison of batch 4 is not ok or has fewer pairs "
+                   "than the design (n_pairs < n_expected): interim_reasons",
+        "n_matched_distractor": "valid trials of a side's condition (side_a, side_b; per length "
+                                "in success_by_length_batch4.csv) whose wrong answer is a "
+                                "distractor value of its task ("
+                                + ", ".join(DISTRACTOR_SCENARIOS) + "; S7h: one of its 7 "
+                                "distractor hashes, S7: one of its 7 distractor numbers; 0 for "
+                                "other scenarios); descriptive, not tested",
+        "verifier": "the answer checks of docs/verifier_plan.md (memcliff/verify.py: "
+                    "analyze-verify, ask) are not applied to batch 4 (its 읽기 규칙 4: their "
+                    "test data stay batches 1-2; S7h is not one of verify.LITERAL_SCENARIOS)",
+    }
+
+
 def analyze_posthoc(results_dir: Path, out_dir: Path,
                     comparisons: Sequence[PosthocComparison] = POSTHOC_COMPARISONS,
                     base_dir: Path = Path("."),
                     batch3: Sequence[PosthocComparison | PooledComparison]
-                    = POSTHOC_BATCH3_COMPARISONS) -> dict:
-    """Run `comparisons` (batches 1-2) and `batch3` (its own Holm family) on the runs under
-    results_dir (task folders relative to base_dir), and fit the memory curves of the
-    post-hoc runs they read (memory_curves; every run but run1); write summary.json,
-    comparisons.csv and success_by_length.csv (batches 1-2), comparisons_batch3.csv and
-    success_by_length_batch3.csv into out_dir. Returns the summary as written."""
+                    = POSTHOC_BATCH3_COMPARISONS,
+                    batch4: Sequence[PosthocComparison] = POSTHOC_BATCH4_COMPARISONS) -> dict:
+    """Run `comparisons` (batches 1-2), `batch3` and `batch4` (a Holm family each) on the runs
+    under results_dir (task folders relative to base_dir), and fit the memory curves of the
+    post-hoc runs of batches 1-3 (memory_curves; every run but run1; batch 4 plans none);
+    write summary.json, comparisons.csv and success_by_length.csv (batches 1-2),
+    comparisons_batch3.csv and success_by_length_batch3.csv, comparisons_batch4.csv and
+    success_by_length_batch4.csv into out_dir. Returns the summary as written."""
     results_dir, out_dir, base_dir = Path(results_dir), Path(out_dir), Path(base_dir)
     reader = _Reader(results_dir, base_dir)
     rows = [_compare(reader, cmp) for cmp in comparisons]
@@ -979,6 +1095,9 @@ def analyze_posthoc(results_dir: Path, out_dir: Path,
     rows3 = [_compare_batch3(reader, cmp) for cmp in batch3]
     primary3, interim3 = _holm_family(rows3)
     lengths3 = _length_table(reader, [s for cmp in batch3 for s in _sides(cmp)])
+    rows4 = [_compare_batch4(reader, cmp) for cmp in batch4]
+    primary4, interim4 = _holm_family(rows4)
+    lengths4 = _length_table(reader, [s for cmp in batch4 for s in (cmp.a, cmp.b)])
     run_ids = [r for r in dict.fromkeys(s.run_id for cmp in (*comparisons, *batch3)
                                         for s in _sides(cmp))
                if r != REGISTERED_RUN_ID]
@@ -1040,6 +1159,18 @@ def analyze_posthoc(results_dir: Path, out_dir: Path,
             "tables": dict(BATCH3_TABLES),
         },
         "memory_curves": memory_curves(results_dir, run_ids),
+        # added for batch 4, after every key of batches 1-3 (unchanged)
+        "batch4": {
+            "plan": BATCH4_PLAN,
+            "exploratory": True,
+            "method": _batch4_method(),
+            "holm": _holm_block(primary4),
+            "interim": bool(interim4),
+            "interim_reasons": interim4,
+            "status_counts": _status_counts(rows4),
+            "comparisons": rows4,
+            "tables": dict(BATCH4_TABLES),
+        },
     })
     out_dir.mkdir(parents=True, exist_ok=True)
     _csv_rows(summary["comparisons"]).to_csv(out_dir / TABLES["comparisons"], index=False)
@@ -1047,17 +1178,22 @@ def analyze_posthoc(results_dir: Path, out_dir: Path,
     _csv_rows(summary["batch3"]["comparisons"], BATCH3_COMPARISON_COLS).to_csv(
         out_dir / BATCH3_TABLES["comparisons"], index=False)
     lengths3.to_csv(out_dir / BATCH3_TABLES["success_by_length"], index=False)
+    _csv_rows(summary["batch4"]["comparisons"], BATCH4_COMPARISON_COLS).to_csv(
+        out_dir / BATCH4_TABLES["comparisons"], index=False)
+    lengths4.to_csv(out_dir / BATCH4_TABLES["success_by_length"], index=False)
     (out_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
     return summary
 
 
 def has_errors(summary: Mapping) -> bool:
-    """A comparison (batches 1-2 or 3), the f16 rotation check or the reading of a post-hoc
-    memory curve has status "error" ("not run" is none)."""
+    """A comparison (batches 1-2, 3 or 4), the f16 rotation check or the reading of a
+    post-hoc memory curve has status "error" ("not run" is none)."""
     batch3 = (summary.get("batch3") or {}).get("comparisons") or []
+    batch4 = (summary.get("batch4") or {}).get("comparisons") or []
     memory = (summary.get("memory_curves") or {}).get("runs") or []
-    return (any(r["status"] == ERROR for r in [*summary["comparisons"], *batch3, *memory])
+    return (any(r["status"] == ERROR
+                for r in [*summary["comparisons"], *batch3, *batch4, *memory])
             or summary["f16_rotation_check"]["status"] == ERROR)
 
 
@@ -1114,7 +1250,8 @@ def report_lines(summary: Mapping, out_dir: Path) -> list[str]:
     """What analyze-posthoc prints: one line per comparison (ID, status, difference with its
     interval, p, Holm p), an "interim:" line while the results are interim, then the f16
     rotation check; batch 3 the same way under its own heading (its interim line "batch 3
-    interim:"); the fit lengths of the post-hoc memory curves; the files written."""
+    interim:"); the fit lengths of the post-hoc memory curves; batch 4 as batch 3 (after the
+    lines of batches 1-3, which it leaves as they were); the files written."""
     n_primary = summary["holm"]["n_tests"]
     lines = [f"post-hoc comparisons ({PLAN}; exploratory): diff = A - B with the slot bootstrap "
              f"95 % interval, p = exact sign-flip test over the 25 slots, Holm over the "
@@ -1154,5 +1291,22 @@ def report_lines(summary: Mapping, out_dir: Path) -> list[str]:
         written += [BATCH3_TABLES["comparisons"], BATCH3_TABLES["success_by_length"]]
     if summary.get("memory_curves") is not None:
         lines += _memory_lines(summary["memory_curves"])
+    batch4 = summary.get("batch4")
+    if batch4 is not None:
+        n4 = batch4["holm"]["n_tests"]
+        lines.append(f"post-hoc batch 4 ({BATCH4_PLAN}; exploratory, its own Holm family): "
+                     f"diff = A - B with the slot bootstrap 95 % interval, p = exact sign-flip "
+                     f"test over the {len(DEPTHS) * REPS} slots, pairs over each comparison's "
+                     f"lengths (S7h: all {len(LENGTHS)}; Qwen2.5-7B (C6) over "
+                     f"{QWEN_LENGTHS[0]}-{QWEN_LENGTHS[-1]}, S2+S7 pooled), Holm over the {n4} "
+                     f"primary comparisons of batch 4 (one not ok counts as p = 1; alpha "
+                     f"{ALPHA}); the answer checks (analyze-verify) are not applied to batch 4")
+        lines += [_comparison_line(r) for r in batch4["comparisons"]]
+        if batch4["interim"]:
+            reasons = batch4["interim_reasons"]
+            lines.append(f"batch 4 interim: {len(reasons)} of {n4} primary comparisons not ok "
+                         f"or short of pairs ({'; '.join(reasons)}); every batch-4 Holm p may "
+                         "change once they are complete")
+        written += [BATCH4_TABLES["comparisons"], BATCH4_TABLES["success_by_length"]]
     lines.append(f"wrote {Path(out_dir) / 'summary.json'}, {', '.join(written)}")
     return lines

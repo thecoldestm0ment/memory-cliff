@@ -842,6 +842,187 @@ $ python -m memcliff ask --doc doc.txt --question "What is the access code for t
 
 ---
 
+## 17단계: 4차 사후 탐색 (docs/posthoc_plan.md)
+15단계(3차)가 모두 끝나고 묶음을 집으로 보낸 뒤, 집에서 "진행"을 받으면 **서버에서** 한다. S7h(S7과 같은 문서, 방해 바늘 7개와 목표 바늘의 값만 32자리 16진수 해시)를 Gemma 3 12B(C3)와 Llama 3.2 3B(C5)로, 양성 대조군 Qwen2.5-7B(C6)를 S2·S7, 2K~16K 네 길이로 두 창에서 동시에 돌린다. 결과는 새 `--run-id` 두 개에만 쓴다: 단계 21~23은 `run_post4`(회전 켬), 단계 24는 `run_rot4`(회전 끔).
+
+| 단계 | 내용 | 시도 수 | 창 | run-id | 회전 |
+| --- | --- | --- | --- | --- | --- |
+| 21 | C3 Gemma 12B f16-f16 → q4_0-q4_0 × S7h | 400 | A | `run_post4` | 켬 |
+| 22 | C5 Llama 3B f16-f16 → q4_0-q4_0 × S7h | 400 | B | `run_post4` | 켬 |
+| 23 | C6 Qwen 7B f16-f16 → q4_0-q4_0 → q4_0-f16 → f16-q4_0 × S2·S7, 2K~16K | 800 | B | `run_post4` | 켬 |
+| 24 | C6 Qwen 7B q4_0-q4_0 × S2·S7, 2K~16K | 200 | B | `run_rot4` | **끔** |
+
+- 회전은 14단계와 같은 규칙이다. `run`은 단계 24를 `LLAMA_ATTN_ROT_DISABLE=1`일 때만, 단계 21~23은 변수가 없을 때(또는 `0`)만 시작한다. 맞지 않으면 그 단계를 시작하지 않고(요약 줄 `did not run: ...`) 다음 단계로 간다. 이 변수는 **창 B에서 단계 22·23이 끝난 뒤, 단계 24 동안만** 켠다.
+- C6(Qwen)의 서버 최대 길이는 학습 문맥과 같은 32,768이다. 그래서 C6의 요약표는 `ctx 32768`이 맞다(C3·C5는 `131072`). 단계 23·24는 2048·4096·8192·16384 네 길이만 돈다.
+- 모든 과제는 원래 `tasks/`에 있다 (`--tasks-dir`를 붙이지 않는다).
+- 확인 도우미(16단계: `analyze-verify`, `ask`)는 4차 자료에 쓰지 않는다 (`docs/posthoc_plan.md` 4차 읽기 규칙 4: 시험 데이터는 1·2차로 고정). S7h는 확인 도우미가 다루는 과제도 아니다. 4차는 집에서 `analyze-posthoc`로만 본다.
+
+**명령은 한 줄씩 붙여 넣는다** (여러 줄을 한꺼번에 붙여 넣으면 `git pull`이 토큰을 묻는 동안 뒤의 줄이 그 입력으로 먹힌다). 아래 상자 하나에 명령이 하나씩 있다. 한 상자를 붙여 넣고 끝난 것을 본 뒤 다음 상자로 간다.
+
+**준비** (셸 설정 줄(1단계 끝)을 친 셸에서):
+```bash
+$ git pull                              # Username과 Password(토큰)를 다시 묻는다
+```
+```bash
+$ python -m pytest -q
+```
+```bash
+$ git log -1 --oneline                  # 집에서 알려 준 커밋
+```
+
+**모델 받기** (약 4.7 GB, 2단계와 같은 `~/models`에. `check`보다 먼저: `check`는 이제 C6의 파일도 보고, 없으면 `model file missing: ...`로 멈춘다):
+```bash
+$ cd ~/models
+```
+```bash
+$ curl -fL --retry 3 -O https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf
+```
+```bash
+$ ls -l ~/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf
+```
+- 크기(바이트)가 정확히 4,683,074,240이어야 한다. 다르거나 받다가 끊겼으면 그 파일을 지우고 `curl` 줄을 다시 친다.
+- 파일 이름은 `memcliff/config.py`의 `COMBOS`(C6)와 정확히 같아야 한다: `Qwen2.5-7B-Instruct-Q4_K_M.gguf`.
+```bash
+$ sha256sum ~/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf
+```
+- 값이 `65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423`이어야 한다 (`docs/plan.md`의 값, 약 30초). 다르면 멈추고 집으로 알린다.
+- 모델 사용 조건(Qwen2.5-7B-Instruct: Apache 2.0)을 확인한다.
+```bash
+$ cd ~/memory-cliff
+```
+
+**환경 점검** (모델 여섯 개의 sha256을 계산하느라 몇 분 걸린다):
+```bash
+$ python -m memcliff check --gpus 0,1 --run-id run_post4
+```
+- 마지막 줄 `check OK`. `results/run_post4/env-<UTC 시각>.json`에 C6 파일의 sha256이 남는다. `model file missing: ...`이면 위 모델 받기를 다시 본다.
+
+**과제 만들기** (두 창을 시작하기 전에, 원래 `tasks/`에):
+- `manifest.json`은 그 자리에서 다시 쓰이므로, `gen-tasks`는 어떤 `run`도 시작하거나 이어서 돌고 있지 않을 때만 돌린다. `--scenarios` 없이 돌리지 않는다. Qwen 줄은 `--lengths`도 빠뜨리지 않는다(없으면 S1·S2·S7을 8길이로 모두 만든다. 단계 23·24는 2K~16K 네 길이만 쓴다).
+- Gemma·Llama 줄은 `tasks/gemma3-12b-q4km/`, `tasks/llama32-3b-q4km/`에 `S7h.jsonl`만 더한다 (다른 과제 파일은 바이트 그대로, `manifest.json`에 한 항목이 더해진다). Qwen 줄은 새 모델 폴더 `tasks/qwen25-7b-q4km/`에 `S2.jsonl`, `S7.jsonl`을 네 길이로만 만든다(파일마다 100과제).
+- 4차는 집에서 미리 만든 값이 없다. 줄마다 출력의 sha256 값을 적고(아래), `date` 출력 두 개와 함께 집으로 보낸 뒤 계속한다(멈추지 않는다). 집은 서버의 과제 폴더를 가져가 분석한다(맨 아래).
+```bash
+$ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S7h --gpus 0,1
+```
+- 출력 줄 `tasks/gemma3-12b-q4km/S7h.jsonl: 200 tasks, sha256 <앞 16자리>, ...`의 sha256 값을 적는다.
+```bash
+$ date
+```
+```bash
+$ python -m memcliff gen-tasks --model-id llama32-3b-q4km --scenarios S7h --gpus 0,1
+```
+```bash
+$ date
+```
+- 출력 줄 `tasks/llama32-3b-q4km/S7h.jsonl: 200 tasks, sha256 <앞 16자리>, ...`의 sha256 값과, 그 앞뒤 `date` 출력 두 개를 적는다. Llama 3.2의 채팅 틀이 프롬프트에 만든 날짜(`Today Date: ...`)를 넣으므로 이 값은 만든 날짜에 따라 달라진다 (3차와 같다).
+```bash
+$ python -m memcliff gen-tasks --model-id qwen25-7b-q4km --scenarios S2,S7 --lengths 2048,4096,8192,16384 --gpus 0,1
+```
+- `building S2: lengths 2048, 4096, 8192, 16384, ...`가 나오고, 출력 줄 `tasks/qwen25-7b-q4km/S2.jsonl: 100 tasks, sha256 <앞 16자리>, ...`와 `S7.jsonl`의 같은 줄, 두 sha256 값을 적는다.
+
+**두 창 동시에** (tmux 창 둘, 창마다 셸 설정 줄부터). 두 창 모두 `echo`로 회전 변수가 없는지 먼저 본다. `rot=unset`이 아니면 `unset LLAMA_ATTN_ROT_DISABLE`를 치고 다시 본다.
+
+**창 A** (Gemma 12B S7h, 단계 21, 약 6.5시간):
+```bash
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
+```
+```bash
+$ python -m memcliff run --phases 21 --gpus 0,1 --port 8090 --run-id run_post4 2>&1 | tee -ai results/console_post4_A.log
+```
+- 확인은 9단계와 같다: 단계별 요약 줄이 `ok`, 요약표의 `status`가 모두 `ok`, `ctx`가 모두 `131072`, `oom_lengths`가 `-`, `STOP: kv_mismatch` 없음. 멈추기·이어서 하기(같은 명령 다시)도 9단계와 같다.
+
+**창 B** (Llama 3B S7h, 그다음 Qwen 7B. 짧은 시험부터 단계 24까지 모두 약 4시간):
+```bash
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
+```
+```bash
+$ python -m memcliff dry-run --combo C6 --gpus 2,3 --port 8091 --run-id run_post4
+```
+- 짧은 시험(약 5분): C6의 f16-f16·q4_0-q4_0·q4_0-f16·f16-q4_0 × S2·S7 × 길이 2K·8K = 16회. 결과: `results/run_post4/dry_run_C6/`.
+- 요약표: 모든 조건 `status ok`, `ctx 32768`, `fallback no`. 아니면 멈추고(단계 22~24를 돌리지 않는다) `results/run_post4/dry_run_C6/`을 묶어 집으로 보낸다. 창 A는 그대로 둔다.
+- `--port 8091`: 창 A가 8090을 쓴다 (dry-run의 기본 포트도 8090).
+
+dry-run이 모두 `ok`이면 같은 창에서 단계 22·23 (회전 켬):
+```bash
+$ python -m memcliff run --phases 22,23 --gpus 2,3 --port 8091 --run-id run_post4 2>&1 | tee -ai results/console_post4_B.log
+```
+- 확인은 9단계와 같다. 다만 `ctx`는 C5 `131072`, C6 `32768`이다.
+
+단계 22·23의 요약 줄이 모두 `ok`인 것을 본 뒤, **같은 창에서 회전을 끄고** 단계 24:
+```bash
+$ export LLAMA_ATTN_ROT_DISABLE=1
+```
+```bash
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=1 이어야 한다
+```
+```bash
+$ python -m memcliff run --phases 24 --gpus 2,3 --port 8091 --run-id run_rot4 2>&1 | tee -ai results/console_rot4_B.log
+```
+- `--run-id run_rot4`: 단계 24만 새 결과 폴더에 쓴다. 이어서 할 때도 `export`와 `echo`부터 같은 창에서 한다.
+
+단계 24가 끝나면 같은 창에서 회전이 정말 꺼졌었는지 서버 로그로 확인한다:
+```bash
+$ grep -h "attention rotation force disabled" results/run_rot4/phase24/server_logs/*.log | head -2
+```
+- `attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)`가 든 줄이 나와야 한다 (14단계와 같은 줄).
+- **아무것도 나오지 않으면 단계 24는 회전이 켜진 채 돌았다.** `run_rot4`를 그대로 묶되, 이 사실과 `echo` 줄의 출력을 집으로 알린다 (집에서 그 결과를 회전 끔으로 쓰지 않는다).
+
+마지막으로 **같은 창에서 회전을 다시 켠다**:
+```bash
+$ unset LLAMA_ATTN_ROT_DISABLE
+```
+```bash
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
+```
+
+**두 창이 모두 끝나면 묶어서 집으로** (어느 결과 폴더에도 `--tasks-dir`를 붙이지 않는다):
+```bash
+$ python -m memcliff bundle --run-id run_post4
+```
+```bash
+$ python -m memcliff bundle --run-id run_rot4
+```
+- `memcliff_run_post4.tar.gz`, `memcliff_run_rot4.tar.gz`가 생기고 각각 `sha256 <값>`이 나온다.
+- 콘솔 로그(`results/console_*.log`)는 결과 폴더 밖이라 묶음에 들어가지 않는다. 문제가 있었으면 따로 가져간다.
+
+집 Windows PowerShell에서 (새 폴더 `E:\memcliff-results\batch4`를 만들어 그 안에 묶음 둘과 서버의 4차 과제 폴더 셋을 받는다):
+```powershell
+PS> mkdir E:\memcliff-results\batch4 -Force
+```
+```powershell
+PS> cd E:\memcliff-results\batch4
+```
+```powershell
+PS> scp cpsgpu:~/memory-cliff/memcliff_run_post4.tar.gz .
+```
+```powershell
+PS> scp cpsgpu:~/memory-cliff/memcliff_run_rot4.tar.gz .
+```
+```powershell
+PS> scp -r cpsgpu:~/memory-cliff/tasks/gemma3-12b-q4km .
+```
+```powershell
+PS> scp -r cpsgpu:~/memory-cliff/tasks/llama32-3b-q4km .
+```
+```powershell
+PS> scp -r cpsgpu:~/memory-cliff/tasks/qwen25-7b-q4km .
+```
+```powershell
+PS> Get-FileHash memcliff_run_*.tar.gz -Algorithm SHA256
+```
+서버에서 나온 sha256과 같은지 본다. 집의 분석은 이 서버 사본 과제 폴더 셋을 쓴다. 그 과제 파일의 sha256은 결과 폴더마다 `job_meta.json`에 적힌 값과 같아야 한다 (`analyze-posthoc`가 맞대 보고, 다르면 오류로 멈춘다).
+
+**묶음 풀기** (16단계처럼 집의 작업 폴더에서): 두 묶음은 `results/run_post4`, `results/run_rot4`로 푼다. 묶음 안의 `tasks/*/manifest.json`은 풀지 않는다(과제는 위의 서버 사본을 쓴다). `/mnt/e/memcliff-results/batch4`는 위에서 받은 `E:\memcliff-results\batch4`다.
+```bash
+$ tar xzf /mnt/e/memcliff-results/batch4/memcliff_run_post4.tar.gz results/run_post4
+```
+```bash
+$ tar xzf /mnt/e/memcliff-results/batch4/memcliff_run_rot4.tar.gz results/run_rot4
+```
+집에서는 `python -m memcliff analyze-posthoc`로 비교한다 (4차는 `summary.json`의 `batch4`, `comparisons_batch4.csv`, `success_by_length_batch4.csv`).
+
+---
+
 ## 중단된 뒤 이어서 하기
 - **같은 명령을 다시 실행하면 된다** (새 창이면 셸 설정 줄부터). 이미 기록된 시도는 건너뛰고, 요청 실패로 기록된 시도는 다시 돌린다. 결과 파일 마지막 줄이 쓰다 만 상태(줄바꿈 없이 끝남)면 그 시도만 다시 한다.
 - 더 할 것이 없는 조건은 `[C1 f16-f16] complete: ...`로 넘어간다. `run --phases`는 다 잰 단계를 `phase N: already complete (...); skipped`로 건너뛰고 멈춘 단계부터 잇는다.
