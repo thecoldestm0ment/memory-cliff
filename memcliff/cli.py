@@ -2189,15 +2189,20 @@ def cmd_gen_tasks(args: argparse.Namespace) -> int:
                 t0 = time.monotonic()
                 _say(f"building {sc.value}: lengths {', '.join(map(str, lengths))}, "
                      f"{len(DEPTHS)} depths, {args.reps} reps")
+                refit: list[str] = []
                 tasks = build_tasks(args.model_id, (sc,), essays, tok, lengths=lengths,
                                     reps=args.reps, log_lines=log_lines, seed=args.seed,
-                                    doc_shift=args.doc_shift, sysmon=sysmon_log)
+                                    doc_shift=args.doc_shift, sysmon=sysmon_log,
+                                    on_refit=refit.append)
                 path = model_dir / f"{sc.value}.jsonl"
                 part = path.with_name(path.name + ".part")
                 sha = write_tasks(tasks, part)
                 os.replace(part, path)   # never leave a half-written file under the final name
                 _say(f"  {path}: {len(tasks)} tasks, sha256 {sha[:16]}, "
                      f"{time.monotonic() - t0:.0f} s")
+                if refit:   # S6 only (docs/posthoc_plan.md, 5차 실험): record these keys
+                    _say(f"  {sc.value}: {len(refit)} of {len(tasks)} tasks fitted by cutting "
+                         f"an edge line: {', '.join(refit)}")
     manifest = (_write_manifest(model_dir, args.seed, args.doc_shift) if model_dir.is_dir()
                 else {})
     _say(f"{model_dir / MANIFEST}: {len(manifest)} files, generator {TASKS_GENERATOR}")

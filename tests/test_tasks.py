@@ -6,13 +6,16 @@ import pytest
 
 from conftest import SYSMON_TINY, CharTokenizer, WhitespaceTokenizer, synthetic_sysmon_csv
 from memcliff.config import (
-    LENGTHS, REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS, SEED, Scenario,
+    DEPTHS, LENGTHS, REPLICATION_DOC_SHIFT, REPLICATION_SEED, REPLICATION_SETS, REPS, SEED,
+    Scenario,
 )
 from memcliff.haystack import Haystack, slot_start
 from memcliff.needles import make_needle
 from memcliff.sysmon import make_s8_needle, parse_sysmon, s8_slot_target
+from memcliff.special_docs import make_log_needle, scan_log
 from memcliff.tasks import (
-    Task, _body_builder, _to_json, build_tasks, make_prompt, read_tasks, write_tasks,
+    PROMPT_TOLERANCE, Task, _body_builder, _fit_prompt, _refit_log_prompt, _to_json,
+    build_tasks, make_prompt, read_tasks, task_key, write_tasks,
 )
 
 SHORT = dict(lengths=(512, 1024), reps=2)
@@ -318,3 +321,138 @@ def test_doc_shift_moves_every_essay_start(tok, log_lines):
     assert ([t.prompt for t in build_tasks("m", (Scenario.S6,), essays, tok, **s6)]
             == [t.prompt for t in build_tasks("m", (Scenario.S6,), essays, tok, doc_shift=3,
                                               **s6)])
+
+
+
+# ------------------------------------------------- S6 refit (docs/posthoc_plan.md, 5차 실험)
+class DigitTokenizer(CharTokenizer):
+    """Every digit costs a token, every other run of characters one token per 4 (rounded up):
+    the 24-digit word ending each line of _digit_heavy_log is far denser than the rest, so a
+    cut of the line by its word count jumps by tens of tokens."""
+
+    def tokenize(self, text):
+        light = re.findall(r"[^0-9]+", text)
+        dense = len(text) - sum(len(run) for run in light)
+        return [0] * (dense + sum(-(-len(run) // 4) for run in light))
+
+
+def _digit_heavy_log(n: int = 400) -> list[str]:
+    # sshd lines with the syslog prefix the inserted line borrows, each ending in 24 digits
+    return [f"Dec 10 06:{i // 60 % 60:02d}:{i % 60:02d} LabSZ sshd[{24000 + i}]: session "
+            f"{str(7 ** (i % 50 + 60))[:24]}" for i in range(n)]
+
+
+def _s6_slot(lines, tok, d, r):
+    """(needle, body builder) of S6 slot (d, r) on `lines`, as build_tasks makes them."""
+    hay = Haystack.from_lines(lines, tok)
+    n = make_log_needle(d, r, used=scan_log(lines))
+    return n, _body_builder(Scenario.S6, n, DEPTHS[d], slot_start(d, r, len(hay.sources)), tok,
+                            [], None, lines, hay, SEED, None, None, None, {})
+
+
+def _s6_doc(prompt: str) -> list[str]:
+    return prompt[len("<user>"):prompt.index("\n\n")].split("\n")
+
+
+def _is_edge_cut(refit: list[str], built: list[str], sentence: str) -> bool:
+    """`refit` is the builder's document `built` with only edge lines cut: its last line
+    (start kept) and lines after it dropped, or, when the inserted line is last, its first
+    line (end kept) and lines before it dropped."""
+    k = len(refit)
+    if k > len(built):
+        return False
+    if sentence not in built[-1]:   # cut at the end
+        return refit[:-1] == built[:k - 1] and built[k - 1].startswith(refit[-1])
+    return refit[1:] == built[len(built) - k + 1:] and built[len(built) - k].endswith(refit[0])
+
+
+def _matches_a_bigger_body(prompt, n, body, length, tok) -> bool:
+    """The refit document is an edge cut of the builder's document for the first body target
+    (base + 0, 32, 64, ...) whose prompt reaches `length` tokens, not of any other."""
+    base = length - len(tok.tokenize(make_prompt("", n.question, tok)))
+    for extra in (0, 32, 64, 128, 256, 512, 1024, 2048):
+        doc = body(base + extra)[0]
+        if len(tok.tokenize(make_prompt(doc, n.question, tok))) >= length:
+            built, refit = doc.split("\n"), _s6_doc(prompt)
+            return len(built) >= len(refit) and _is_edge_cut(refit, built, n.sentence)
+    return False
+
+
+def test_s6_slots_the_first_fit_misses_are_refit_by_cutting_an_edge_line(essays):
+    lines = _digit_heavy_log()
+    tok = DigitTokenizer()
+    lengths = (512, 640, 768, 896, 1024)
+    first = {}
+    for length in lengths:
+        for d in range(len(DEPTHS)):
+            for r in range(REPS):
+                n, body = _s6_slot(lines, tok, d, r)
+                prompt, got, _ = _fit_prompt(body, n.question, length, tok)
+                first[task_key("m", Scenario.S6, length, d, r)] = (prompt, got)
+    missed = {k for k, (_, got) in first.items()
+              if abs(got - int(k.split("|")[2])) > PROMPT_TOLERANCE}
+    assert missed and len(missed) < len(first)   # both kinds of slot occur on this log
+    refit: list[str] = []
+    ts = build_tasks("m", (Scenario.S6,), essays, tok, lengths=lengths, log_lines=lines,
+                     on_refit=refit.append)
+    assert sorted(refit) == sorted(missed)
+    for t in ts:
+        assert abs(t.prompt_tokens - t.length) <= PROMPT_TOLERANCE
+        assert t.prompt_tokens == len(tok.tokenize(t.prompt))
+        if t.key not in missed:
+            assert t.prompt == first[t.key][0]   # the 1st-batch fit, byte for byte
+            continue
+        n, body = _s6_slot(lines, tok, t.depth_idx, t.rep)
+        assert sum(n.sentence in line for line in _s6_doc(t.prompt)) == 1
+        assert _matches_a_bigger_body(t.prompt, n, body, t.length, tok), t.key
+
+
+def test_s6_refit_cuts_the_first_line_when_the_inserted_line_is_last():
+    lines = _digit_heavy_log(200)
+    tok = DigitTokenizer()
+    n, body = _s6_slot(lines, tok, len(DEPTHS) - 1, 0)   # depth 1.0: the inserted line last
+    misses = [length for length in range(300, 1500, 7)
+              if abs(_fit_prompt(body, n.question, length, tok)[1] - length) > PROMPT_TOLERANCE]
+    assert misses
+    for length in misses:
+        prompt, got = _refit_log_prompt(body, n.sentence, n.question, length, tok)
+        assert abs(got - length) <= PROMPT_TOLERANCE and got == len(tok.tokenize(prompt))
+        doc = _s6_doc(prompt)
+        assert doc[-1].endswith(n.sentence)
+        assert any(src.endswith(doc[0]) for src in lines)   # the first line keeps its end
+        assert _matches_a_bigger_body(prompt, n, body, length, tok)
+
+
+def test_s6_refit_nearest_on_its_own_counts():
+    # the cut stops at the character whose prompt is nearest the length (the shorter on a tie):
+    # one character more or fewer is no nearer
+    lines = _digit_heavy_log(200)
+    tok = DigitTokenizer()
+    n, body = _s6_slot(lines, tok, 2, 1)
+    for length in range(300, 1200, 37):
+        prompt, got = _refit_log_prompt(body, n.sentence, n.question, length, tok)
+        doc = _s6_doc(prompt)
+        assert abs(got - length) <= PROMPT_TOLERANCE
+        last = doc[-1]
+        src = next(s for s in lines if s.startswith(last))
+        if len(last) < len(src):
+            longer = make_prompt("\n".join([*doc[:-1], src[:len(last) + 1]]), n.question, tok)
+            assert abs(len(tok.tokenize(longer)) - length) >= abs(got - length)
+        if len(last) > 1:
+            shorter = make_prompt("\n".join([*doc[:-1], last[:-1]]), n.question, tok)
+            assert abs(len(tok.tokenize(shorter)) - length) >= abs(got - length)
+
+
+def test_s6_refit_raises_rather_than_cut_the_inserted_line_or_grow_forever():
+    tok = DigitTokenizer()
+    sentence = "sshd[4242]: Accepted publickey for jenkins from 192.0.2.7 port 4242 ssh2"
+    # the inserted line alone is longer than the length: the other line goes, then nothing is
+    # left to cut but the inserted line
+    too_long = ("Dec 10 06:00:00 LabSZ sshd[1]: session 12\nDec 10 06:00:01 LabSZ "
+                + sentence + " " + "9" * 400)
+    with pytest.raises(ValueError, match="inserted line"):
+        _refit_log_prompt(lambda body: (too_long, ()), sentence, "Q?", 100, tok)
+    # a builder whose document never reaches the length
+    with pytest.raises(ValueError, match="does not reach"):
+        _refit_log_prompt(lambda body: ("Dec 10 06:00:01 LabSZ " + sentence, ()), sentence,
+                          "Q?", 5000, tok)

@@ -1117,11 +1117,11 @@ $ python -m memcliff check --gpus 0,1 --run-id run_post5
 - Gemma의 S6과 S8은 따로 만든다. `gen-tasks`는 한 명령의 과제를 모두 만든 뒤에야 `manifest.json`을 쓰므로, 한 명령으로 만들다 S8에서 멈추면 이미 만든 S6도 목록에 오르지 않아 단계 25까지 시작하지 못한다.
 - S6은 `--logs`의 기본값 `data/logs/openssh.log`의 앞 20,000줄(`--log-lines` 기본값)로 만든다 (1차와 같은 생성기·줄 수). S8은 `--sysmon`의 기본값 `data/sysmon/evtx_data.csv`로 만든다.
 - 5차는 집에서 미리 만든 값이 없다. 줄마다 출력의 sha256 값을 적고(아래), `date` 출력 두 개와 함께 집으로 보낸 뒤 계속한다(멈추지 않는다). 집은 서버의 과제 폴더를 가져가 분석한다(맨 아래).
-- 어느 `gen-tasks` 줄이 `error:`로 끝나면 그 메시지를 집으로 보내고, 같은 줄을 무작정 다시 돌리지 않는다. 나머지 `gen-tasks` 줄은 그대로 돌리고, 과제 파일이 만들어진 단계만 시작한다. 창 A는 단계 25(Gemma S6)와 27(Llama 3.1 S8), 창 B는 단계 26(Gemma S8)이다. 예: Gemma S8만 실패했으면 창 A는 그대로 `--phases 25,27`로 돌리고 창 B는 시작하지 않고 집의 답을 기다린다. Llama S8이 실패했으면 창 A는 `--phases 25`로만 돌린다 (창 B는 그대로). Gemma S6이 실패했으면 창 A는 `--phases 27`로만 돌린다.
+- 어느 `gen-tasks` 줄이 `error:`로 끝나면 그 메시지를 집으로 보내고, 같은 줄을 무작정 다시 돌리지 않는다. 나머지 `gen-tasks` 줄은 그대로 돌리고, 과제 파일이 만들어진 단계만 시작한다. 창 A는 단계 25(Gemma S6)와 27(Llama 3.1 S8), 창 B는 단계 26(Gemma S8)이다. 예: Gemma S8만 실패했으면 창 A는 그대로 `--phases 25,27`로 돌리고 창 B는 시작하지 않고 집의 답을 기다린다. Llama S8이 실패했으면 창 A는 `--phases 25`로만 돌린다 (창 B는 그대로). Gemma S6이 실패했으면 창 A는 `--phases 27`로만 돌린다 (2026-11-24에 이렇게 되었다. 그 뒤는 아래 "Gemma S6 다시 만들기").
 ```bash
 $ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S6 --gpus 0,1
 ```
-- 출력 줄 `tasks/gemma3-12b-q4km/S6.jsonl: 200 tasks, sha256 <앞 16자리>, ...`의 sha256 값을 적는다.
+- 출력 줄 `tasks/gemma3-12b-q4km/S6.jsonl: 200 tasks, sha256 <앞 16자리>, ...`의 sha256 값을 적는다. 2026-11-24 이후 코드에서는 1차 생성기로 길이를 못 맞춘 S6 과제를 끝 줄을 잘라 맞추고, 그런 과제가 있으면 다음 줄에 `S6: <수> of 200 tasks fitted by cutting an edge line: <과제 키>, ...`가 나온다. 그 줄도 적는다.
 ```bash
 $ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S8 --gpus 0,1
 ```
@@ -1231,6 +1231,41 @@ $ (cd tasks && sha256sum -c ../tasks_before_batch5/sha256.txt)
 $ python -m memcliff analyze-posthoc
 ```
 - 5차는 `summary.json`의 `batch5`와 `comparisons_batch5.csv`, `success_by_length_batch5.csv`, `errors_by_length_batch5.csv`(S8 오답 종류, 길이별), `reference_by_length_batch5.csv`(나란히 놓을 합성 해시·S6 기준 곡선)이다. 오답 종류 표에 행이 없는 S8 쪽과 그 까닭은 `batch5`의 `errors_problems`에, 기준 쪽마다의 상태는 `batch5`의 `reference`에 있다.
+
+---
+
+## Gemma S6 다시 만들기 (5차, 2026-11-24)
+코드 `0e6a063`에서 Gemma S6 `gen-tasks`가 `prompt for gemma3-12b-q4km|S6|65536|3|2 has 65519 tokens, outside 65536±16`로 멈췄다. 1차 생성기는 마지막 줄을 낱말 수로 어림해 자르는데, Gemma 토크나이저에서는 한 칸이 허용 범위를 1토큰 벗어났다. 그 뒤 코드는 **1차 생성기로 ±16 안에 드는 S6 과제는 그대로 두고, 안에 들지 못한 과제만** 끝 줄을 토큰 수를 세어 잘라 맞춘다 (`docs/posthoc_plan.md` 5차 "실험"의 실행 전 수정). 그래서 창 A는 단계 27만 먼저 돌렸고, 단계 25는 아래처럼 나중에 같은 창에서 돌린다.
+
+**언제**: 창 A(tmux 창 0)의 단계 27이 끝난 뒤(요약 줄 `phase 27: ok`). 창 B(tmux 창 1)의 단계 26은 멈추지 않고 그대로 둔다.
+- 단계 27이 끝나면 GPU 0·1과 포트 8090이 빈다. `gen-tasks`는 그 GPU에 모델을 올려 토크나이저로 쓴다. 단계 27이 도는 동안에는 하지 않는다.
+- `gen-tasks`는 `tasks/gemma3-12b-q4km/manifest.json`을 다시 쓰지만, `run`은 단계마다 처음 조건을 시작할 때 한 번만 과제 목록과 커밋을 읽는다. 그래서 이미 돌고 있는 창 B(단계 26)의 과제와 기록 커밋은 바뀌지 않는다. `git pull`도 창 B에 영향이 없다.
+- 위의 "어떤 `run`도 시작하거나 이어서 돌고 있지 않을 때만" 규칙은 그 단계가 시작하며 과제 목록을 읽는 순간 때문이다. 그래서 창 B가 멈춰 있으면 `gen-tasks`가 끝나기 전에는 창 B를 다시 시작(이어서 하기)하지 않는다.
+
+**tmux 창 0 안에서** 한 줄씩:
+```bash
+$ git pull                              # Username과 Password(토큰)를 다시 묻는다
+```
+```bash
+$ git log -1 --oneline                  # 집에서 알려 준 커밋
+```
+```bash
+$ python -m pytest -q
+```
+- 실패(`failed`)가 없어야 한다 (서버 Python에서 새 코드 확인). 실패가 있으면 멈추고 출력 끝부분을 집으로 보낸다.
+```bash
+$ python -m memcliff gen-tasks --model-id gemma3-12b-q4km --scenarios S6 --gpus 0,1
+```
+- 출력 줄 `tasks/gemma3-12b-q4km/S6.jsonl: 200 tasks, sha256 <앞 16자리>, ...`의 값과, 그다음 줄 `S6: <수> of 200 tasks fitted by cutting an edge line: ...`가 나오면 그 줄 전체를 적어 집으로 보낸다. 그 줄이 없으면 잘라 맞춘 과제가 없는 것이다.
+- `error:`로 끝나면 멈추고 그 메시지를 집으로 보낸다 (단계 25를 돌리지 않는다).
+```bash
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
+```
+```bash
+$ python -m memcliff run --phases 25 --gpus 0,1 --port 8090 --run-id run_post5 2>&1 | tee -ai results/console_post5_A.log
+```
+- 약 6.5시간. 확인은 9단계와 같다 (요약 줄 `ok`, `ctx` `131072`, `oom_lengths` `-`).
+- 단계 25가 끝나고 창 B의 단계 26도 끝나면, 18단계의 "두 창이 모두 끝나면"부터 그대로 한다 (상태 줄, 생성 상한 여섯 줄, 묶기, 집으로).
 
 ---
 

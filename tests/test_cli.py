@@ -1811,6 +1811,32 @@ def test_gen_tasks_s6_needs_log_file(gen_env, tmp_path, capsys):
     assert rc != 0 and "S6" in capsys.readouterr().err and w.servers == []
 
 
+def test_gen_tasks_prints_the_s6_tasks_fitted_by_cutting_an_edge_line(gen_env, monkeypatch,
+                                                                      tmp_path, log_lines,
+                                                                      capsys):
+    # docs/posthoc_plan.md, 5차 실험: the keys of the S6 tasks _refit_log_prompt fitted are
+    # printed after the file line, so the runbook can have them written down
+    w, args, model_dir = gen_env
+    logs = tmp_path / "openssh.log"
+    logs.write_text("\n".join(log_lines) + "\n")
+    real = cli.build_tasks
+
+    def spy(*a, **k):
+        k["on_refit"]("llama31-8b-q4km|S6|2048|3|0")
+        return real(*a, **k)
+
+    monkeypatch.setattr(cli, "build_tasks", spy)
+    assert main(args + ["--lengths", "2048", "--reps", "1", "--scenarios", "S6",
+                        "--logs", str(logs)]) == 0
+    out = capsys.readouterr().out
+    assert ("  S6: 1 of 5 tasks fitted by cutting an edge line: llama31-8b-q4km|S6|2048|3|0"
+            in out.splitlines())
+    monkeypatch.setattr(cli, "build_tasks", real)
+    assert main(args + ["--lengths", "2048", "--reps", "1", "--scenarios", "S6", "--force",
+                        "--logs", str(logs)]) == 0
+    assert "fitted by cutting" not in capsys.readouterr().out
+
+
 def test_gen_tasks_sysmon_option(capsys):
     g = cli._parser().parse_args(["gen-tasks", "--model-id", "llama31-8b-q4km"])
     assert g.sysmon == "data/sysmon/evtx_data.csv" == sysmon.SYSMON_PATH

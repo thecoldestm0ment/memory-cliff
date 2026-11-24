@@ -2453,6 +2453,37 @@ def _step_18_memcliff(name: str) -> list:
     return [cli._parser().parse_args(shlex.split(c)) for c in lines]
 
 
+GEMMA_S6_REDO = "\n## Gemma S6 다시 만들기 (5차, 2026-11-24)"
+
+
+def test_runbook_gemma_s6_redo_section():
+    # docs/posthoc_plan.md, 5차 실험 (실행 전 수정 2026-11-24): window A ran phase 27 alone;
+    # after it, the same window pulls the S6 refit, builds Gemma S6 on the freed pair and runs
+    # phase 25, before step 18's checks
+    runbook = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
+    assert runbook.count(GEMMA_S6_REDO) == 1
+    assert (runbook.index("\n## 18단계: 5차") < runbook.index(GEMMA_S6_REDO)
+            < runbook.index("\n## 중단된 뒤 이어서 하기"))
+    section = runbook.split(GEMMA_S6_REDO, 1)[1].split("\n## ", 1)[0]
+    lines = [line for line in section.splitlines() if line.startswith("$ ")]
+    assert [line.split("  ")[0] for line in lines[:2]] == ["$ git pull", "$ git log -1 --oneline"]
+    gen, run = [cli._parser().parse_args(shlex.split(
+        line[len("$ python -m memcliff "):].split(" 2>&1")[0]))
+        for line in lines if line.startswith("$ python -m memcliff ")]
+    assert (gen.command, gen.model_id, gen.scenarios, gen.gpus) == (
+        "gen-tasks", "gemma3-12b-q4km", (Scenario.S6,), cli._gpu_list("0,1"))
+    assert (gen.tasks_dir, gen.force, gen.lengths, gen.logs, gen.log_lines) == (
+        "tasks", False, None, "data/logs/openssh.log", cli.DEFAULT_LOG_LINES)
+    assert (run.command, run.phases, run.gpus, run.port, run.run_id, run.tasks_dir) == (
+        "run", (25,), cli._gpu_list("0,1"), 8090, "run_post5", "tasks")
+    assert lines.index(next(x for x in lines if "echo" in x)) == len(lines) - 2
+    assert "tee -ai results/console_post5_A.log" in lines[-1]
+    # the line gen-tasks prints for the refit tasks is the one the section asks to write down
+    assert "fitted by cutting an edge line" in section
+    assert "fitted by cutting " in (ROOT / "memcliff" / "cli.py").read_text(encoding="utf-8")
+    assert "phase 27: ok" in section and "창 B" in section
+
+
 def test_runbook_step_18_order_in_the_runbook():
     runbook = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
     assert (runbook.index("\n## 16단계 (집)") < runbook.index("\n## 17단계: 4차")

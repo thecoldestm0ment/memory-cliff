@@ -84,6 +84,68 @@ def _fit_prompt(build_body: BodyBuilder, question: str, length: int,
     return prompt, n, distractors
 
 
+def _refit_log_prompt(build_body: BodyBuilder, sentence: str, question: str, length: int,
+                      tok: Tokenizer) -> tuple[str, int]:
+    """S6 only, for a slot whose _fit_prompt prompt misses `length` by more than
+    PROMPT_TOLERANCE (docs/posthoc_plan.md, 5차 실험, 실행 전 수정 2026-11-24): the log
+    builder cuts its last line by an estimate from the line's word count, which can miss by
+    tens of tokens when a word is token-dense (Gemma, one slot of the real OpenSSH log).
+
+    1. The builder's document for the body target (length minus the empty prompt's tokens)
+       plus 0, 32, 64, 128, ... tokens: the first whose prompt has at least `length` tokens.
+    2. Its edge line cut by counted prompt tokens: the last line (its start kept), or the
+       first line (its end kept) when the line holding `sentence` (the inserted line) is
+       last; at the character whose prompt is nearest `length`, the shorter on a tie. An
+       edge line whose removal still leaves the prompt longer than `length` goes whole, and
+       the next edge line is cut instead. The inserted line is never cut (ValueError).
+
+    Returns (prompt, its token count); build_tasks still checks the tolerance."""
+    def measure(doc: str) -> int:
+        return len(tok.tokenize(make_prompt(doc, question, tok)))
+
+    base = length - measure("")
+    extra = 0
+    while True:
+        doc, _ = build_body(base + extra)
+        if measure(doc) >= length:
+            break
+        if extra > length:
+            raise ValueError(f"the S6 document does not reach {length} prompt tokens")
+        extra = 2 * extra if extra else 32
+    lines = doc.split("\n")
+    at = next(i for i, line in enumerate(lines) if sentence in line)
+    from_end = at != len(lines) - 1
+    while True:
+        j = len(lines) - 1 if from_end else 0
+        if j == at:
+            raise ValueError("the S6 document cannot fit without cutting its inserted line")
+        line = lines[j]
+        rest = lines[:j] if from_end else lines[1:]
+
+        def doc_of(chars: int, line: str = line, rest: list[str] = rest) -> str:
+            if not chars:
+                return "\n".join(rest)
+            part = line[:chars] if from_end else line[len(line) - chars:]
+            return "\n".join([*rest, part] if from_end else [part, *rest])
+
+        lo, lo_n = 0, measure(doc_of(0))
+        if lo_n > length:          # the whole line can go and the prompt is still too long
+            lines = rest
+            at -= 0 if from_end else 1
+            continue
+        hi, hi_n = len(line), measure(doc_of(len(line)))   # >= length (step 1, or lo_n above)
+        while hi - lo > 1:         # bisection: lo_n <= length <= hi_n
+            mid = (lo + hi) // 2
+            m = measure(doc_of(mid))
+            if m <= length:
+                lo, lo_n = mid, m
+            else:
+                hi, hi_n = mid, m
+        chars = hi if hi_n - length < length - lo_n else lo
+        final = doc_of(chars)
+        return make_prompt(final, question, tok), measure(final)
+
+
 def _body_builder(sc: Scenario, n: Needle, depth: float, start: int, tok: Tokenizer,
                   essays: list[str], essay_hay: Haystack, log_lines: list[str] | None,
                   log_hay: Haystack | None, seed: int = SEED,
@@ -133,7 +195,8 @@ def build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str
                 tok: Tokenizer, lengths: tuple[int, ...] = LENGTHS,
                 reps: int = REPS, log_lines: list[str] | None = None,
                 seed: int = SEED, doc_shift: int = 0,
-                sysmon: SysmonLog | None = None) -> list[Task]:
+                sysmon: SysmonLog | None = None,
+                on_refit: Callable[[str], None] | None = None) -> list[Task]:
     """Tasks for every (scenario, length, depth, rep); each prompt has `length`
     tokens within ±PROMPT_TOLERANCE.
 
@@ -145,7 +208,10 @@ def build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str
     users/IPs to avoid). The document of slot (d, r) starts at essay
     `(slot_start(d, r, len(essays)) + doc_shift) % len(essays)` (S1, S2, S3, S3c, S4, S7,
     S7h) or at non-blank log line `slot_start(d, r, non-blank lines)` (S6: `doc_shift` does
-    not move it), at every length.
+    not move it), at every length. An S6 slot whose prompt misses the tolerance after
+    _fit_prompt is fitted again by _refit_log_prompt (an edge line cut by counted tokens;
+    docs/posthoc_plan.md, 5차 실험), and `on_refit`, if given, gets its task key; every other
+    S6 task is _fit_prompt's, as before.
 
     S8 (post-hoc batch 5) needs `sysmon` (sysmon.load_sysmon of the pinned Sysmon CSV): the
     slot's answer line `s8_slot_target(sysmon, d, r)` (`make_s8_needle`), its document from
@@ -192,6 +258,11 @@ def build_tasks(model_id: str, scenarios: tuple[Scenario, ...], essays: list[str
                                                    s8_targets.get((d, r)), line_counts)
                         prompt, n_tokens, distractors = _fit_prompt(
                             build_body, n.question, length, tok)
+                        if is_log and abs(n_tokens - length) > PROMPT_TOLERANCE:
+                            prompt, n_tokens = _refit_log_prompt(
+                                build_body, n.sentence, n.question, length, tok)
+                            if on_refit is not None:
+                                on_refit(task_key(model_id, sc, length, d, r))
                     else:
                         distractors = ()
                         prompt, n_tokens = essay_hay.build(
