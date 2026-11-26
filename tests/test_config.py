@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 from memcliff.config import (
@@ -8,6 +9,7 @@ from memcliff.config import (
     DEFAULT_TASKS_DIR,
     DEPTHS,
     F16_Q4_KVS,
+    K8V4_KVS,
     LENGTHS,
     N_PREDICT,
     PHASES,
@@ -84,6 +86,10 @@ def test_phases_follow_12d_priority():
         (25, "C3", ["f16-f16", "q4_0-q4_0"], (S6,)),
         (26, "C3", ["f16-f16", "q4_0-q4_0"], (S8,)),
         (27, "C1", ["f16-f16", "q4_0-q4_0"], (S8,)),
+        # post-hoc batch 6 (docs/posthoc_plan.md, 6차 사후 탐색, run_post6, rotation on): K8V4
+        # on Gemma 12B for batch 5's S8 and S6 (their f16-f16 and q4_0-q4_0 are batch 5's)
+        (28, "C3", ["q8_0-q4_0"], (S8,)),
+        (29, "C3", ["q8_0-q4_0"], (S6,)),
     ]
     # 12-D does not run: S4 (12-C), 8-bit KV of C2 and C3, S1/S2 of C2
     assert all(Scenario.S4 not in p.scenarios for p in PHASES)
@@ -98,10 +104,11 @@ def test_phases_follow_12d_priority():
     assert all(not {S7, S7H} & set(p.scenarios) for p in PHASES
                if p.number in REGISTERED_PHASES)
     assert Scenario.S7H.value == "S7h"
-    # S8 (real Sysmon log hash) is batch 5 only: 26 on C3, 27 on C1; S6 on Gemma 12B: 25
-    assert [p.number for p in PHASES if S8 in p.scenarios] == [26, 27]
-    assert [p.number for p in PHASES if S6 in p.scenarios] == [5, 25]
-    for n in (25, 26, 27):
+    # S8 (real Sysmon log hash) is batches 5 and 6 only: 26 on C3, 27 on C1, 28 on C3 (K8V4);
+    # S6 on Gemma 12B: 25 and 29 (K8V4)
+    assert [p.number for p in PHASES if S8 in p.scenarios] == [26, 27, 28]
+    assert [p.number for p in PHASES if S6 in p.scenarios] == [5, 25, 29]
+    for n in (25, 26, 27, 28, 29):
         assert n in POSTHOC_PHASES and n not in ROTATION_OFF_PHASES
     # C4 and C5 have post-hoc phases only (batch 3, and C5's S7h of batch 4), with the KV
     # conditions of phase 1
@@ -166,15 +173,19 @@ def test_trial_counts():
     assert sum(trials(p) for p in registered) == 5800
     assert [trials(p) for p in posthoc] == [200, 400, 400, 800, 200, 400, 400,
                                             800, 800, 400, 400, 400, 400, 800, 200,
-                                            400, 400, 400]
+                                            400, 400, 400, 200, 200]
     assert sum(trials(p) for p in posthoc if p.number in POSTHOC_BATCH12_PHASES) == 2800
     assert {p.number: trials(p) for p in posthoc if p.number not in POSTHOC_BATCH12_PHASES} == {
         17: 800, 18: 800, 19: 400, 20: 400, 21: 400, 22: 400, 23: 800, 24: 200,
-        25: 400, 26: 400, 27: 400}
-    assert sum(trials(p) for p in posthoc) == 8200
+        25: 400, 26: 400, 27: 400, 28: 200, 29: 200}
+    assert sum(trials(p) for p in posthoc) == 8600
     # batch 5: 8 lengths x 5 depths x 5 reps = 200 tasks of one scenario, under 2 KV conditions
     assert {p.number: (len(p.kvs), trials(p) // len(p.kvs) // len(p.scenarios))
-            for p in posthoc if p.number >= 25} == {25: (2, 200), 26: (2, 200), 27: (2, 200)}
+            for p in posthoc if p.number in (25, 26, 27)} == {
+        25: (2, 200), 26: (2, 200), 27: (2, 200)}
+    # batch 6 (6차 실험: 시도 수는 단계마다 200개): the same 200 tasks under 1 KV condition
+    assert {p.number: (len(p.kvs), trials(p) // len(p.kvs) // len(p.scenarios))
+            for p in posthoc if p.number >= 28} == {28: (1, 200), 29: (1, 200)}
     # S7 and S7h: 8 lengths x 5 depths x 5 reps = 200 tasks per model, under 2 KV conditions
     # (17, 18: and as many S1 tasks); C6 (23, 24): 4 lengths x 5 x 5 = 100 S7 tasks and as
     # many S2 tasks, 200 per KV condition
@@ -185,12 +196,12 @@ def test_trial_counts():
 
 def test_registered_and_posthoc_phases_split_the_table():
     numbers = [p.number for p in PHASES]
-    assert REGISTERED_PHASES == tuple(range(1, 10)) and POSTHOC_PHASES == tuple(range(10, 28))
-    # batches 1-2 (the verifier's test data) apart from batch 3 (17-20), batch 4 (21-24) and
-    # batch 5 (25-27)
+    assert REGISTERED_PHASES == tuple(range(1, 10)) and POSTHOC_PHASES == tuple(range(10, 30))
+    # batches 1-2 (the verifier's test data) apart from batch 3 (17-20), batch 4 (21-24),
+    # batch 5 (25-27) and batch 6 (28-29)
     assert POSTHOC_BATCH12_PHASES == tuple(range(10, 17))
     assert POSTHOC_PHASES == POSTHOC_BATCH12_PHASES + (17, 18, 19, 20, 21, 22, 23, 24,
-                                                       25, 26, 27)
+                                                       25, 26, 27, 28, 29)
     assert not set(REGISTERED_PHASES) & set(POSTHOC_PHASES)
     assert sorted(REGISTERED_PHASES + POSTHOC_PHASES) == sorted(numbers)
     # rotation off: 13, 14 (post-hoc 3, run_rot) and 24 (batch 4, run_rot4)
@@ -255,6 +266,35 @@ def test_n_predict_per_scenario():
     # the longest prompt plus the S8 answer fits the server ctx
     assert max(LENGTHS) + S8_N_PREDICT < CTX_SIZE
     assert S8_N_PREDICT <= CTX_HEADROOM
+
+
+def test_batch_6_phases_are_the_plan_table():
+    # docs/posthoc_plan.md, 6차 사후 탐색 (2026-11-26), "실험": K8V4 (q8_0-q4_0) on Gemma 12B
+    # for batch 5's two real-log tasks, all eight lengths, run_post6, rotation on
+    plan = (Path(__file__).resolve().parent.parent / "docs" / "posthoc_plan.md").read_text(
+        encoding="utf-8")
+    section = plan.split("\n## 6차 사후 탐색 (2026-11-26)", 1)[1].split("\n## ", 1)[0]
+    table = section.split("\n### 실험", 1)[1].split("\n### ", 1)[0]
+    rows = [[c.strip() for c in line.strip("|").split("|")]
+            for line in table.splitlines() if re.match(r"\| \d", line)]
+    expected = [(int(n), re.search(r"\((C\d)\)", model).group(1), kv, sc, run_id.strip("`"))
+                for n, model, kv, sc, _, run_id in rows]
+    assert expected == [(28, "C3", "q8_0-q4_0", "S8", "run_post6"),
+                        (29, "C3", "q8_0-q4_0", "S6", "run_post6")]
+    phases = {p.number: p for p in PHASES}
+    for n, combo, kv, sc, _ in expected:
+        p = phases[n]
+        assert (p.combo_id, [k.label for k in p.kvs], [s.value for s in p.scenarios]) == (
+            combo, [kv], [sc])
+        assert p.kvs == K8V4_KVS and p.lengths == LENGTHS
+        # rotation on, the default task set (batch 5's task files)
+        assert n in POSTHOC_PHASES and n not in ROTATION_OFF_PHASES and n not in REPLICATION_SETS
+    assert "2K~129K (8)" in table and "회전 켬. 시도 수는 단계마다 200개" in section
+    # K8V4 was phase 7's (C1, S3) and now 28-29's only
+    assert [p.number for p in PHASES if p.kvs == K8V4_KVS] == [7, 28, 29]
+    # the generation caps of batch 5 (6차 실험: S8 160, S6 64)
+    assert "생성 상한도 5차와 같다(S8 160, S6 64)" in section
+    assert [n_predict_for(phases[n].scenarios[0]) for n in (28, 29)] == [S8_N_PREDICT, N_PREDICT]
 
 
 def test_trial_key_is_stable():

@@ -933,6 +933,13 @@ def test_combo_kvs_and_dry_run_scenarios():
     # phases 25-27 add none), and batch 5 adds no phase or KV condition to their dry-run
     assert {c: cli._check_scenarios(COMBOS[c]) for c in ("C1", "C2", "C3")} == {
         "C1": (S1, S2, S3), "C2": (S1, S3), "C3": (S1, S2, S3)}
+    # batch 6's K8V4 phases 28-29 (C3, post-hoc) add no KV condition to C3's dry-run or memory
+    # curve, and no scenario (S8, S6 are batch 5's)
+    assert {kv.label for p in cli.PHASES if p.number in (28, 29) for kv in p.kvs} == {
+        "q8_0-q4_0"}
+    assert "q8_0-q4_0" not in labels("C3")
+    # every phase's KV condition is one the CUDA build must have (check: GGML_CUDA_FA_QUANTS)
+    assert {kv.label for p in cli.PHASES for kv in p.kvs} <= set(cli.REQUIRED_FA_QUANTS)
     # the dry-run lengths are lengths of C6's phases
     assert set(cli.DRY_RUN_LENGTHS) <= set(QWEN_LENGTHS)
 
@@ -1077,6 +1084,18 @@ def test_run_phase_numbers(monkeypatch, tmp_path, capsys):
         assert j.model_path.name == COMBOS[j.combo.id].model.gguf_file
         assert j.cells == cli._cells((sc,), LENGTHS, range(5), range(5))
         assert len(j.cells) == len(LENGTHS) * 5 * 5
+    # post-hoc batch 6: phase 28 (C3, S8), 29 (C3, S6), q8_0-q4_0 only, run_post6, rotation on,
+    # the default task folder
+    seen.clear()
+    assert main(["run", "--phases", "28,29", "--run-id", "run_post6"]) == 0
+    assert [(c, kv) for c, kv, _, _ in seen] == [("C3", "q8_0-q4_0"), ("C3", "q8_0-q4_0")]
+    assert [(j.phase, j.out_dir) for _, _, _, j in seen] == [
+        (n, Path("results") / "run_post6" / f"phase{n}") for n in (28, 29)]
+    for (_, _, _, j), sc in zip(seen, (s8, s6)):
+        assert j.scenarios == (sc,) and j.tasks_dir == Path(DEFAULT_TASKS_DIR)
+        assert j.model_path.name == COMBOS["C3"].model.gguf_file
+        assert j.cells == cli._cells((sc,), LENGTHS, range(5), range(5))
+        assert len(j.cells) == len(LENGTHS) * 5 * 5
     # and phase 23 on C6 (Qwen2.5-7B): 4 KV conditions x S2, S7 at 2K-16K only, run_post4;
     # phase 24: q4_0-q4_0 with rotation off, run_rot4
     seen.clear()
@@ -1109,7 +1128,7 @@ def test_run_cells_unchanged_but_for_phases_23_24(monkeypatch, tmp_path):
         1: 800, 2: 800, 3: 200, 4: 200, 5: 200, 6: 200, 7: 200, 8: 400, 9: 400,
         10: 200, 11: 200, 12: 200, 13: 800, 14: 200, 15: 200, 16: 200,
         17: 400, 18: 400, 19: 200, 20: 200, 21: 200, 22: 200, 23: 200, 24: 200,
-        25: 200, 26: 200, 27: 200}
+        25: 200, 26: 200, 27: 200, 28: 200, 29: 200}
 
 
 def test_run_phase_header_names_the_lengths_of_a_short_phase(monkeypatch, tmp_path, capsys):
@@ -1129,7 +1148,7 @@ def test_posthoc_phase_refused_under_run1(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
     seen = _capture_conditions(monkeypatch)
-    for n in (10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27):
+    for n in (10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29):
         assert main(["run", "--phase", str(n)]) == 2         # --run-id defaults to run1
         assert (f"error: phase {n} is a post-hoc phase (docs/posthoc_plan.md): run it under "
                 "its own --run-id, not run1") in capsys.readouterr().err
@@ -1353,6 +1372,79 @@ def test_rotation_variable_checked_per_phase(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv(ROTATION_OFF_VAR, "0")
     assert main(["run", "--phase", "1"]) == 0
     assert [kv for _, kv, _, _ in seen] == ["f16-f16", "q4_0-q4_0"]
+
+
+def test_batch_6_phases_need_rotation_on_and_the_default_task_set(monkeypatch, tmp_path, capsys):
+    # docs/posthoc_plan.md, 6차 사후 탐색: phases 28-29 run with rotation on, on the default task
+    # folder (batch 5's task files), as batch 5's 25-27 do
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    seen = _capture_conditions(monkeypatch)
+    monkeypatch.setenv(ROTATION_OFF_VAR, "1")
+    for n, run_id in ((25, "run_post5"), (26, "run_post5"), (27, "run_post5"), (28, "run_post6"),
+                      (29, "run_post6")):
+        assert main(["run", "--phase", str(n), "--run-id", run_id]) == 2
+        assert (f"error: phase {n} must run with attention rotation on: unset "
+                "LLAMA_ATTN_ROT_DISABLE") in capsys.readouterr().err
+    assert main(["run", "--phases", "28,29", "--run-id", "run_post6"]) == 2
+    assert _summary(capsys.readouterr().out) == [
+        f"phase {n}: did not run: phase {n} must run with attention rotation on: unset "
+        "LLAMA_ATTN_ROT_DISABLE" for n in (28, 29)]
+    assert seen == [] and not (tmp_path / "results" / "run_post6" / "phase28" / ".lock").exists()
+    # =0 counts as unset; a replication task set is refused
+    monkeypatch.setenv(ROTATION_OFF_VAR, "0")
+    gemma = COMBOS["C3"].model.id
+    _task_manifest(Path(REPLICATION_TASKS_DIR), gemma, seed=REPLICATION_SEED,
+                   doc_shift=REPLICATION_DOC_SHIFT)
+    for n in (28, 29):
+        assert main(["run", "--phase", str(n), "--run-id", "run_post6",
+                     "--tasks-dir", REPLICATION_TASKS_DIR]) == 2
+        assert (f"error: phase {n} runs on the default task set, but "
+                "tasks_rep2/gemma3-12b-q4km/manifest.json was built with seed 20261209, "
+                "doc_shift 1: use the default --tasks-dir tasks") in capsys.readouterr().err
+    assert seen == []
+    assert main(["run", "--phases", "28,29", "--run-id", "run_post6"]) == 0
+    assert [(j.phase, c, kv) for c, kv, _, j in seen] == [(28, "C3", "q8_0-q4_0"),
+                                                          (29, "C3", "q8_0-q4_0")]
+
+
+def test_batch_6_phases_need_no_gen_tasks(monkeypatch, tmp_path, capsys):
+    # 6차 실험: phases 28-29 reuse batch 5's Gemma S8.jsonl and S6.jsonl, built on the server for
+    # phases 25-26: a task folder with only those two files and their manifest is all they need,
+    # each phase reading its own scenario's file (recorded in job_meta.json's task files)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_preregistration_committed", lambda: True)
+    monkeypatch.setattr(cli, "_port_free", lambda port: True)
+    gemma = COMBOS["C3"].model.id
+    model_dir = _write_task_files(Path(DEFAULT_TASKS_DIR), [
+        _task(sc, n, d, r, model_id=gemma) for sc in (Scenario.S8, Scenario.S6) for n in LENGTHS
+        for d in range(5) for r in range(5)])
+    manifest = json.loads((model_dir / "manifest.json").read_text())
+    loaded = []
+
+    def condition(combo, kv, job, capture=False):     # what a condition reads first: its tasks
+        tasks = job.tasks()
+        loaded.append((job.phase, kv.label, {t.scenario for t in tasks}, len(tasks),
+                       dict(job._task_files)))
+        return "ok"
+
+    monkeypatch.setattr(cli, "_run_one_condition", condition)
+    assert main(["run", "--phases", "28,29", "--run-id", "run_post6"]) == 0
+    assert _summary(capsys.readouterr().out) == ["phase 28: ok", "phase 29: ok"]
+    assert loaded == [
+        (28, "q8_0-q4_0", {Scenario.S8}, 200, {"S8.jsonl": manifest["S8.jsonl"]}),
+        (29, "q8_0-q4_0", {Scenario.S6}, 200, {"S6.jsonl": manifest["S6.jsonl"]})]
+    assert sorted(p.name for p in model_dir.iterdir()) == ["S6.jsonl", "S8.jsonl", "manifest.json"]
+    # a task file missing: that phase does not run and names it (runbook step 19 sends the
+    # message home rather than running gen-tasks); the other phase runs
+    (model_dir / "S8.jsonl").unlink()
+    loaded.clear()
+    assert main(["run", "--phases", "28,29", "--run-id", "run_x"]) == 2
+    out = capsys.readouterr().out
+    assert _summary(out) == [
+        "phase 28: did not run: tasks/gemma3-12b-q4km/S8.jsonl not found: run `python -m "
+        "memcliff gen-tasks --model-id gemma3-12b-q4km ...` first", "phase 29: ok"]
+    assert [x[:2] for x in loaded] == [(29, "q8_0-q4_0")]
 
 
 def test_rerun_subset_needs_preregistration(monkeypatch, capsys):

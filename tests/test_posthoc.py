@@ -740,8 +740,9 @@ def test_batch_1_2_outputs_do_not_change_with_batch_3(world, tmp_path):
     after = analyze_posthoc(results, tmp_path / "after", base_dir=tmp_path)
     assert BY_ID(after["batch3"])["gemma_q4_vs_f16_S1_rep_pooled"]["status"] == OK
     assert after["memory_curves"]["fit_lengths"]
-    # the batch 1-2 keys, in order, then only the new ones (batches 4 and 5 last)
-    assert list(after) == BATCH12_KEYS + ["batch3", "memory_curves", "batch4", "batch5"]
+    # the batch 1-2 keys, in order, then only the new ones (batches 4, 5 and 6 last)
+    assert list(after) == BATCH12_KEYS + ["batch3", "memory_curves", "batch4", "batch5",
+                                          "batch6"]
     for key in BATCH12_KEYS:
         if key != "created":
             assert after[key] == before[key], key
@@ -1777,7 +1778,7 @@ def test_batch_1_3_outputs_do_not_change_with_batch_4(world, tmp_path):
     # every key of batches 1-3 (and their memory curves) in its place and unchanged; batch 4
     # last
     keys = BATCH12_KEYS + ["batch3", "memory_curves"]
-    assert list(before) == list(after) == keys + ["batch4", "batch5"]
+    assert list(before) == list(after) == keys + ["batch4", "batch5", "batch6"]
     for key in keys[1:]:
         assert after[key] == before[key], key
     assert not {"run_post4", "run_rot4"} & set(after["memory_curves"]["run_ids"])
@@ -2258,9 +2259,9 @@ def test_batch_5_pairs_holm_and_tables(world, tmp_path):
     refs = next(x for x in lines if x.startswith("batch 5 reference"))
     assert ("reference_by_length_batch5.csv" in refs and "run1/phase1 C1 f16-f16 S3 ok" in refs
             and "run1/phase4 C3 f16-f16 S3 not run" in refs)
-    assert lines[-1].endswith("comparisons_batch4.csv, success_by_length_batch4.csv, "
-                              "comparisons_batch5.csv, success_by_length_batch5.csv, "
-                              "errors_by_length_batch5.csv, reference_by_length_batch5.csv")
+    assert ("comparisons_batch4.csv, success_by_length_batch4.csv, comparisons_batch5.csv, "
+            "success_by_length_batch5.csv, errors_by_length_batch5.csv, "
+            "reference_by_length_batch5.csv, comparisons_batch6.csv") in lines[-1]
 
 
 def test_batch_5_interim_and_errors(world, tmp_path):
@@ -2396,8 +2397,9 @@ def test_batch_1_4_outputs_do_not_change_with_batch_5(world, tmp_path):
     after = analyze_posthoc(results, tmp_path / "after", base_dir=tmp_path)
     assert after["batch5"]["status_counts"] == {"ok": 3, "not run": 0, "error": 0}
     # every key of batches 1-4 (and the memory curves) in its place and unchanged; batch 5 last
+    # (then batch 6)
     keys = BATCH12_KEYS + ["batch3", "memory_curves", "batch4"]
-    assert list(before) == list(after) == keys + ["batch5"]
+    assert list(before) == list(after) == keys + ["batch5", "batch6"]
     for key in keys[1:]:
         assert after[key] == before[key], key
     assert "run_post5" not in after["memory_curves"]["run_ids"]
@@ -2430,6 +2432,415 @@ def test_has_errors_counts_batch_5():
         "comparisons": [], "reference": [{"status": ERROR}],
         "errors_problems": [{"status": ERROR}]}})
     assert not posthoc.has_errors(base)                  # a summary without batch 5
+
+
+# ---------------------------------------------------------------- batch 6
+def _batch_6_part(heading: str) -> str:
+    plan = (ROOT / "docs" / "posthoc_plan.md").read_text(encoding="utf-8")
+    section = plan.split("\n## 6차 사후 탐색 (2026-11-26)", 1)[1].split("\n## ", 1)[0]
+    return section.split(f"\n### {heading}", 1)[1].split("\n### ", 1)[0]
+
+
+BATCH6_IDS = ["gemma_k8v4_vs_f16_S8", "gemma_k8v4_vs_q4_S8", "gemma_k8v4_vs_f16_S6",
+              "gemma_k8v4_vs_q4_S6"]
+BATCH6_KEYS = ["plan", "exploratory", "method", "holm", "interim", "interim_reasons",
+               "status_counts", "comparisons", "tables", "errors_problems"]
+BATCH6_TABLES = {"comparisons": "comparisons_batch6.csv",
+                 "success_by_length": "success_by_length_batch6.csv",
+                 "errors_by_length": "errors_by_length_batch6.csv"}
+K8V4 = "q8_0-q4_0"
+# Gemma (C3) K8V4 (run_post6) on batch 5's task files. S8 (phase 28): as batch 5's f16-f16,
+# but rep 4 answers the distractor from 65536 tokens on (15 wrong where f16-f16 is right, c =
+# 15; right below 65536 where q4_0-q4_0's rep 4 is wrong, b = 25). S6 (phase 29): wrong at
+# depth 0, reps 0-1 of the longest length (c = 2 against f16-f16; b = 3 against q4_0-q4_0,
+# wrong there at all five reps)
+GEMMA_S8_K8V4 = lambda n, d, r: ("matched_distractor" if r == 4 and n >= 65536
+                                 else gemma_s8_f16(n, d, r))
+GEMMA_S6_K8V4 = lambda n, d, r: "wrong" if n == LONGEST and d == 0 and r < 2 else "correct"
+
+
+def write_batch_6_runs(results: Path, files: dict, **meta) -> None:
+    """run_post6 phases 28 (S8) and 29 (S6): C3 q8_0-q4_0, rotation on, on batch 5's task files
+    (job_meta.json records their sha256, as a run on the server's copy would)."""
+    post6 = results / "run_post6"
+    write_job(post6 / "phase28", b5_grid("C3", K8V4, "S8", GEMMA_S8_K8V4), files, **meta)
+    write_job(post6 / "phase29", b5_grid("C3", K8V4, "S6", GEMMA_S6_K8V4), files, **meta)
+
+
+def b6_world(world, tmp_path) -> tuple[Path, dict]:
+    """Batch 5's world (b5_world: its task files and run_post5) and batch 6's run_post6."""
+    results, files = b5_world(world, tmp_path)
+    write_batch_6_runs(results, files)
+    return results, files
+
+
+def test_batch_6_comparisons_are_the_plan_table():
+    batch6 = posthoc.POSTHOC_BATCH6_COMPARISONS
+    phases = {f"phase{p.number}": p for p in PHASES}
+    rows = [[c.strip() for c in line.strip("|").split("|")]
+            for line in _batch_6_part("비교 목록").splitlines() if line.startswith("| `")]
+    family = {"주": "primary", "보조": "secondary"}
+    # the plan's table names no lengths: a side pairs over those of its phase (all eight)
+    expected = [(cid.strip("`"), family[fam],
+                 *(replace(s, lengths=phases[s.job].lengths) for s in map(_plan_side, (a, b))))
+                for cid, fam, a, b in rows]
+    assert [(c.id, c.family, c.a, c.b) for c in batch6] == expected
+    assert [c.id for c in batch6] == BATCH6_IDS and {c.family for c in batch6} == {"primary"}
+    assert not ({c.id for c in batch6} & {c.id for c in (
+        *POSTHOC_COMPARISONS, *POSTHOC_BATCH3_COMPARISONS, *POSTHOC_BATCH4_COMPARISONS,
+        *posthoc.POSTHOC_BATCH5_COMPARISONS)})
+    assert posthoc.POST6_RUN_ID == "run_post6"
+    assert "8길이 × 25 = 200쌍" in _batch_6_part("비교 목록")
+    assert "같은 과제 파일이어야 한다" in _batch_6_part("비교 목록")
+    # A: K8V4 of phases 28 (S8) and 29 (S6) of run_post6, as config.PHASES defines them
+    for c in batch6:
+        ph = phases[c.a.job]
+        assert ph.number in (28, 29) and ph.number in POSTHOC_PHASES
+        assert ph.number not in ROTATION_OFF_PHASES
+        assert (c.a.combo, c.a.kv) == (ph.combo_id, K8V4) == ("C3", ph.kvs[0].label)
+        assert c.a.scenarios == tuple(sc.value for sc in ph.scenarios)
+        assert c.a.lengths == ph.lengths == LENGTHS
+        assert (c.a.run_id, c.a.tasks_dir, c.a.rotation) == ("run_post6", "tasks", "on")
+    # B: batch 5's sides of the same scenario (run_post5 phases 26 and 25), not run again
+    b5 = {c.id: c for c in posthoc.POSTHOC_BATCH5_COMPARISONS}
+    assert [c.b for c in batch6] == [b5["gemma_q4_vs_f16_S8"].b, b5["gemma_q4_vs_f16_S8"].a,
+                                     b5["gemma_q4_vs_f16_S6"].b, b5["gemma_q4_vs_f16_S6"].a]
+    assert [(c.b.run_id, c.b.job, c.b.kv) for c in batch6] == [
+        ("run_post5", "phase26", F16), ("run_post5", "phase26", Q4),
+        ("run_post5", "phase25", F16), ("run_post5", "phase25", Q4)]
+
+
+def test_batch_6_pairs_holm_and_tables(world, tmp_path):
+    b6_world(world, tmp_path)
+    s = run(tmp_path)
+    b6 = s["batch6"]
+    assert list(b6) == BATCH6_KEYS
+    rows = BY_ID(b6)
+    assert list(rows) == BATCH6_IDS
+    assert b6["status_counts"] == {"ok": 4, "not run": 0, "error": 0}
+    assert s["batch5"]["status_counts"] == {"ok": 3, "not run": 0, "error": 0}
+    assert not posthoc.has_errors(s)
+    # 8 lengths x 25 slots = 200 pairs each; A run_post6 K8V4, B run_post5
+    for cid, job, (b, c) in zip(BATCH6_IDS, ("phase28", "phase28", "phase29", "phase29"),
+                                ((0, 15), (25, 0), (0, 2), (3, 0))):
+        r = rows[cid]
+        assert (r["n_pairs"], r["n_expected"], r["n_slots"], r["b"], r["c"]) == (
+            200, 200, 25, b, c), cid
+        assert r["lengths"] == list(LENGTHS) and r["paired_by"] == ["length", "depth_idx", "rep"]
+        assert (r["side_a"]["run_id"], r["side_a"]["job"], r["side_a"]["kv"]) == (
+            "run_post6", job, K8V4)
+        assert r["side_b"]["run_id"] == "run_post5"
+        assert (r["side_a"]["rotation"], r["side_b"]["rotation"]) == ("on", "on")
+    slots = [(dd, rep) for dd in range(len(DEPTHS)) for rep in range(REPS)]
+    for cid, d, rates in (
+            ("gemma_k8v4_vs_f16_S8", [-3 if rep == 4 else 0 for _, rep in slots],
+             (155 / 200, 170 / 200, -0.075)),
+            ("gemma_k8v4_vs_q4_S8", [5 if rep == 4 else 0 for _, rep in slots],
+             (155 / 200, 130 / 200, 0.125)),
+            ("gemma_k8v4_vs_f16_S6", [-1 if (dd, rep) in ((0, 0), (0, 1)) else 0
+                                      for dd, rep in slots], (198 / 200, 1.0, -0.01)),
+            ("gemma_k8v4_vs_q4_S6", [1 if dd == 0 and rep >= 2 else 0 for dd, rep in slots],
+             (198 / 200, 195 / 200, 0.015))):
+        r = rows[cid]
+        assert r["p"] == pytest.approx(sign_flip_p(d)), cid
+        assert (r["diff_ci_low"], r["diff_ci_high"]) == pytest.approx(
+            slot_bootstrap_ci(d, [8] * 25)), cid
+        assert (r["rate_a"], r["rate_b"], r["diff"]) == pytest.approx(rates), cid
+    # the B sides are batch 5's, read as batch 5 reads them
+    b5 = BY_ID(s["batch5"])
+    assert [rows[i]["side_b"] for i in BATCH6_IDS] == [
+        b5["gemma_q4_vs_f16_S8"]["side_b"], b5["gemma_q4_vs_f16_S8"]["side_a"],
+        b5["gemma_q4_vs_f16_S6"]["side_b"], b5["gemma_q4_vs_f16_S6"]["side_a"]]
+    # distractor answers: K8V4 at 2048 rep 1 and rep 4 from 65536; f16-f16 5, q4_0-q4_0 45
+    g8 = rows["gemma_k8v4_vs_f16_S8"]
+    assert (g8["side_a"]["n_matched_distractor"], g8["side_b"]["n_matched_distractor"],
+            rows["gemma_k8v4_vs_q4_S8"]["side_b"]["n_matched_distractor"]) == (20, 5, 45)
+    assert rows["gemma_k8v4_vs_f16_S6"]["side_a"]["n_matched_distractor"] == 0
+    # Holm over the 4 primary comparisons of batch 6 alone; complete: not interim
+    assert b6["holm"] == {"family": "primary", "alpha": 0.05, "n_tests": 4, "ids": BATCH6_IDS,
+                          "ids_p_one": []}
+    assert [rows[i]["holm_p"] for i in BATCH6_IDS] == pytest.approx(
+        holm([rows[i]["p"] for i in BATCH6_IDS]))
+    assert all(rows[i]["holm_below_alpha"] == (rows[i]["holm_p"] < 0.05) for i in BATCH6_IDS)
+    assert (b6["interim"], b6["interim_reasons"]) == (False, [])
+    # the other batches keep their own families (batch 5's Holm over its 3, not 7)
+    assert (s["holm"]["n_tests"], s["batch3"]["holm"]["n_tests"], s["batch4"]["holm"]["n_tests"],
+            s["batch5"]["holm"]["n_tests"]) == (9, 5, 6, 3)
+    assert [b5[i]["holm_p"] for i in BATCH5_IDS] == pytest.approx(
+        holm([b5[i]["p"] for i in BATCH5_IDS]))
+    assert b6["plan"] == "docs/posthoc_plan.md, 6차 사후 탐색 (2026-11-26)"
+    assert b6["exploratory"] is True and b6["tables"] == BATCH6_TABLES
+    for key in ("sides", "task_files", "holm", "interim", "errors_by_length", "errors_problems",
+                "verifier"):
+        assert key in b6["method"], key
+    assert "not applied to batch 6" in b6["method"]["verifier"]
+    assert "run_post6/phase28 C3 q8_0-q4_0 S8" in b6["method"]["errors_by_length"]
+    out = tmp_path / "out"
+    # comparisons_batch6.csv: as batch 4's and 5's (with the lengths)
+    with open(out / "comparisons_batch6.csv") as f:
+        assert next(csv.reader(f)) == [*posthoc.COMPARISON_COLS, "lengths"]
+    with open(out / "comparisons_batch6.csv") as f:
+        csv_rows = {row["id"]: row for row in csv.DictReader(f)}
+    assert list(csv_rows) == BATCH6_IDS
+    assert (csv_rows["gemma_k8v4_vs_q4_S8"]["b"], csv_rows["gemma_k8v4_vs_q4_S8"]["lengths"]) == (
+        "25", " ".join(map(str, LENGTHS)))
+    # success_by_length_batch6.csv: the 2 K8V4 sides and batch 5's 4 sides x 8 lengths, those
+    # rows as batch 5's table has them
+    with open(out / "success_by_length_batch6.csv") as f:
+        lengths = list(csv.DictReader(f))
+    assert list(lengths[0]) == list(posthoc.LENGTH_COLS)
+    success = {(x["run_id"], x["job"], x["kv"], x["scenario"], int(x["length"])): x
+               for x in lengths}
+    assert len(success) == len(lengths) == 6 * 8
+    assert {k[:4] for k in success} == {
+        ("run_post6", "phase28", K8V4, "S8"), ("run_post6", "phase29", K8V4, "S6"),
+        ("run_post5", "phase26", F16, "S8"), ("run_post5", "phase26", Q4, "S8"),
+        ("run_post5", "phase25", F16, "S6"), ("run_post5", "phase25", Q4, "S6")}
+    assert (success[("run_post6", "phase28", K8V4, "S8", 65536)]["k"],
+            success[("run_post6", "phase28", K8V4, "S8", 65536)]["n_matched_distractor"],
+            success[("run_post6", "phase28", K8V4, "S8", LONGEST)]["k"]) == ("20", "5", "0")
+    with open(out / "success_by_length_batch5.csv") as f:
+        batch5_rows = [x for x in csv.DictReader(f) if x["combo"] == "C3"]
+    assert batch5_rows == [x for x in lengths if x["run_id"] == "run_post5"]
+    # errors_by_length_batch6.csv: batch 6's own S8 side (K8V4, phase 28) per length by kind,
+    # as batch 5's table (its f16-f16 and q4_0-q4_0 rows are there)
+    with open(out / "errors_by_length_batch6.csv") as f:
+        assert next(csv.reader(f)) == ERROR_COLS
+    with open(out / "errors_by_length_batch6.csv") as f:
+        errors = list(csv.DictReader(f))
+    assert {(x["run_id"], x["job"], x["combo"], x["kv"], x["scenario"]) for x in errors} == {
+        ("run_post6", "phase28", "C3", K8V4, "S8")}
+    assert [int(x["length"]) for x in errors] == list(LENGTHS)
+    for x in errors:
+        n = int(x["length"])
+        want = Counter(GEMMA_S8_K8V4(n, dd, r) for dd in range(len(DEPTHS)) for r in range(REPS))
+        assert {k: int(x[k]) for k in ("n_valid", *S8_ERROR_KINDS)} == {
+            "n_valid": 25, **{k: want[k] for k in S8_ERROR_KINDS}}, n
+        assert x["correct"] == success[("run_post6", "phase28", K8V4, "S8", n)]["k"]
+    assert errors[-1]["matched_distractor"] == "5" and errors[-1]["fabricated"] == "5"
+    with open(out / "errors_by_length_batch5.csv") as f:
+        assert {(x["job"], x["kv"]) for x in csv.DictReader(f) if x["combo"] == "C3"} == {
+            ("phase26", F16), ("phase26", Q4)}
+    assert b6["errors_problems"] == []
+    # the console: batch 6 under its own heading, after batch 5's lines
+    lines = posthoc.report_lines(s, out)
+    head = next(x for x in lines if x.startswith("post-hoc batch 6 ("))
+    assert head.startswith("post-hoc batch 6 (docs/posthoc_plan.md, 6차 사후 탐색 (2026-11-26); "
+                           "exploratory, its own Holm family): ")
+    assert "Holm over the 4 primary comparisons of batch 6" in head
+    assert "A = run_post6 K8V4 q8_0-q4_0, B = batch 5's run_post5" in head
+    assert "not applied to batch 6" in head
+    assert lines.index(head) > max(i for i, x in enumerate(lines)
+                                   if x.startswith(("post-hoc batch 5 (", "batch 5 ")))
+    qline = next(x for x in lines if x.startswith("  gemma_k8v4_vs_q4_S8: "))
+    assert qline.startswith("  gemma_k8v4_vs_q4_S8: ok, diff +0.125 [")
+    assert "pairs 200/200, b 25 c 0" in qline
+    assert not any(x.startswith("batch 6 interim") for x in lines)
+    kinds = next(x for x in lines if x.startswith("batch 6 S8 answers by kind"))
+    assert kinds.endswith("errors_by_length_batch6.csv, 1 of 1 S8 sides")
+    assert lines[-1].endswith("reference_by_length_batch5.csv, comparisons_batch6.csv, "
+                              "success_by_length_batch6.csv, errors_by_length_batch6.csv")
+
+
+def test_batch_6_interim_while_run_post6_is_missing_or_short(world, tmp_path):
+    # results with run1 ... run_post5 only (no run_post6): batch 6 is "not run", interim, and
+    # every output is written
+    results, files = b5_world(world, tmp_path)
+    s = run(tmp_path)
+    b6 = s["batch6"]
+    rows = BY_ID(b6)
+    assert b6["status_counts"] == {"ok": 0, "not run": 4, "error": 0}
+    for cid, job in zip(BATCH6_IDS, ("phase28", "phase28", "phase29", "phase29")):
+        assert (rows[cid]["status"], rows[cid]["detail"]) == (
+            NOT_RUN, f"run_post6/{job} not found [A]")
+        assert rows[cid]["side_b"]["status"] == OK and rows[cid]["holm_p"] is None
+    assert b6["holm"] == {"family": "primary", "alpha": 0.05, "n_tests": 4, "ids": BATCH6_IDS,
+                          "ids_p_one": BATCH6_IDS}
+    assert (b6["interim"], b6["interim_reasons"]) == (True, [f"{i} not run" for i in BATCH6_IDS])
+    assert b6["errors_problems"] == [
+        {"run_id": "run_post6", "job": "phase28", "combo": "C3", "kv": K8V4, "scenario": "S8",
+         "status": NOT_RUN, "problem": "run_post6/phase28 not found"}]
+    assert not posthoc.has_errors(s)
+    assert s["batch5"]["status_counts"] == {"ok": 3, "not run": 0, "error": 0}
+    out = tmp_path / "out"
+    with open(out / "comparisons_batch6.csv") as f:
+        assert [x["status"] for x in csv.DictReader(f)] == [NOT_RUN] * 4
+    with open(out / "errors_by_length_batch6.csv") as f:
+        assert list(csv.reader(f)) == [ERROR_COLS]
+    with open(out / "success_by_length_batch6.csv") as f:
+        assert {x["run_id"] for x in csv.DictReader(f)} == {"run_post5"}
+    lines = posthoc.report_lines(s, out)
+    assert ("batch 6 interim: 4 of 4 primary comparisons not ok or short of pairs ("
+            + "; ".join(f"{i} not run" for i in BATCH6_IDS)
+            + "); every batch-6 Holm p may change once they are complete") in lines
+    kinds = next(x for x in lines if x.startswith("batch 6 S8 answers by kind"))
+    assert kinds.endswith("0 of 1 S8 sides; no rows for run_post6/phase28 C3 q8_0-q4_0: not run")
+    # phase 28 done, phase 29 not started (only its lock file): S8 ok, S6 not run; Holm over 4
+    write_job(results / "run_post6" / "phase28", b5_grid("C3", K8V4, "S8", GEMMA_S8_K8V4), files)
+    (results / "run_post6" / "phase29").mkdir()
+    (results / "run_post6" / "phase29" / ".lock").touch()
+    s = run(tmp_path)
+    rows = BY_ID(s["batch6"])
+    assert [rows[i]["status"] for i in BATCH6_IDS] == [OK, OK, NOT_RUN, NOT_RUN]
+    assert rows["gemma_k8v4_vs_f16_S6"]["detail"] == (
+        "run_post6/phase29 has not started (no job_meta.json) [A]")
+    assert s["batch6"]["holm"]["ids_p_one"] == BATCH6_IDS[2:]
+    p = [rows[i]["p"] for i in BATCH6_IDS[:2]] + [1.0, 1.0]
+    assert [rows[i]["holm_p"] for i in BATCH6_IDS[:2]] == pytest.approx(holm(p)[:2])
+    assert s["batch6"]["interim_reasons"] == [f"{i} not run" for i in BATCH6_IDS[2:]]
+    assert s["batch6"]["errors_problems"] == []
+    # phase 29 run; three K8V4 S8 trials missing: ok, short of pairs, still interim
+    shutil.rmtree(results / "run_post6" / "phase29")
+    write_job(results / "run_post6" / "phase29", b5_grid("C3", K8V4, "S6", GEMMA_S6_K8V4), files)
+    answers = results / "run_post6" / "phase28" / f"answers_C3_{K8V4}.jsonl"
+    answers.write_text("\n".join(answers.read_text().splitlines()[3:]) + "\n")
+    s = run(tmp_path)
+    r = BY_ID(s["batch6"])["gemma_k8v4_vs_f16_S8"]
+    assert (r["status"], r["n_pairs"], r["n_expected"], r["dropped_invalid_or_missing"]) == (
+        OK, 197, 200, 3)
+    assert s["batch6"]["interim_reasons"] == ["gemma_k8v4_vs_f16_S8 pairs 197/200",
+                                              "gemma_k8v4_vs_q4_S8 pairs 197/200"]
+    assert not posthoc.has_errors(s)
+    with open(tmp_path / "out" / "errors_by_length_batch6.csv") as f:
+        assert next(csv.DictReader(f))["n_valid"] == "22"         # 2048: the first three cells
+    # run_post6 complete but batch 5's run_post5 not here: its sides B are not run
+    shutil.rmtree(results / "run_post5")
+    s = run(tmp_path)
+    rows = BY_ID(s["batch6"])
+    assert s["batch6"]["status_counts"] == {"ok": 0, "not run": 4, "error": 0}
+    assert rows["gemma_k8v4_vs_f16_S8"]["detail"] == "run_post5/phase26 not found [B]"
+    assert rows["gemma_k8v4_vs_q4_S6"]["detail"] == "run_post5/phase25 not found [B]"
+    assert not posthoc.has_errors(s)
+
+
+def test_batch_6_sides_need_batch_5s_task_files_server_and_model(world, tmp_path):
+    results, files = b6_world(world, tmp_path)
+    gemma = files[MODEL["C3"]]
+    # A and B come from different runs, so the task files are compared (_task_files_differ):
+    # both recorded batch 5's sha256
+    reader = posthoc._Reader(results, tmp_path)
+    for cmp, sc in zip(posthoc.POSTHOC_BATCH6_COMPARISONS, ("S8", "S8", "S6", "S6")):
+        da, db = reader.side(cmp.a), reader.side(cmp.b)
+        assert (da.status, db.status) == (OK, OK)
+        assert (cmp.a.run_id, cmp.b.run_id) == ("run_post6", "run_post5")
+        assert reader.task_sha(cmp.a, da, sc) == reader.task_sha(cmp.b, db, sc) == (
+            gemma[f"{sc}.jsonl"])
+        assert posthoc._task_files_differ(reader, cmp, da, db) is None
+        other = replace(da, meta={**da.meta, "tasks": {**da.meta["tasks"],
+                                                       "files": {f"{sc}.jsonl": "0" * 64}}})
+        assert posthoc._task_files_differ(reader, cmp, other, db) == (
+            f"task files differ: {sc}.jsonl {cmp.a.where} (tasks) 000000000000 vs {cmp.b.where} "
+            f"(tasks) {gemma[f'{sc}.jsonl'][:12]} (pairs need the same task of each scenario, "
+            "length, depth and rep)")
+    # run_post6 run with another S8 task file than the home folder's (and batch 5's): run_post6
+    # cannot be scored, every batch-6 comparison is an error; batch 5 stays ok
+    meta_path = results / "run_post6" / "phase28" / "job_meta.json"
+    good = meta_path.read_text()
+    meta = json.loads(good)
+    meta["tasks"]["files"]["S8.jsonl"] = "0" * 64
+    meta_path.write_text(json.dumps(meta))
+    s = run(tmp_path)
+    rows = BY_ID(s["batch6"])
+    assert s["batch6"]["status_counts"] == {"ok": 0, "not run": 0, "error": 4}
+    assert all("task file sha256 differ" in rows[i]["detail"] for i in BATCH6_IDS)
+    assert s["batch5"]["status_counts"] == {"ok": 3, "not run": 0, "error": 0}
+    assert posthoc.has_errors(s)
+    assert [(p["job"], p["status"]) for p in s["batch6"]["errors_problems"]] == [
+        ("phase28", ERROR)]
+    meta_path.write_text(good)
+    # phase 29 with another llama-server than batch 5's phase 25: its two comparisons are errors
+    meta_path = results / "run_post6" / "phase29" / "job_meta.json"
+    meta_path.write_text(json.dumps({**json.loads(meta_path.read_text()),
+                                     "llama_server_version": "version: 9999 (other)"}))
+    s = run(tmp_path)
+    rows = BY_ID(s["batch6"])
+    assert [rows[i]["status"] for i in BATCH6_IDS] == [OK, OK, ERROR, ERROR]
+    for cid in BATCH6_IDS[2:]:
+        assert rows[cid]["detail"].startswith(
+            "run_post6/phase29 and run_post5/phase25 ran with a different llama_server_version")
+    assert s["batch6"]["holm"]["ids_p_one"] == BATCH6_IDS[2:]
+    # phase 28 run with rotation off: an error, its S8 side gives no error-kind rows
+    set_env(results / "run_post6" / "phase28", ROT_OFF)
+    s = run(tmp_path)
+    rows = BY_ID(s["batch6"])
+    assert [rows[i]["status"] for i in BATCH6_IDS] == [ERROR] * 4
+    assert rows["gemma_k8v4_vs_f16_S8"]["detail"] == (
+        "rotation mismatch: run_post6/phase28 ran with attention rotation off "
+        "(LLAMA_ATTN_ROT_DISABLE=1), this comparison needs it on [A]")
+    assert s["batch6"]["errors_problems"] == [
+        {"run_id": "run_post6", "job": "phase28", "combo": "C3", "kv": K8V4, "scenario": "S8",
+         "status": ERROR, "problem": rows["gemma_k8v4_vs_f16_S8"]["detail"][:-len(" [A]")]}]
+    with open(tmp_path / "out" / "errors_by_length_batch6.csv") as f:
+        assert list(csv.reader(f)) == [ERROR_COLS]
+    kinds = next(x for x in posthoc.report_lines(s, tmp_path / "out")
+                 if x.startswith("batch 6 S8 answers by kind"))
+    assert kinds.endswith("0 of 1 S8 sides; no rows for run_post6/phase28 C3 q8_0-q4_0: error")
+    assert s["batch5"]["status_counts"] == {"ok": 3, "not run": 0, "error": 0}
+
+
+def test_batch_1_5_outputs_do_not_change_with_batch_6(world, tmp_path):
+    results, files = world
+    sets = write_rep_sets(tmp_path)
+    write_job(results / "run1" / "phase9",
+              grid("C3", F16, ["S1"], wrong=lambda sc, n, d, r: n == 2048 and d == 0), files)
+    write_job(results / "run_post" / "phase10",
+              grid("C3", Q8, ["S1"], wrong=lambda sc, n, d, r: n >= 65536 and d < 2), files)
+    for folder, (q4_wrong, f16_wrong) in REP_WRONG.items():
+        write_rep_job(results, folder, sets[folder], q4_wrong, f16_wrong)
+    c4 = write_model_tasks(tmp_path / "tasks", "C4", ("S1",))
+    write_job(results / "run_post3" / "phase17", grid("C4", F16, ["S1"]) + grid("C4", Q4, ["S1"]),
+              c4)
+    write_memory(results / "run_post3", "C4", [mem_point("C4", F16, c, 5000 + c // 8)
+                                               for c in (4096, 67584)])
+    b5_world((results, files), tmp_path)
+    before = analyze_posthoc(results, tmp_path / "before", base_dir=tmp_path)
+    assert before["batch6"]["status_counts"] == {"ok": 0, "not run": 4, "error": 0}
+    assert (before["batch4"]["status_counts"]["ok"], before["batch5"]["status_counts"]["ok"]) == (
+        8, 3)
+    # batch 6: its runs only (its task files are batch 5's)
+    write_batch_6_runs(results, files)
+    after = analyze_posthoc(results, tmp_path / "after", base_dir=tmp_path)
+    assert after["batch6"]["status_counts"] == {"ok": 4, "not run": 0, "error": 0}
+    # every key of batches 1-5 (and the memory curves) in its place and unchanged; batch 6 last
+    keys = BATCH12_KEYS + ["batch3", "memory_curves", "batch4", "batch5"]
+    assert list(before) == list(after) == keys + ["batch6"]
+    for key in keys[1:]:
+        assert after[key] == before[key], key
+    assert "run_post6" not in after["memory_curves"]["run_ids"]
+    tables = ("comparisons.csv", "success_by_length.csv", "comparisons_batch3.csv",
+              "success_by_length_batch3.csv", "comparisons_batch4.csv",
+              "success_by_length_batch4.csv", *BATCH5_TABLES.values())
+    for name in tables:
+        assert (tmp_path / "before" / name).read_bytes() == (tmp_path / "after" / name).read_bytes()
+    # summary.json: the same text up to batch 6's key (but the creation time)
+    created = re.compile(r'^  "created": .*$', re.M)
+    texts = [created.sub("", (tmp_path / d / "summary.json").read_text(encoding="utf-8"))
+             for d in ("before", "after")]
+    assert texts[0].split('\n  "batch6": ', 1)[0] == texts[1].split('\n  "batch6": ', 1)[0]
+    # without batch 6 the same, its block empty
+    alone = analyze_posthoc(results, tmp_path / "alone", base_dir=tmp_path, batch6=())
+    assert {k: alone[k] for k in keys[1:]} == {k: after[k] for k in keys[1:]}
+    assert alone["batch6"]["comparisons"] == [] and alone["batch6"]["holm"]["n_tests"] == 0
+    assert alone["batch6"]["errors_problems"] == []
+    for name in tables:
+        assert (tmp_path / "alone" / name).read_bytes() == (tmp_path / "after" / name).read_bytes()
+    # the console of batches 1-5: the same lines before batch 6's (the files written aside)
+    before_lines = posthoc.report_lines(before, tmp_path / "out")
+    after_lines = posthoc.report_lines(after, tmp_path / "out")
+    head = next(i for i, x in enumerate(after_lines) if x.startswith("post-hoc batch 6 ("))
+    assert after_lines[:head] == before_lines[:head]
+    assert any(x.startswith("post-hoc batch 5 (") for x in after_lines[:head])
+
+
+def test_has_errors_counts_batch_6():
+    base = {"comparisons": [], "f16_rotation_check": {"status": OK}}
+    row = lambda status: {"id": "x", "status": status}
+    assert not posthoc.has_errors({**base, "batch6": {"comparisons": [row(OK), row(NOT_RUN)]}})
+    assert posthoc.has_errors({**base, "batch6": {"comparisons": [row(OK), row(ERROR)]}})
+    # its S8 side without error-kind rows is no error status
+    assert not posthoc.has_errors({**base, "batch6": {
+        "comparisons": [], "errors_problems": [{"status": ERROR}]}})
+    assert not posthoc.has_errors({**base, "batch5": {"comparisons": [row(OK)]}})
 
 
 # ---------------------------------------------------------------- runbook step 18 (batch 5)
@@ -2733,6 +3144,200 @@ def test_runbook_step_18_early_s8_check_reads_window_b_records(tmp_path):
         assert json.loads(line)["output"] == h and re.fullmatch(r"[0-9a-f]{64}", h)
 
 
+# ---------------------------------------------------------------- runbook step 19 (batch 6)
+STEP_19 = "\n## 19단계: 6차 사후 탐색 (K8V4)"
+ROT_ECHO = '$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다'
+
+
+def _runbook_step_19() -> str:
+    runbook = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
+    assert runbook.count("\n## 19단계") == 1
+    return runbook.split(STEP_19, 1)[1].split("\n## ", 1)[0]
+
+
+def _step_19_commands(prefix: str = "$ ") -> list[str]:
+    """The command lines of step 19 (code block lines starting with `prefix`), in order."""
+    return [line for line in _runbook_step_19().splitlines() if line.startswith(prefix)]
+
+
+def _step_19_memcliff(name: str) -> list:
+    """The parsed `python -m memcliff <name>` commands of step 19, in order."""
+    lines = [line[len("$ python -m memcliff "):].split(" 2>&1")[0]
+             for line in _step_19_commands(f"$ python -m memcliff {name}")]
+    return [cli._parser().parse_args(shlex.split(c)) for c in lines]
+
+
+def test_runbook_step_19_order_in_the_runbook():
+    # after step 18 (batch 5), before the section on Gemma S6 of batch 5
+    runbook = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
+    assert (runbook.index("\n## 18단계: 5차") < runbook.index(STEP_19)
+            < runbook.index(GEMMA_S6_REDO) < runbook.index("\n## 중단된 뒤 이어서 하기"))
+    for n in range(20):          # steps 0-18 keep their numbers
+        assert runbook.count(f"\n## {n}단계") == 1, n
+
+
+def test_runbook_step_19_commands_parse():
+    # docs/posthoc_plan.md, 6차 서버 일정: each phase on the pair of its batch-5 baseline (S6
+    # phase 25 ran on pair A, S8 phase 26 on pair B), at once
+    commands = [line[len("$ python -m memcliff "):].split(" 2>&1")[0]
+                for line in _step_19_commands("$ python -m memcliff ")]
+    assert commands == [
+        "check --gpus 0,1 --run-id run_post6",
+        "run --phases 29 --gpus 0,1 --port 8090 --run-id run_post6",
+        "run --phases 28 --gpus 2,3 --port 8091 --run-id run_post6",
+        "bundle --run-id run_post6"]
+    p = [cli._parser().parse_args(shlex.split(c)) for c in commands]
+    assert (p[0].command, p[0].gpus, p[0].run_id) == ("check", cli._gpu_list("0,1"), "run_post6")
+    phases = {ph.number: ph for ph in PHASES}
+    for args, numbers, gpus, port, scenario in ((p[1], (29,), "0,1", 8090, Scenario.S6),
+                                                (p[2], (28,), "2,3", 8091, Scenario.S8)):
+        assert (args.command, args.phases, args.gpus, args.port, args.run_id, args.tasks_dir) == (
+            "run", numbers, cli._gpu_list(gpus), port, "run_post6", "tasks")
+        (ph,) = [phases[n] for n in args.phases]
+        assert (ph.combo_id, [kv.label for kv in ph.kvs], ph.scenarios) == (
+            "C3", ["q8_0-q4_0"], (scenario,))
+        assert ph.number not in ROTATION_OFF_PHASES and ph.lengths == LENGTHS
+    # the two runs write the folders batch 6's sides A read
+    assert {(c.a.run_id, c.a.job) for c in posthoc.POSTHOC_BATCH6_COMPARISONS} == {
+        (args.run_id, f"phase{n}") for args in p[1:3] for n in args.phases}
+    assert (p[3].command, p[3].run_id, p[3].tasks_dir, p[3].with_tasks) == (
+        "bundle", "run_post6", "tasks", False)
+
+
+def test_runbook_step_19_text():
+    step = _runbook_step_19()
+    # one command per block (paste one line at a time)
+    blocks = re.findall(r"^```(\w+)\n(.*?)^```$", step, re.M | re.S)
+    assert len(blocks) == len(_step_19_commands()) + len(_step_19_commands("PS> "))
+    for lang, body in blocks:
+        assert len(body.splitlines()) == 1, body
+        assert body.startswith({"bash": "$ ", "powershell": "PS> "}[lang]), body
+    assert "**명령은 한 줄씩 붙여 넣는다**" in step
+    # after batch 5: its phases done and its bundle made
+    assert "18단계(5차)의 단계 25~27이 모두 끝나고" in step and "memcliff_run_post5.tar.gz" in step
+    # the server commands, in the order they are typed (comments aside)
+    cmds = _step_19_commands()
+    assert [re.sub(r"\s+# .*$", "", c) for c in cmds] == [
+        "$ git pull", "$ git log -1 --oneline", "$ python -m pytest -q",
+        "$ python -m memcliff check --gpus 0,1 --run-id run_post6",
+        '$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"',
+        "$ python -m memcliff run --phases 29 --gpus 0,1 --port 8090 --run-id run_post6 2>&1 | "
+        "tee -ai results/console_post6_A.log",
+        '$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"',
+        "$ python -m memcliff run --phases 28 --gpus 2,3 --port 8091 --run-id run_post6 2>&1 | "
+        "tee -ai results/console_post6_B.log",
+        "$ grep -h -v '\"ctx_used\": 131072, \"oom_lengths\": \\[\\]' "
+        "results/run_post6/phase*/status.jsonl",
+        "$ grep -o '\"n_predict\": [0-9]*' results/run_post6/phase2[89]/answers_*.jsonl | sort | "
+        "uniq -c",
+        "$ python -m memcliff bundle --run-id run_post6"]
+    assert cmds.count(ROT_ECHO) == 2
+    # every server command in a named tmux window: window 0 is pair A (GPUs 0,1, port 8090),
+    # window 1 pair B (GPUs 2,3, port 8091)
+    assert "**tmux 창 0**은 쌍 A(GPU 0,1, 포트 8090), **tmux 창 1**은 쌍 B(GPU 2,3, 포트 8091)" in step
+    prep = step.split("**준비** (tmux 창 0 안에서):", 1)[1].split("**두 창 동시에**", 1)[0]
+    assert [ln for ln in prep.splitlines() if ln.startswith("$ ")] == cmds[:4]
+    window_0 = step.split("**tmux 창 0** (쌍 A: GPU 0,1, 포트 8090.", 1)[1].split(
+        "**tmux 창 1** (쌍 B", 1)[0]
+    window_1 = step.split("**tmux 창 1** (쌍 B: GPU 2,3, 포트 8091.", 1)[1].split(
+        "**두 창이 모두 끝나면**", 1)[0]
+    for window, run_ in ((window_0, cmds[5]), (window_1, cmds[7])):
+        lines = [ln for ln in window.splitlines() if ln.startswith("$ ")]
+        assert lines == [ROT_ECHO, run_]
+        assert "약 3.5시간" in window and "export" not in window
+    assert "단계 29" in window_0.splitlines()[0] and "단계 28" in window_1.splitlines()[0]
+    # each phase on the pair of its batch-5 baseline
+    assert "5차 단계와 **같은 GPU 쌍**에서 돌린다" in step
+    done = step.split("**두 창이 모두 끝나면**", 1)[1]
+    assert done.startswith(" tmux 창 0 안에서")
+    assert [ln for ln in done.splitlines() if ln.startswith("$ ")] == cmds[8:]
+    # no gen-tasks: batch 5's task files; a missing one goes home, gen-tasks is not run
+    assert not any("gen-tasks" in c for c in cmds)
+    assert "**과제 만들기(`gen-tasks`)는 하지 않는다.**" in step
+    assert "`gen-tasks`를 돌리지 않는다" in step and "그 메시지를 집으로 보낸다" in step
+    assert "--tasks-dir" not in "\n".join(cmds)
+    # stray terminal characters at a returned prompt: Ctrl+C once before typing
+    assert "`Ctrl+C`를 한 번 누른다" in window_1
+    # the checks: status lines as step 18, two generation-cap lines (28: 160, 29: 64)
+    assert "9단계와 같다" in window_1 and "`131072`" in window_1 and "`q8_0/q4_0`" in window_1
+    assert "두 줄이 나와야 한다" in done
+    assert '`phase28`(S8)의 줄은 모두 `"n_predict": 160`' in done
+    assert '`phase29`(S6)의 줄은 모두 `"n_predict": 64`' in done
+    for log in ("console_post6_A.log", "console_post6_B.log"):
+        assert step.count(f"2>&1 | tee -ai results/{log}") == 1, log
+    # the bundle's sha256 written down; the KV buffer sizes (읽기 규칙 4) from its server logs
+    bundle = done.split("$ python -m memcliff bundle --run-id run_post6", 1)[1]
+    assert "`sha256 <값>`이 나온다. 그 값을 적어" in bundle and "server_logs/" in bundle
+    # the answer checks (step 16) are not applied to batch 6
+    assert "확인 도우미(16단계: `analyze-verify`, `ask`)는 6차 자료에 쓰지 않는다" in step
+    # home: the bundle alone into its own folder (task folders unchanged), never public
+    home = step.split("집 Windows PowerShell에서", 1)[1]
+    assert [ln for ln in home.splitlines() if ln.startswith("PS> ")] == [
+        r"PS> mkdir E:\memcliff-results\batch6 -Force",
+        r"PS> cd E:\memcliff-results\batch6",
+        "PS> scp cpsgpu:~/memory-cliff/memcliff_run_post6.tar.gz ."]
+    assert "복사하지 않는다" in home and "GPL-3.0" in home and "공개하는 곳에 두지 않는다" in home
+    assert not [ln for ln in home.splitlines() if ln.startswith("$ ")]
+    assert "`batch6`" in home
+    for name in BATCH6_TABLES.values():
+        assert f"`{name}`" in home, name
+
+
+def test_runbook_step_19_n_predict_check_reads_the_records(tmp_path):
+    # the check's grep runs on the answer files the step's `run` commands write
+    # (cli._phase_job: results/run_post6/phase<N>, Job.answers_path), one record per condition
+    # (runner.run_condition: a request refused, so recorded invalid, with its n_predict)
+    def refused(url, json=None, timeout=None):
+        raise requests.ConnectionError("refused")
+    want = {}
+    for args in _step_19_memcliff("run "):
+        for number in args.phases:
+            phase = next(ph for ph in PHASES if ph.number == number)
+            job = cli._phase_job(args, phase)
+            for kv in phase.kvs:
+                path = job.answers_path(kv)
+                for sc in phase.scenarios:
+                    task = Task(task_key(MODEL[phase.combo_id], sc, 2048, 0, 0),
+                                MODEL[phase.combo_id], sc, 2048, 0, 0, "prompt", 2048, "x")
+                    run_condition("http://127.0.0.1:1", [task], phase.combo_id, kv,
+                                  tmp_path / path, post=refused,
+                                  stamp={"ctx": 131072, "repo_commit": "abc1234"})
+                want[str(path)] = 160 if phase.scenarios == (Scenario.S8,) else 64
+    assert len(want) == 2
+    grep = next(c[2:] for c in _step_19_commands("$ grep") if "n_predict" in c)
+    out = subprocess.run(["bash", "-c", grep], cwd=tmp_path, capture_output=True, text=True,
+                         check=True).stdout
+    got = {}
+    for line in out.splitlines():
+        count, rest = line.split(None, 1)
+        path, value = rest.rsplit(':"n_predict": ', 1)
+        assert count == "1", line
+        got[path] = int(value)
+    assert got == want
+    # the step reads it so: two lines, phase 28 (S8) 160, phase 29 (S6) 64
+    assert {p.split("/")[2]: (p.split("/")[3], v) for p, v in got.items()} == {
+        "phase28": ("answers_C3_q8_0-q4_0.jsonl", 160),
+        "phase29": ("answers_C3_q8_0-q4_0.jsonl", 64)}
+
+
+def test_runbook_step_19_status_check_passes_good_status_lines(tmp_path):
+    # the status grep prints nothing for the line a condition that ended ok at server ctx
+    # 131072 writes (cli: "ctx_used": 131072, "oom_lengths": []), and prints any other
+    grep = next(c[2:] for c in _step_19_commands("$ grep") if "status.jsonl" in c)
+    job = tmp_path / "results" / "run_post6" / "phase28"
+    job.mkdir(parents=True)
+    good = {"phase": 28, "combo": "C3", "kv": K8V4, "status": "ok", "ctx_used": 131072,
+            "oom_lengths": []}
+    (job / "status.jsonl").write_text(json.dumps(good) + "\n")
+    out = subprocess.run(["bash", "-c", grep], cwd=tmp_path, capture_output=True, text=True)
+    assert (out.returncode, out.stdout) == (1, "")
+    bad = {**good, "status": "error", "ctx_used": 100352, "oom_lengths": [129024]}
+    with open(job / "status.jsonl", "a") as f:
+        f.write(json.dumps(bad) + "\n")
+    out = subprocess.run(["bash", "-c", grep], cwd=tmp_path, capture_output=True, text=True)
+    assert out.stdout == json.dumps(bad) + "\n"
+
+
 # ---------------------------------------------------------------- command line
 def test_cli_lines_and_exit_codes(world, tmp_path, monkeypatch, capsys):
     results, files = world
@@ -2755,12 +3360,13 @@ def test_cli_lines_and_exit_codes(world, tmp_path, monkeypatch, capsys):
     assert lines["gemma_q4_vs_f16_S7"].startswith(
         "  gemma_q4_vs_f16_S7: not run, diff - [-, -], p -, Holm p -;")
     assert "Holm p - (secondary, not corrected)" in lines["gemma_q4_rotoff_vs_roton_S1"]
-    # one line per comparison: 11 of batches 1-2, then 7 of batch 3, 8 of batch 4 and 3 of
-    # batch 5, each under its own heading
+    # one line per comparison: 11 of batches 1-2, then 7 of batch 3, 8 of batch 4, 3 of batch 5
+    # and 4 of batch 6, each under its own heading
     batch12, batch3 = out.split("\npost-hoc batch 3 (")
     batch3, batch4 = batch3.split("\npost-hoc batch 4 (")
     batch4, batch5 = batch4.split("\npost-hoc batch 5 (")
-    for part, n in ((batch12, 11), (batch3, 7), (batch4, 8), (batch5, 3)):
+    batch5, batch6 = batch5.split("\npost-hoc batch 6 (")
+    for part, n in ((batch12, 11), (batch3, 7), (batch4, 8), (batch5, 3), (batch6, 4)):
         assert sum(re.match(r"  \w+: (ok|not run|error), ", line) is not None
                    for line in part.splitlines()) == n
     assert lines["gemma_q4_vs_f16_S1_rep_pooled"].startswith(
@@ -2769,6 +3375,10 @@ def test_cli_lines_and_exit_codes(world, tmp_path, monkeypatch, capsys):
     assert lines["batch 3 interim"].startswith("batch 3 interim: 5 of 5 primary comparisons ")
     assert lines["batch 4 interim"].startswith("batch 4 interim: 6 of 6 primary comparisons ")
     assert lines["batch 5 interim"].startswith("batch 5 interim: 3 of 3 primary comparisons ")
+    assert lines["batch 6 interim"].startswith("batch 6 interim: 4 of 4 primary comparisons ")
+    assert lines["gemma_k8v4_vs_q4_S6"] == (
+        "  gemma_k8v4_vs_q4_S6: not run, diff - [-, -], p -, Holm p -; run_post6/phase29 not "
+        "found [A]; run_post5/phase25 not found [B] (trials A 0, B 0)")
     assert lines["qwen_q4_vs_f16"] == (
         "  qwen_q4_vs_f16: not run, diff - [-, -], p -, Holm p -; run_post4/phase23 not found "
         "[A, B] (trials A 0, B 0)")
@@ -2780,7 +3390,9 @@ def test_cli_lines_and_exit_codes(world, tmp_path, monkeypatch, capsys):
                                  "comparisons_batch3.csv, success_by_length_batch3.csv, "
                                  "comparisons_batch4.csv, success_by_length_batch4.csv, "
                                  "comparisons_batch5.csv, success_by_length_batch5.csv, "
-                                 "errors_by_length_batch5.csv, reference_by_length_batch5.csv")
+                                 "errors_by_length_batch5.csv, reference_by_length_batch5.csv, "
+                                 "comparisons_batch6.csv, success_by_length_batch6.csv, "
+                                 "errors_by_length_batch6.csv")
     assert "f16 rotation check" in out and (tmp_path / "analysis/posthoc/summary.json").is_file()
     # a side run with the wrong rotation: exit 1
     write_job(results / "run_rot" / "phase14", grid("C3", Q4, ["S1"]), files)
@@ -2791,7 +3403,9 @@ def test_cli_lines_and_exit_codes(world, tmp_path, monkeypatch, capsys):
     assert (tmp_path / "elsewhere" / "comparisons_batch3.csv").is_file()
     assert (tmp_path / "elsewhere" / "comparisons_batch4.csv").is_file()
     assert (tmp_path / "elsewhere" / "errors_by_length_batch5.csv").is_file()
-    # a batch-5 comparison the only one with status error: exit 1 too
+    assert (tmp_path / "elsewhere" / "errors_by_length_batch6.csv").is_file()
+    # a batch-5 comparison the only one of batches 1-5 with status error: exit 1 too (batch 6's
+    # S6 comparisons read the same run_post5/phase25 sides as B, so they are errors as well)
     shutil.rmtree(results / "run_rot")
     write_batch_5_tasks(tmp_path / "tasks", files)
     write_batch_5_runs(results, files)
@@ -2800,4 +3414,13 @@ def test_cli_lines_and_exit_codes(world, tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     errors = [line.split(":")[0].strip() for line in out.splitlines()
               if re.match(r"  \w+: error, ", line)]
-    assert errors == ["gemma_q4_vs_f16_S6"]
+    assert errors == ["gemma_q4_vs_f16_S6", "gemma_k8v4_vs_f16_S6", "gemma_k8v4_vs_q4_S6"]
+    # a batch-6 comparison the only one with status error: exit 1 too
+    set_env(results / "run_post5" / "phase25", {})
+    write_batch_6_runs(results, files)
+    set_env(results / "run_post6" / "phase28", ROT_OFF)
+    assert main(["analyze-posthoc", "--out", "fourth"]) == 1
+    out = capsys.readouterr().out
+    errors = [line.split(":")[0].strip() for line in out.splitlines()
+              if re.match(r"  \w+: error, ", line)]
+    assert errors == ["gemma_k8v4_vs_f16_S8", "gemma_k8v4_vs_q4_S8"]

@@ -1234,6 +1234,94 @@ $ python -m memcliff analyze-posthoc
 
 ---
 
+## 19단계: 6차 사후 탐색 (K8V4)
+18단계(5차)의 단계 25~27이 모두 끝나고 5차 묶음(`memcliff_run_post5.tar.gz`)을 만든 뒤, 집에서 "진행"을 받으면 **서버에서** 한다. Gemma 3 12B(C3)의 실제 로그 과제 둘(S8, S6)을 K만 8비트, V는 4비트로 둔 KV(K8V4, `q8_0-q4_0`)로 두 tmux 창에서 동시에 돌린다. 압축 없음(f16-f16)과 4비트(q4_0-q4_0)는 다시 돌리지 않고 5차 단계 25·26의 결과를 쓴다 (`docs/posthoc_plan.md` 6차). 결과는 새 `--run-id` `run_post6`에만 쓴다 (모두 회전 켬).
+
+| 단계 | 내용 | 시도 수 | tmux 창 | run-id | 회전 |
+| --- | --- | --- | --- | --- | --- |
+| 29 | C3 Gemma 12B q8_0-q4_0 × S6 | 200 | 창 0 (쌍 A: GPU 0,1, 포트 8090) | `run_post6` | 켬 |
+| 28 | C3 Gemma 12B q8_0-q4_0 × S8 | 200 | 창 1 (쌍 B: GPU 2,3, 포트 8091) | `run_post6` | 켬 |
+
+- 각 단계는 비교 기준이 된 5차 단계와 **같은 GPU 쌍**에서 돌린다. 단계 25(S6)는 쌍 A, 단계 26(S8)은 쌍 B에서 돌았다. 창을 바꿔 치지 않는다.
+
+- 회전은 14단계와 같은 규칙이다. `run`은 단계 28·29를 `LLAMA_ATTN_ROT_DISABLE`이 없을 때(또는 `0`)만 시작한다. 이 단계에서는 어느 창에서도 이 변수를 켜지 않는다.
+- 생성 상한은 5차와 같다. S8(단계 28)은 160토큰, S6(단계 29)은 64토큰이다. 요청 기록(`answers_*.jsonl`)마다 쓴 상한이 `n_predict`로 남는다 (아래 확인).
+- **과제 만들기(`gen-tasks`)는 하지 않는다.** 두 단계는 5차에 서버에서 만든 `tasks/gemma3-12b-q4km/S8.jsonl`과 `S6.jsonl`을 그대로 쓴다 (`--tasks-dir`를 붙이지 않는다). `run`이 과제 파일이 없다고 하거나(`error: tasks/gemma3-12b-q4km/S8.jsonl not found: ...`, 그 줄은 `gen-tasks`를 먼저 돌리라고 안내한다) sha256이 맞지 않는다고 하면, 안내와 달리 `gen-tasks`를 돌리지 않는다. 그 창은 그대로 두고 그 메시지를 집으로 보낸다.
+- 확인 도우미(16단계: `analyze-verify`, `ask`)는 6차 자료에 쓰지 않는다 (`docs/posthoc_plan.md` 6차 읽기 규칙 5). 6차는 집에서 `analyze-posthoc`로만 본다.
+- 묶음 안의 답 기록에는 GPL-3.0 자료(S8의 Sysmon 로그, 18단계)에서 나온 답이 들어 있다. 묶음과 그것을 받은 집 폴더를 저장소나 공개 페이지에 올리지 않는다.
+
+**명령은 한 줄씩 붙여 넣는다** (여러 줄을 한꺼번에 붙여 넣으면 `git pull`이 토큰을 묻는 동안 뒤의 줄이 그 입력으로 먹힌다). 아래 상자 하나에 명령이 하나씩 있다. 한 상자를 붙여 넣고 끝난 것을 본 뒤 다음 상자로 간다. 서버 명령은 모두 tmux 창 안에서 친다. **tmux 창 0**은 쌍 A(GPU 0,1, 포트 8090), **tmux 창 1**은 쌍 B(GPU 2,3, 포트 8091)다. 두 창 모두 셸 설정 줄(1단계 끝)을 친 셸이어야 한다.
+
+**준비** (tmux 창 0 안에서):
+```bash
+$ git pull                              # Username과 Password(토큰)를 다시 묻는다
+```
+```bash
+$ git log -1 --oneline                  # 집에서 알려 준 커밋
+```
+```bash
+$ python -m pytest -q
+```
+- 실패(`failed`)가 없어야 한다. 실패가 있으면 멈추고 출력 끝부분을 집으로 보낸다.
+```bash
+$ python -m memcliff check --gpus 0,1 --run-id run_post6
+```
+- 마지막 줄 `check OK`. (모델 여섯 개의 sha256을 계산하느라 몇 분 걸린다.)
+
+**두 창 동시에**. 두 창 모두 `echo`로 회전 변수가 없는지 먼저 본다. `rot=unset`이 아니면 `unset LLAMA_ATTN_ROT_DISABLE`를 치고 다시 본다.
+
+**tmux 창 0** (쌍 A: GPU 0,1, 포트 8090. Gemma 12B K8V4 × S6, 단계 29, 약 3.5시간):
+```bash
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
+```
+```bash
+$ python -m memcliff run --phases 29 --gpus 0,1 --port 8090 --run-id run_post6 2>&1 | tee -ai results/console_post6_A.log
+```
+
+**tmux 창 1** (쌍 B: GPU 2,3, 포트 8091. Gemma 12B K8V4 × S8, 단계 28, 약 3.5시간):
+```bash
+$ echo "rot=${LLAMA_ATTN_ROT_DISABLE:-unset}"     # rot=unset 이어야 한다
+```
+```bash
+$ python -m memcliff run --phases 28 --gpus 2,3 --port 8091 --run-id run_post6 2>&1 | tee -ai results/console_post6_B.log
+```
+- 단계마다 약 3.5시간 걸린다 (5차의 조건 하나가 약 3.1~3.3시간이었다). 두 창은 따로 끝난다.
+- 두 창 모두 확인은 9단계와 같다: 단계 요약 줄이 `ok`, 요약표의 `status`가 `ok`, `ctx`가 `131072`, `K/V in log`가 `q8_0/q4_0`, `oom_lengths`가 `-`, `STOP: kv_mismatch` 없음. 멈추기·이어서 하기(같은 명령 다시)도 9단계와 같다.
+- 명령이 끝나 프롬프트가 돌아왔는데 그 줄에 이상한 글자(터미널 제어 문자 찌꺼기)가 남아 있으면, 무엇을 치기 전에 `Ctrl+C`를 한 번 누른다. 그러면 빈 프롬프트가 된다.
+
+**두 창이 모두 끝나면** tmux 창 0 안에서 상태 줄과 생성 상한을 확인한다. 상태 줄 (18단계와 같다. 아무것도 나오지 않아야 한다):
+```bash
+$ grep -h -v '"ctx_used": 131072, "oom_lengths": \[\]' results/run_post6/phase*/status.jsonl
+```
+생성 상한 (요청 기록 파일마다, 그 파일에 적힌 `n_predict` 값별로 줄 수를 센다):
+```bash
+$ grep -o '"n_predict": [0-9]*' results/run_post6/phase2[89]/answers_*.jsonl | sort | uniq -c
+```
+- 두 줄이 나와야 한다 (단계마다 조건 하나). `phase28`(S8)의 줄은 모두 `"n_predict": 160`으로, `phase29`(S6)의 줄은 모두 `"n_predict": 64`로 끝나야 한다. 앞의 숫자는 기록 줄 수로 200 이상이다 (요청 실패를 다시 한 시도는 줄이 더 있다).
+- 줄이 둘보다 많거나(한 파일에 값이 섞임) 값이 다르면 멈추고 이 출력을 집으로 보낸다 (묶기는 그대로 한다).
+
+**묶기** (tmux 창 0 안에서, `--tasks-dir`를 붙이지 않는다):
+```bash
+$ python -m memcliff bundle --run-id run_post6
+```
+- `memcliff_run_post6.tar.gz`가 생기고 `sha256 <값>`이 나온다. 그 값을 적어 집으로 보낸다.
+- 서버 로그(`results/run_post6/phase28/server_logs/`, `results/run_post6/phase29/server_logs/`)도 묶음에 들어간다. 조건마다의 KV 버퍼 크기(6차 읽기 규칙 4)는 집에서 이 로그로 본다. 서버에서 따로 할 일은 없다.
+- 콘솔 로그(`results/console_post6_*.log`)는 결과 폴더 밖이라 묶음에 들어가지 않는다. 문제가 있었으면 따로 가져간다.
+
+집 Windows PowerShell에서 (새 폴더 `E:\memcliff-results\batch6`에 묶음 하나만 받는다. 과제 폴더는 5차 그대로이고 바뀌지 않았으므로 복사하지 않는다. 묶음은 GPL-3.0 자료에서 나온 답을 담으므로 이 폴더도 저장소나 공개하는 곳에 두지 않는다):
+```powershell
+PS> mkdir E:\memcliff-results\batch6 -Force
+```
+```powershell
+PS> cd E:\memcliff-results\batch6
+```
+```powershell
+PS> scp cpsgpu:~/memory-cliff/memcliff_run_post6.tar.gz .
+```
+- 받은 묶음의 sha256이 서버에서 적은 값과 같은지 본 뒤, 집에서 `results/run_post6`로 풀고 `analyze-posthoc`를 돌린다. 6차는 `summary.json`의 `batch6`과 `comparisons_batch6.csv`, `success_by_length_batch6.csv`, `errors_by_length_batch6.csv`(단계 28의 S8 오답 종류, 길이별. 5차 f16·4비트의 것은 `errors_by_length_batch5.csv`)이다. 집의 과제 폴더는 5차 때 넣은 서버 사본 그대로 쓴다.
+
+---
+
 ## Gemma S6 다시 만들기 (5차, 2026-11-24)
 코드 `0e6a063`에서 Gemma S6 `gen-tasks`가 `prompt for gemma3-12b-q4km|S6|65536|3|2 has 65519 tokens, outside 65536±16`로 멈췄다. 1차 생성기는 마지막 줄을 낱말 수로 어림해 자르는데, Gemma 토크나이저에서는 한 칸이 허용 범위를 1토큰 벗어났다. 그 뒤 코드는 **1차 생성기로 ±16 안에 드는 S6 과제는 그대로 두고, 안에 들지 못한 과제만** 끝 줄을 토큰 수를 세어 잘라 맞춘다 (`docs/posthoc_plan.md` 5차 "실험"의 실행 전 수정). 그래서 창 A는 단계 27만 먼저 돌렸고, 단계 25는 아래처럼 나중에 같은 창에서 돌린다.
 

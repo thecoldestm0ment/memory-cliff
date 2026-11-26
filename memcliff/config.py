@@ -145,6 +145,11 @@ PHASES: tuple[Phase, ...] = (
     Phase(25, "C3", F16_Q4_KVS, (Scenario.S6,)),       # batch 5, run_post5
     Phase(26, "C3", F16_Q4_KVS, (Scenario.S8,)),       # batch 5, run_post5
     Phase(27, "C1", F16_Q4_KVS, (Scenario.S8,)),       # batch 5, run_post5
+    # Post-hoc batch 6 (docs/posthoc_plan.md, 6차 사후 탐색), rotation on: K 8-bit, V 4-bit
+    # (K8V4) on Gemma 12B for the two real-log tasks of batch 5, on batch 5's task files; its
+    # f16-f16 and q4_0-q4_0 sides are batch 5's (run_post5 phases 26 and 25)
+    Phase(28, "C3", K8V4_KVS, (Scenario.S8,)),         # batch 6, run_post6
+    Phase(29, "C3", K8V4_KVS, (Scenario.S6,)),         # batch 6, run_post6
 )
 CORE_PHASES: tuple[int, ...] = (1, 2, 3)
 REGISTERED_PHASES: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9)
@@ -152,7 +157,7 @@ REGISTERED_PHASES: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9)
 # (verify.PLANNED_JOBS, docs/verifier_plan.md) comes from these only
 POSTHOC_BATCH12_PHASES: tuple[int, ...] = (10, 11, 12, 13, 14, 15, 16)
 POSTHOC_PHASES: tuple[int, ...] = POSTHOC_BATCH12_PHASES + (17, 18, 19, 20, 21, 22, 23, 24,
-                                                          25, 26, 27)
+                                                          25, 26, 27, 28, 29)
 # rotation off (ROTATION_OFF_VAR=1): post-hoc 3 (13, 14, run_rot) and batch 4's 24 (run_rot4)
 ROTATION_OFF_PHASES: tuple[int, ...] = (13, 14, 24)
 REGISTERED_RUN_ID = "run1"
