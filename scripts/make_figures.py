@@ -1,9 +1,9 @@
-"""Report figures in a paper style (Korean labels): eight figures, each as PDF, SVG and PNG.
+"""Report figures in a paper style (Korean labels): ten figures, each as PDF, SVG and PNG.
 
-    python scripts/make_figures.py --work /root/memcliff-server/posthoc_b3 --out figures [--font PATH]
+    python scripts/make_figures.py --work /root/memcliff-server/posthoc_b6 --out figures [--font PATH]
 
-`--work` is the analysis folder: results/ (run1 and the post-hoc runs), the task folders
-(tasks, tasks_rep2, ...), analysis/run1/ (summary.json, success_by_length.csv),
+`--work` is the analysis folder: results/ (run1 and the post-hoc runs, batch 6 included), the
+task folders (tasks, tasks_rep2, ...), analysis/run1/ (summary.json, success_by_length.csv),
 analysis/posthoc/ (analyze-posthoc) and analysis/verify/ (analyze-verify).
 
 fig1_memory      (a) GPU memory by server context, f16-f16 vs q4_0-q4_0, one V100, four models
@@ -19,9 +19,15 @@ fig7_speed       answer and prompt speed by KV setting (run1 speed)
 fig8_verifier    verifier: (a) wrong answers caught, (b) warning rate (analyze-verify; the S1 /
                  S7 rows re-check the test runs with memcliff.verify, descriptive), (c) the
                  confidence of correct and wrong answers as cumulative distributions
+fig10_reallog    f16 success by length of S8 (real Sysmon log hash) beside the same model's
+                 synthetic hash tasks (S3, Gemma's S7h), and the S8 answers that were another
+                 line's SHA256 (batch 5, descriptive)
+fig11_k8v4       Gemma 3 12B on the real logs: (a) S8, (b) S6 success by length, f16 / K8V4 /
+                 q4_0 with K8V4's batch-6 comparisons; (c) the KV buffer at 131,072 cells
 
-Only numbers the analyses wrote are drawn, except fig5 (counts of the per-trial results) and
-the S1 / S7 rows and confidences of fig8 (the same checks as analyze-verify on its test runs).
+Only numbers the analyses wrote are drawn, except fig5 (counts of the per-trial results),
+the S1 / S7 rows and confidences of fig8 (the same checks as analyze-verify on its test runs)
+and fig11's KV buffers (the `llama_kv_cache: size` lines of the servers' logs).
 Nothing is re-tested. A missing input ends with a message naming it (exit 2). Without a
 Hangul font (--font, or one of FONT_CANDIDATES) the labels fall back to matplotlib's default.
 """
@@ -30,6 +36,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -124,6 +131,29 @@ REGISTERED_PANELS = (
 )
 SPEED_COMBOS = (("C1", "Llama 3.1 8B\n(Q4_K_M)"), ("C2", "Llama 3.1 8B\n(Q8_0)"), ("C3", "Gemma 3 12B\n(Q4_K_M)"))
 VERIFY_TEST_RUNS = (("run_post", "tasks"), ("run_rot", "tasks"), ("run_rep2", "tasks_rep2"))
+# the post-hoc success tables of batches 5 and 6 (analyze-posthoc), read like read_counts'
+REALLOG_COUNT_FILES = ("success_by_length_batch5.csv", "reference_by_length_batch5.csv",
+                       "success_by_length_batch6.csv")
+# fig10 (5차 읽기 규칙 1): f16 only; (title, combo, ((task, run_id, job), ...)), S8 first
+REALLOG_PANELS = (
+    ("Llama 3.1 8B", "C1", (("S8", "run_post5", "phase27"), ("S3", "run1", "phase1"))),
+    ("Gemma 3 12B", "C3", (("S8", "run_post5", "phase26"), ("S3", "run1", "phase4"),
+                           ("S7h", "run_post4", "phase21"))),
+)
+# fig11: Gemma 3 12B (C3); (title, scenario, {kv: (run_id, job)}, (K8V4 - q4, K8V4 - f16) ids
+# of comparisons_batch6.csv). f16 and q4 are batch 5's, as the batch-6 plan says.
+K8V4_KVS = (F16, K8V4, Q4)
+K8V4_PANELS = (
+    ("실제 로그 해시 (S8)", "S8",
+     {F16: ("run_post5", "phase26"), K8V4: ("run_post6", "phase28"), Q4: ("run_post5", "phase26")},
+     ("gemma_k8v4_vs_q4_S8", "gemma_k8v4_vs_f16_S8")),
+    ("실제 로그 IP (S6)", "S6",
+     {F16: ("run_post5", "phase25"), K8V4: ("run_post6", "phase29"), Q4: ("run_post5", "phase25")},
+     ("gemma_k8v4_vs_q4_S6", "gemma_k8v4_vs_f16_S6")),
+)
+# fig11 (c): the server log of each KV setting (S8's; the model and server size are S6's too)
+KV_BUFFER_LOGS = {F16: ("run_post5", "phase26"), K8V4: ("run_post6", "phase28"),
+                  Q4: ("run_post5", "phase26")}
 
 FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
@@ -148,6 +178,16 @@ KV_STYLE = {
     VONLY: (MAGENTA, "v", "V만 4비트"),
     K8V4: (GREEN, "P", "K 8비트·V 4비트"),
 }
+# fig11 puts K8V4 beside f16 and q4 only: green beside orange fails the colorblind check
+# (protan ΔE 3.2), while slots 1-3 (blue, orange, aqua) pass it for every pair
+K8V4_COLOR = AQUA
+# fig10: the tasks are told apart by color, marker and dash; the synthetic ones recede
+TASK_STYLE = {
+    "S8": (BLUE, "o", "-", "실제 로그 해시 S8 (64자리)"),
+    "S3": (MUTED, "s", "-", "에세이 속 해시 S3 (32자리)"),
+    "S7h": (MUTED, "^", "--", "비슷한 줄 8개 해시 S7h (32자리)"),
+}
+SWAP_BAR = "#9ec5f4"     # blue ramp step 200: S8's own wrong answers, under its line
 WIDTH = 6.6          # inches: the text width of an A4 report
 PANEL_LABEL = {"fontsize": 9.5, "fontweight": "bold", "color": INK}
 
@@ -170,11 +210,13 @@ def _read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def read_counts(posthoc_dir: Path) -> dict[tuple, dict[int, tuple[int, int, int]]]:
-    """(run_id, job, combo, kv, scenario) -> {length: (k, n, n_matched_distractor)} from
-    success_by_length.csv and success_by_length_batch3.csv."""
+def read_counts(posthoc_dir: Path,
+                names: tuple[str, ...] = ("success_by_length.csv", "success_by_length_batch3.csv")
+                ) -> dict[tuple, dict[int, tuple[int, int, int]]]:
+    """(run_id, job, combo, kv, scenario) -> {length: (k, n, n_matched_distractor)} from the
+    post-hoc success tables `names` (default: batches 1-3; REALLOG_COUNT_FILES for 5-6)."""
     counts: dict[tuple, dict[int, tuple[int, int, int]]] = {}
-    for name in ("success_by_length.csv", "success_by_length_batch3.csv"):
+    for name in names:
         for r in _read_csv(posthoc_dir / name):
             key = (r["run_id"], r["job"], r["combo"], r["kv"], r["scenario"])
             counts.setdefault(key, {})[int(r["length"])] = (
@@ -270,18 +312,49 @@ def read_stats(run1: dict, posthoc_dir: Path) -> dict[tuple[str, str], tuple]:
     for t in run1.get("exploratory_tests", []):
         out[("run1", t["name"])] = (t["diff"], t["diff_ci_low"], t["diff_ci_high"], None)
     for name in ("comparisons.csv", "comparisons_batch3.csv"):
-        for r in _read_csv(posthoc_dir / name):
-            if r["status"] == "ok":
-                holm = r.get("holm_p", "")
-                out[("posthoc", r["id"])] = (float(r["diff"]), float(r["diff_ci_low"]),
-                                             float(r["diff_ci_high"]),
-                                             float(holm) if holm not in ("", "-", "None") else None)
+        out.update({("posthoc", i): v for i, v in read_comparisons(posthoc_dir / name).items()})
     needed = list(S1_STATS.values()) + list(S7_STATS.values()) + [
         key for cells in EFFECT_GRID.values() for key in cells.values()]
     for key in needed:
         if key not in out:
             raise FigureInputError(f"no comparison {key[1]} ({key[0]})")
     return out
+
+
+def read_comparisons(path: Path) -> dict[str, tuple[float, float, float, float | None]]:
+    """id -> (diff, ci_low, ci_high, holm p or None) of the `ok` rows of a comparisons*.csv."""
+    out = {}
+    for r in _read_csv(path):
+        if r["status"] == "ok":
+            holm = r.get("holm_p", "")
+            out[r["id"]] = (float(r["diff"]), float(r["diff_ci_low"]), float(r["diff_ci_high"]),
+                            float(holm) if holm not in ("", "-", "None") else None)
+    return out
+
+
+_KV_SIZE = re.compile(r"llama_kv_cache: size =\s*([0-9.]+) MiB \(\s*(\d+) cells")
+
+
+def read_kv_buffer(path: Path) -> float:
+    """The KV buffer (MiB) of a server log: a `llama_kv_cache: size` line of SERVER_MAX_CTX cells
+    plus the smaller (sliding-window) caches after it, for each server start in the log. Every
+    start must give the same total."""
+    if not path.exists():
+        raise FigureInputError(f"{path} not found")
+    starts: list[float] = []
+    for m in _KV_SIZE.finditer(path.read_text(encoding="utf-8", errors="replace")):
+        mib, cells = float(m.group(1)), int(m.group(2))
+        if cells == SERVER_MAX_CTX:
+            starts.append(mib)
+        elif starts:
+            starts[-1] += mib
+        else:
+            raise FigureInputError(f"{path}: a {cells}-cell KV cache before the {SERVER_MAX_CTX}-cell one")
+    if not starts:
+        raise FigureInputError(f"{path}: no {SERVER_MAX_CTX}-cell llama_kv_cache size line")
+    if len(set(starts)) != 1:
+        raise FigureInputError(f"{path}: server starts with different KV buffers {starts}")
+    return starts[0]
 
 
 def read_speed(run1: dict) -> dict[tuple[str, str], tuple[float, float]]:
@@ -808,10 +881,105 @@ def figure_verifier(points: dict, details: dict, stem: Path) -> list[Path]:
     return _save(fig, stem)
 
 
+def figure_reallog(curves: dict, stem: Path) -> list[Path]:
+    """One panel per model (REALLOG_PANELS): f16 success by length of S8 (the real Sysmon log
+    hash) and of the same model's synthetic hash tasks; light bars, the S8 answers that were
+    another line's SHA256 (n_matched_distractor)."""
+    fig, axes = plt.subplots(1, len(REALLOG_PANELS), figsize=(WIDTH, 2.85), sharey=True)
+    fig.subplots_adjust(left=0.08, right=0.99, top=0.72, bottom=0.16, wspace=0.16)
+    x = range(len(LENGTHS))
+    for idx, (ax, (name, combo, tasks)) in enumerate(zip(axes, REALLOG_PANELS)):
+        s8 = curves[combo]["S8"]
+        ax.bar(x, [m / n * 100 for _, n, m in (s8[length] for length in LENGTHS)], width=0.5,
+               color=SWAP_BAR, lw=0, zorder=1)
+        for task, _, _ in reversed(tasks):               # S8 last, on top
+            color, marker, dash, _ = TASK_STYLE[task]
+            ys = [k / n * 100 for k, n, _ in (curves[combo][task][length] for length in LENGTHS)]
+            ax.plot(x, ys, color=color, marker=marker, ls=dash, ms=4, mec=SURFACE, mew=0.6,
+                    lw=1.5 if task == "S8" else 1.1, zorder=3)
+        ax.text(1.0, 1.04, f"점마다 {s8[LENGTHS[0]][1]}번", transform=ax.transAxes, ha="right",
+                va="bottom", fontsize=6.4, color=MUTED)
+        ax.set_ylim(0, 103)
+        ax.set_yticks((0, 25, 50, 75, 100))
+        _length_axis(ax, bottom=True)
+        _axes(ax)
+        _panel(ax, "ab"[idx], name)
+        ax.set_xlabel("문서 길이 (토큰)")
+        if idx == 0:
+            ax.set_ylabel("정답률 (%)")
+    handles = [Line2D([], [], color=c, marker=mk, ls=d, lw=1.3, ms=4, mec=SURFACE, mew=0.6,
+                      label=label) for c, mk, d, label in TASK_STYLE.values()]
+    handles.append(Patch(color=SWAP_BAR, lw=0, label="S8에서 다른 줄의 SHA256으로 답함"))
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.53, 0.995), ncol=2,
+               columnspacing=2.0, handletextpad=0.5)
+    return _save(fig, stem)
+
+
+def figure_k8v4(curves: dict, stats: dict, buffers: dict[str, float], stem: Path) -> list[Path]:
+    """Gemma 3 12B on the two real logs (K8V4_PANELS): success by length of f16, K8V4 and q4_0
+    (dodged), K8V4's two batch-6 comparisons in the empty lower left of each panel (* below
+    0.05 after the batch-6 Holm correction); (c) the KV buffer per setting."""
+    styles = {kv: (K8V4_COLOR if kv == K8V4 else KV_STYLE[kv][0], KV_STYLE[kv][1],
+                   KV_STYLE[kv][2] + (" (K8V4)" if kv == K8V4 else "")) for kv in K8V4_KVS}
+    fig = plt.figure(figsize=(WIDTH, 2.75))
+    gs = fig.add_gridspec(1, 3, width_ratios=(1, 1, 0.72), wspace=0.3, left=0.075, right=0.86,
+                          top=0.78, bottom=0.17)
+    for idx, (title, scenario, _, (vs_q4, vs_f16)) in enumerate(K8V4_PANELS):
+        ax = fig.add_subplot(gs[0, idx])
+        for j, kv in enumerate(K8V4_KVS):
+            color, marker, _ = styles[kv]
+            xs = [i + (j - 1) * 0.17 for i in range(len(LENGTHS))]
+            ys = [k / n * 100 for k, n, _ in (curves[scenario][kv][length] for length in LENGTHS)]
+            ax.plot(xs, ys, color=color, marker=marker, ms=3.6, mec=SURFACE, mew=0.5, lw=1.2,
+                    zorder=3 if kv == K8V4 else 2)
+        for row, (key, label) in enumerate(((vs_f16, "K8V4 – 압축 없음"), (vs_q4, "K8V4 – 4비트"))):
+            d, lo, hi, holm = stats[key]
+            sig = holm is not None and holm < 0.05
+            ax.text(0.03, 0.04 + 0.1 * row, f"{label} {pp(d)}%p [{pp(lo)}, {pp(hi)}]" + ("*" if sig else ""),
+                    transform=ax.transAxes, fontsize=6.2, va="bottom",
+                    color=INK if sig else INK_2, fontweight="bold" if sig else "normal")
+        ax.set_ylim(0, 103)
+        ax.set_yticks((0, 25, 50, 75, 100))
+        if idx:
+            ax.set_yticklabels([])
+        else:
+            ax.set_ylabel("정답률 (%)")
+        _length_axis(ax, bottom=True)
+        ax.tick_params(axis="x", labelsize=6.0)
+        ax.set_xlabel("문서 길이 (토큰)")
+        _axes(ax)
+        _panel(ax, "ab"[idx], title)
+
+    ax = fig.add_subplot(gs[0, 2])
+    base = buffers[F16]
+    limit = base * 1.05
+    for y, kv in enumerate(K8V4_KVS):
+        mib = buffers[kv]
+        ax.barh(y, mib, height=0.56, color=styles[kv][0], lw=0, zorder=2)
+        # the values sit in a column right of the axes, clear of the bars
+        ax.text(limit * 1.04, y, f"{mib:,.0f} MiB\n({mib / base * 100:.0f}%)", va="center",
+                fontsize=6.4, color=INK, linespacing=1.15, clip_on=False)
+    ax.set_ylim(len(K8V4_KVS) - 0.5, -0.5)
+    ax.set_yticks(range(len(K8V4_KVS)))
+    ax.set_yticklabels(["압축 없음", "K8V4", "4비트"], fontsize=7, color=INK)
+    ax.tick_params(axis="y", length=0)
+    ax.set_xlim(0, limit)
+    ax.set_xticks((0, 4000, 8000))
+    ax.set_xticklabels(("0", "4,000", "8,000"))
+    ax.set_xlabel("MiB (GPU 2장 합)")
+    _axes(ax, grid="x")
+    _panel(ax, "c", f"KV 버퍼 ({SERVER_MAX_CTX:,}칸)")
+    fig.legend(handles=[Line2D([], [], color=styles[kv][0], marker=styles[kv][1], lw=1.3, ms=4,
+                               mec=SURFACE, mew=0.6, label=styles[kv][2]) for kv in K8V4_KVS],
+               loc="upper center", bbox_to_anchor=(0.5, 0.995), ncol=3, columnspacing=1.6,
+               handletextpad=0.4)
+    return _save(fig, stem)
+
+
 # ---------------------------------------------------------------- build
 def build(work: Path, out: Path, font: str | None = None, verifier: dict | None = None,
           depth: dict | None = None) -> list[Path]:
-    """Read the inputs under `work` and write the eight figures to `out`; returns the files.
+    """Read the inputs under `work` and write the ten figures to `out`; returns the files.
     `verifier` (verifier_details) and `depth` (depth_grids) re-read per-trial results and
     are computed here when not given."""
     analysis = work / "analysis"
@@ -826,6 +994,18 @@ def build(work: Path, out: Path, font: str | None = None, verifier: dict | None 
     verify_points = read_verify_points(analysis / "verify")
     s1 = {c: {kv: pooled(counts, S1_SOURCES[c], c, kv, "S1") for kv in (F16, Q4)} for c, _ in MODELS}
     s7 = {c: {kv: pooled(counts, S7_SOURCES[c], c, kv, "S7") for kv in (F16, Q4)} for c, _ in MODELS}
+    reallog_counts = read_counts(analysis / "posthoc", REALLOG_COUNT_FILES)
+    reallog = {combo: {task: pooled(reallog_counts, ((run_id, job),), combo, F16, task)
+                       for task, run_id, job in tasks} for _, combo, tasks in REALLOG_PANELS}
+    k8v4 = {scenario: {kv: pooled(reallog_counts, (sources[kv],), "C3", kv, scenario)
+                       for kv in K8V4_KVS} for _, scenario, sources, _ in K8V4_PANELS}
+    stats6 = read_comparisons(analysis / "posthoc" / "comparisons_batch6.csv")
+    for key in (key for *_, keys in K8V4_PANELS for key in keys):
+        if key not in stats6:
+            raise FigureInputError(f"no comparison {key} (comparisons_batch6.csv)")
+    buffers = {kv: read_kv_buffer(work / "results" / run_id / job / "server_logs"
+                                  / f"C3_{kv}_ctx{SERVER_MAX_CTX}.log")
+               for kv, (run_id, job) in KV_BUFFER_LOGS.items()}
     if verifier is None:
         verifier = verifier_details(work)
     if depth is None:
@@ -846,6 +1026,8 @@ def build(work: Path, out: Path, font: str | None = None, verifier: dict | None 
                              out / "fig6_similar", distractor=True)
     written += figure_speed(speed, out / "fig7_speed")
     written += figure_verifier(verify_points, verifier, out / "fig8_verifier")
+    written += figure_reallog(reallog, out / "fig10_reallog")
+    written += figure_k8v4(k8v4, stats6, buffers, out / "fig11_k8v4")
     return written
 
 

@@ -1,4 +1,4 @@
-"""scripts/make_figures.py: inputs read, pooled and checked; the seven figures written."""
+"""scripts/make_figures.py: inputs read, pooled and checked; the ten figures written."""
 import csv
 import importlib.util
 import json
@@ -17,7 +17,16 @@ POSTHOC_FIELDS = ["run_id", "job", "combo", "kv", "scenario", "length", "k", "n"
                   "n_matched_distractor"]
 BATCH3_RUNS = {"run_rep3", "run_rep4", "run_post3"}
 STEMS = ("fig1_memory", "fig2_registered", "fig3_effects", "fig4_sentence", "fig5_depth",
-         "fig6_similar", "fig7_speed", "fig8_verifier")
+         "fig6_similar", "fig7_speed", "fig8_verifier", "fig10_reallog", "fig11_k8v4")
+REALLOG_FILE = {"run_post5": "success_by_length_batch5.csv", "run1": "reference_by_length_batch5.csv",
+                "run_post4": "reference_by_length_batch5.csv", "run_post6": "success_by_length_batch6.csv"}
+KV_SIZES = {mf.F16: (8192, 480), mf.K8V4: (3328, 195), mf.Q4: (2304, 135)}
+
+
+def _kv_log(full, swa):
+    """The two llama_kv_cache size lines of one Gemma 3 server start (global, sliding window)."""
+    return (f"0.01.726 I llama_kv_cache: size = {full:.2f} MiB (131072 cells,   8 layers,  1/1 seqs)\n"
+            f"0.01.734 I llama_kv_cache: size = {swa:7.2f} MiB (  1536 cells,  40 layers,  1/1 seqs)\n")
 
 
 def _write_csv(path, fields, rows):
@@ -82,6 +91,27 @@ def _work(tmp_path, drop=lambda r: False, memory_lines=None):
         _fit("C4", mf.F16, 12, 129024, **post3), _fit("C4", mf.Q4, 12, 129024, **post3),
         _fit("C5", mf.F16, 8, 40960, **post3), _fit("C5", mf.F16, 12, 77824, **post3),
         _fit("C5", mf.Q4, 12, 129024, **post3)]}}), encoding="utf-8")
+    # batches 5-6: the success tables, K8V4's comparisons and the servers' KV buffers
+    sides = {(run_id, job, combo, mf.F16, task)
+             for _, combo, tasks in mf.REALLOG_PANELS for task, run_id, job in tasks}
+    sides |= {(run_id, job, "C3", kv, scenario)
+              for _, scenario, sources, _ in mf.K8V4_PANELS for kv, (run_id, job) in sources.items()}
+    real = [{"run_id": r, "job": j, "combo": c, "kv": kv, "scenario": s, "length": length,
+             "k": 20, "n": 25, "rate": 0.8, "n_matched_distractor": 4 if s == "S8" else 0}
+            for r, j, c, kv, s in sorted(sides) for length in mf.LENGTHS]
+    real = [r for r in real if not drop(r)]
+    for name in mf.REALLOG_COUNT_FILES:
+        _write_csv(ph / name, POSTHOC_FIELDS, [r for r in real if REALLOG_FILE[r["run_id"]] == name])
+    _write_csv(ph / "comparisons_batch6.csv", comp, [
+        {"id": i, "status": "ok", "diff": 0.075, "diff_ci_low": 0.03, "diff_ci_high": 0.13,
+         "holm_p": 0.0195} if "_q4_" in i else
+        {"id": i, "status": "ok", "diff": -0.02, "diff_ci_low": -0.04, "diff_ci_high": -0.005,
+         "holm_p": 0.25} for *_, ids in mf.K8V4_PANELS for i in ids])
+    for kv, (run_id, job) in mf.KV_BUFFER_LOGS.items():
+        log = w / "results" / run_id / job / "server_logs" / f"C3_{kv}_ctx131072.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("I llama_context: n_ctx_seq = 131072\n" + _kv_log(*KV_SIZES[kv]),
+                       encoding="utf-8")
     # run1
     r1 = w / "analysis" / "run1"
     r1.mkdir(parents=True)
@@ -191,8 +221,50 @@ def test_a_missing_input_file_is_named(tmp_path):
         mf.build(w, tmp_path / "out", verifier=VERIFIER, depth=DEPTH)
 
 
+def test_kv_buffer_adds_the_sliding_window_cache_and_checks_every_start(tmp_path):
+    log = tmp_path / "server.log"
+    log.write_text(_kv_log(3328, 195) * 2, encoding="utf-8")        # restarted, the same sizes
+    assert mf.read_kv_buffer(log) == 3523.0
+    log.write_text(_kv_log(3328, 195) + _kv_log(2304, 135), encoding="utf-8")
+    with pytest.raises(mf.FigureInputError, match="different KV buffers"):
+        mf.read_kv_buffer(log)
+    log.write_text(_kv_log(3328, 195).splitlines()[1] + "\n", encoding="utf-8")
+    with pytest.raises(mf.FigureInputError, match="1536-cell KV cache before"):
+        mf.read_kv_buffer(log)
+    log.write_text("I llama_context: n_ctx_seq = 131072\n", encoding="utf-8")
+    with pytest.raises(mf.FigureInputError, match="no 131072-cell"):
+        mf.read_kv_buffer(log)
+
+
+def test_real_log_figures_read_batches_5_and_6(tmp_path):
+    w = _work(tmp_path)
+    counts = mf.read_counts(w / "analysis" / "posthoc", mf.REALLOG_COUNT_FILES)
+    assert mf.pooled(counts, (("run_post4", "phase21"),), "C3", mf.F16, "S7h")[129024] == (20, 25, 0)
+    assert mf.pooled(counts, (("run_post6", "phase28"),), "C3", mf.K8V4, "S8")[2048] == (20, 25, 4)
+    assert mf.pooled(counts, (("run1", "phase1"),), "C1", mf.F16, "S3")[2048] == (20, 25, 0)
+    stats = mf.read_comparisons(w / "analysis" / "posthoc" / "comparisons_batch6.csv")
+    assert stats["gemma_k8v4_vs_q4_S8"] == (0.075, 0.03, 0.13, 0.0195)
+    assert stats["gemma_k8v4_vs_f16_S6"][3] == 0.25
+
+
+def test_a_missing_batch_6_input_is_named(tmp_path):
+    w = _work(tmp_path / "a", drop=lambda r: (r["run_id"], r["length"]) == ("run_post6", 65536))
+    with pytest.raises(mf.FigureInputError, match=r"run_post6 phase28 C3 q8_0-q4_0 S8 at length\(s\) 65536"):
+        mf.build(w, tmp_path / "out", verifier=VERIFIER, depth=DEPTH)
+    w = _work(tmp_path / "b")
+    path = w / "analysis" / "posthoc" / "comparisons_batch6.csv"
+    path.write_text("".join(line for line in path.read_text(encoding="utf-8").splitlines(True)
+                            if not line.startswith("gemma_k8v4_vs_f16_S6")), encoding="utf-8")
+    with pytest.raises(mf.FigureInputError, match="no comparison gemma_k8v4_vs_f16_S6"):
+        mf.build(w, tmp_path / "out", verifier=VERIFIER, depth=DEPTH)
+    w = _work(tmp_path / "c")
+    (w / "results" / "run_post6" / "phase28" / "server_logs" / "C3_q8_0-q4_0_ctx131072.log").unlink()
+    with pytest.raises(mf.FigureInputError, match="C3_q8_0-q4_0_ctx131072.log not found"):
+        mf.build(w, tmp_path / "out", verifier=VERIFIER, depth=DEPTH)
+
+
 @pytest.mark.filterwarnings("ignore:Glyph")      # no Hangul font on the test machine
-def test_build_writes_eight_figures_as_pdf_svg_and_png(tmp_path):
+def test_build_writes_ten_figures_as_pdf_svg_and_png(tmp_path):
     w = _work(tmp_path)
     with matplotlib.rc_context():
         written = mf.build(w, tmp_path / "out", verifier=VERIFIER, depth=DEPTH)
