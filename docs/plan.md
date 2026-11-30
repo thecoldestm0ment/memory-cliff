@@ -30,7 +30,6 @@ tags:
 - 작은 GPU 환산: 화면·운영체제 여유 1 GB (0.5~1.5 GB 범위도 계산)
 - 실행 순서: 설계 6-1-1의 1~7. 모든 숫자에 출처 종류(실측 / 계산 / 논문) 표시
 - **연구실 서버에는 AI 에이전트를 설치하지 않는다.** 서버에서 도는 것은 이 저장소의 Python·셸 스크립트와 llama.cpp뿐
-- Claude가 만드는 커밋 메시지는 `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`으로 끝낸다
 
 ## Review Focus
 1. **문서가 잘리거나 문맥이 밀린 응답** → 결과로 쓰지 않고 무효 표시 (Task 7 `test_truncated_response_is_rejected`)
@@ -658,7 +657,6 @@ def test_oom_cells_appear_as_null(sample_df, sample_mem, tmp_path):
 - GPU가 2장 이상 보이는데 `--gpus`(메모리 곡선은 `--gpu`)를 주지 않으면 실행하지 않는다
 - 서버 설치는 sudo 없이 conda-forge로, 저장소 안 `.venv`에 (`python=3.11`, `git`, `cmake>=3.24`, `make`, `gxx=12`, numpy·pandas·scipy·matplotlib·requests·pytest·requests-mock)
 - llama.cpp 빌드: CUDA 12.4 (`/usr/local/cuda-12.4`), 호스트 컴파일러는 `.venv`의 gcc 12. `CMAKE_CUDA_ARCHITECTURES`: `CUDA_ARCHITECTURES`가 있으면 그 값, 없으면 `nvidia-smi --query-gpu=compute_cap`로 자동(V100 = `70`). **nvidia-smi가 있는데 값을 못 읽으면 오류로 멈춘다**; `86`은 nvidia-smi가 없을 때(집 WSL 확인용)만. 실행 순서서는 `CUDA_ARCHITECTURES=70`을 명시 (12-B)
-- **커밋 메시지에 Claude 공동 작성자 줄(`Co-Authored-By: Claude ...`)을 넣지 않는다** (사용자 지시, 2026-11-13). 위 원래 계획의 해당 줄은 이것으로 대체된다
 - 기존 Global Constraints(엔진, 모델, KV 조건, 길이, 위치, 반복, 생성 설정, 판정, 서버 AI 에이전트 금지)는 그대로
 
 ## Review Focus (추가분)
@@ -734,7 +732,7 @@ def test_memory_curve_uses_one_gpu(...):   # --gpu 1 -> server env CUDA_VISIBLE_
 - [ ] **Step 2:** `pytest tests/test_server.py tests/test_memory.py tests/test_cli.py -q` → 새 테스트 FAIL
 - [ ] **Step 3:** 구현 (위 Interfaces 그대로. 기존 인자 기본값은 지금 동작을 그대로 유지)
 - [ ] **Step 4:** 같은 명령 → PASS, 전체 `pytest -q -W error` → PASS
-- [ ] **Step 5:** 커밋 `feat: run conditions on a selected GPU pair` (Claude 줄 없음)
+- [ ] **Step 5:** 커밋 `feat: run conditions on a selected GPU pair`
 
 ---
 
@@ -823,7 +821,7 @@ def test_check_without_git_names_conda_activate(monkeypatch, capsys):  # shutil.
 - [ ] **Step 2:** FAIL 확인
 - [ ] **Step 3:** 구현과 문서 수정
 - [ ] **Step 4:** PASS, 전체 `pytest -q -W error` → PASS
-- [ ] **Step 5:** 커밋 `fix: newline-less last line is unfinished; docs for the V100 pair server` (Claude 줄 없음)
+- [ ] **Step 5:** 커밋 `fix: newline-less last line is unfinished; docs for the V100 pair server`
 
 ---
 
@@ -863,7 +861,7 @@ def test_analysis_ignores_placement_folder(...)
 - [ ] **Step 2:** 새 테스트 FAIL 확인
 - [ ] **Step 3:** 구현
 - [ ] **Step 4:** PASS, 전체 `pytest -q -W error` → PASS
-- [ ] **Step 5:** 커밋 `feat: pass GPUs by UUID; placement-check for the longest condition` (Claude 줄 없음)
+- [ ] **Step 5:** 커밋 `feat: pass GPUs by UUID; placement-check for the longest condition`
 
 ---
 
@@ -902,7 +900,7 @@ def test_h6_uses_peak():
 - [ ] **Step 2:** FAIL 확인
 - [ ] **Step 3:** 구현과 사전 등록 3-5·3-6절 수정
 - [ ] **Step 4:** PASS, 전체 `pytest -q -W error` → PASS
-- [ ] **Step 5:** 커밋 `feat: memory curve on the ctx ladder with a real long request and peak memory` (Claude 줄 없음)
+- [ ] **Step 5:** 커밋 `feat: memory curve on the ctx ladder with a real long request and peak memory`
 
 ---
 
@@ -956,7 +954,7 @@ def test_confirmatory_rows_and_holm():        # H2, H3, H4; not-evaluable rule u
 - [ ] **Step 2:** FAIL 확인
 - [ ] **Step 3:** 구현과 사전 등록 수정
 - [ ] **Step 4:** PASS, 전체 `pytest -q -W error` → PASS
-- [ ] **Step 5:** 커밋 `feat: slot-level confirmatory tests, H3 interaction, same-ctx pairs, slot-spread documents` (Claude 줄 없음)
+- [ ] **Step 5:** 커밋 `feat: slot-level confirmatory tests, H3 interaction, same-ctx pairs, slot-spread documents`
 
 ## 실행 순서와 일정
 Task 12 → 15 → 13 → 16 → 17 → 14 (15는 12와 같은 파일을 이어서 고치고, 14의 문서가 앞 작업의 옵션·규칙 이름을 씀). 끝나면 전체 검토 1회, 합치기, GitHub에 올리기. 그 뒤 서버에서 실행 순서서 0단계부터. 본 실험 일정은 서버의 `placement-check`와 dry-run에서 잰 속도로 집에서 다시 계산한다 (12-B).
@@ -970,7 +968,6 @@ Task 12 → 15 → 13 → 16 → 17 → 14 (15는 12와 같은 파일을 이어�
 **Global Constraints:** 앞 추가 계획의 것 그대로 + 아래
 - 단계 6(S4) 없음. 단계 배정: 쌍 A(GPU 0·1, 포트 8090) 1 → 5, 쌍 B(GPU 2·3, 포트 8091) 2 → 4 → 3
 - 확증 검정 3개(H2·H3·H4)와 그 방법(칸 단위 부호 뒤집기, Holm)은 바꾸지 않는다
-- 커밋에 Claude 줄 없음
 
 ### Task 18: 단계 6 삭제, GPU 한 장 재현성, 분석 보강
 
@@ -1037,7 +1034,7 @@ def test_h4_grouping_and_char_match_histogram(): ...
 8. **실행 순서서**: 셸 설정 줄에 `export no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost` 추가. V100의 Llama에서는 `--capture-fallback`이 "no line matched FALLBACK_RE"를 내는 것이 정상이라고 적기(대체 경고 줄로 FALLBACK_RE를 좁히는 단계는 C3에서 경고가 나올 때만). 결과 해석 메모: "V100에서는 K·V를 저장은 양자화 그대로, 계산은 임시 f16으로 바꿔 함". 포트를 다른 사용자가 쓰면 그 쌍의 `--port`를 다른 번호로 일관되게 바꾸기. 배치 점검에 4비트 한 줄(`placement-check --combo C1 --kv q4_0-q4_0 --gpus 0,1 --port 8090`) 추가. `--allow-reduced-ctx`는 쓰지 않는다고 적기. 0단계에 `free -g`. 줄인-ctx 멈춤 안내(예전 10번 항목)는 새 동작(oom으로 끝남 → 집으로 연락)에 맞게 고치기
 9. 사전 분석 계획 부록 B: ctx 사다리 문장을 "본 실행은 131,072 하나, 메모리 부족이면 기록 없이 멈춤"으로, 커밋 비교 문장을 "기록·경고"로. 변경 기록 한 줄(2026-11-17, 코드 평가 반영)
 
-**커밋:** `fix: no reduced-ctx data in runs, code changes warn on resume, local calls bypass proxies; runbook` (Claude 줄 없음)
+**커밋:** `fix: no reduced-ctx data in runs, code changes warn on resume, local calls bypass proxies; runbook`
 
 ### Task 21: 72시간 상한 — 핵심과 우선순위 단계, 단계 목록 실행 (설계 12-D)
 
@@ -1055,7 +1052,7 @@ def test_h4_grouping_and_char_match_histogram(): ...
 - 실행 순서서: 9단계를 "집에서 받은 단계 목록으로 쌍마다 `run --phases …` 한 명령"으로. 예: A `--phases 1`, B `--phases 2,3,4` (실제 목록은 8-3단계에서 집에서 정함). 72시간 계산에 메모리 곡선·재현성 확인 시간이 들어간다고 적기. 시간이 넘으면 `kill -INT`로 멈춰도 재개 가능
 - 테스트: `test_phases_follow_12d_priority`, `test_core_phases`, `test_gen_tasks_always_builds_s1`, `test_run_phases_runs_in_order_and_continues_after_error`, `test_run_phases_skips_complete_phase`, `test_run_phase_and_phases_exclusive`, 실행 순서서 문구 확인
 
-**커밋:** `feat: core and priority phases for the 72-hour budget; run --phases` (Claude 줄 없음)
+**커밋:** `feat: core and priority phases for the 72-hour budget; run --phases`
 - (추가) 설계 문서에 남은 서버 최대 길이 사다리 설명(본 실행에서 줄여 계속 잼)을 Task 20의 새 동작(131,072 하나, 메모리 부족이면 기록 없이 멈춤, `--allow-reduced-ctx`로만 사다리)에 맞게 고친다
 
 - (사용자 결정 2026-11-17, Task 21에 반영됨) 위 단계 구성은 다음으로 바뀌었다: 핵심 = 1 (C1 × f16-f16·q4_0-q4_0 × S1·S2·S3·S3c, 쌍 A), 2 (C1 × q8_0-q8_0 × 같은 네 시나리오, 쌍 B 먼저), 3 (C1 × q4_0-f16·f16-q4_0 × S3, 쌍 B 다음); 추가 = 4 C3 S3, 5 C1 S6, 6 C2 S3, 7 K8V4 S3, 8 H4 S1·S2, 9 C3 S1·S2 (모두 f16-f16·q4_0-q4_0, 7은 q8_0-q4_0, 8은 q4_0-f16·f16-q4_0). 상한 80시간, 계획은 72시간 안쪽. 추가 단계는 핵심 뒤 따로, 남은 시간만으로 고름
@@ -1074,7 +1071,7 @@ def test_h4_grouping_and_char_match_histogram(): ...
 - 모든 명령은 `python -m memcliff <cmd> --help`와 맞춘다 (`memory-curve --gpu`, `--port` 확인)
 - `tests/test_docs.py`: 바뀐 명령 문자열로 확인 문구를 고친다 (예: `memory-curve --combo C1 --gpu 2`, `rerun-subset --kvs q4_0-q4_0 --gpus 3`)
 
-**커밋:** `docs: run the memory curve and one-GPU rerun on pair B's GPUs once its core phases end` (Claude 줄 없음)
+**커밋:** `docs: run the memory curve and one-GPU rerun on pair B's GPUs once its core phases end`
 
 ### Task 23: 80시간 규칙 확정과 마무리 수정 (Task 21·22 검토 반영)
 
@@ -1091,7 +1088,7 @@ def test_h4_grouping_and_char_match_histogram(): ...
    - S6과 llama31-8b-q8은 집에서 만들지 않았으므로 비교하지 않는다 (S6은 Loghub 사용 조건 확인 뒤, 추가 단계 5를 돌릴 때만)
    - 이 작업이 과제 생성 경로(needles, haystack, tasks, special_docs, tokenizer)를 바꾸지 않는지 확인하고 보고한다 (바뀌면 위 값이 무효)
 
-**커밋:** `fix: 80-hour rule, core-only H1 count, run --phases status labels; runbook task hashes` (Claude 줄 없음)
+**커밋:** `fix: 80-hour rule, core-only H1 count, run --phases status labels; runbook task hashes`
 
 
 ---
@@ -1103,7 +1100,6 @@ def test_h4_grouping_and_char_match_histogram(): ...
 **사후 탐색 공통 제약 (Task 24~26):**
 - 등록된 단계 1~9의 정의, 기본값 `gen-tasks`가 만드는 과제 파일(바이트 단위), `TASKS_GENERATOR = 2`, `analyze`의 출력은 바뀌지 않는다
 - `docs/preregistration.md`는 고치지 않는다
-- 커밋은 사용자 이름으로만, `Co-Authored-By`나 Claude를 언급하는 줄 없음
 - 전체 테스트 `.venv/bin/python -m pytest -q -W error` 통과
 - 문서는 한국어, 짧고 평이하게
 - 재확인 과제 설정: `seed = 20261209`, `doc_shift = 1`
@@ -1251,7 +1247,7 @@ def test_h4_grouping_and_char_match_histogram(): ...
 긴 문서 + 작은 GPU + KV 압축에서 의심스러운 답을 알려 주고, 경고 뒤 할 일을 안내하는 도구와 그 평가·시연. 판정 기준(확신도 0.79 이하, 세 단계, 미리 정한 판정)은 `docs/verifier_plan.md`에 사후 데이터를 보기 전에 고정했다(커밋 `83fd2c8`). 이 기준을 바꾸지 않는다.
 
 **확인 도우미 공통 제약 (Task 29~31):**
-- "사후 탐색 공통 제약"(Task 24 위)이 그대로 적용된다: 등록 실험·`analyze` 출력 불변, `docs/preregistration.md`·`docs/posthoc_plan.md`·`docs/verifier_plan.md`의 기준 불변, 커밋은 사용자 이름으로만(`Co-Authored-By`·Claude 줄 없음), 전체 테스트 `.venv/bin/python -m pytest -q -W error` 통과, 문서·화면 글은 한국어로 짧고 평이하게
+- "사후 탐색 공통 제약"(Task 24 위)이 그대로 적용된다: 등록 실험·`analyze` 출력 불변, `docs/preregistration.md`·`docs/posthoc_plan.md`·`docs/verifier_plan.md`의 기준 불변, 전체 테스트 `.venv/bin/python -m pytest -q -W error` 통과, 문서·화면 글은 한국어로 짧고 평이하게
 - 확신도 = 생성된 모든 토큰의 (1위 확률 − 2위 확률) 평균 (`analysis._margins`의 세 번째 값). 기준 `CONF_THRESHOLD = 0.79`
 - 경고 = 1단계(문자열 확인: 글자 그대로 답하는 질문에서 채점과 같은 방식으로 뽑은 값이 문서에 없음) 또는 2단계(확신도 ≤ 0.79). 3단계(run1에서 잰 믿을 수 있는 길이 초과)는 표시만, 경고에 넣지 않음. 거절은 따로
 - 경고 뒤 안내 순서: (1) 근거 줄 보기 (2) 문서를 나눠 다시 묻기 (3) 메모리가 되면 압축을 낮춰 다시 묻기 (효과가 작다는 등록 데이터 수치와 함께) — "같은 설정으로 다시 묻기"는 안내하지 않음 (출력이 같음)

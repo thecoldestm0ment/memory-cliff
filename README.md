@@ -4,3 +4,4 @@
 
 - 설계: `docs/design.md`
 - 구현 계획: `docs/plan.md`
+- 개발 방식: 구현 계획과 코드는 AI 코딩 도구(Claude Code)와 함께 작성했습니다. 연구실 서버에서는 AI 에이전트 없이 `docs/runbook.md`의 스크립트를 직접 실행했습니다.
